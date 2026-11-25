@@ -89,6 +89,20 @@ static TAutoConsoleVariable<int32> CVarRammsCurbSeatLevelsRider(
 				TEXT("start's slope for the whole crossing (as before 2026-11-22; the plan has the rider level either way)."),
 	ECVF_Default);
 
+// Gravity's loads fed forward on the driven wheels' speed loops (an experiment: off).
+static TAutoConsoleVariable<int32> CVarRammsCurbGravityFeed(
+	TEXT("ramms.Curb.GravityFeed"),
+	0,
+	TEXT("Curb crossing (development): 1 feeds each driven wheel's share of gravity's pull along the ground forward on its speed\n")
+		TEXT("loop, from the loads the wheels bear and the surfaces under them (RammsDrive::GravityWheelForces), where the\n")
+			TEXT("backend says what the robot stands on. 0 (the default): left to the loops' integrals. Off because it does not\n")
+				TEXT("do what it was built for: on a 6 deg slope across a climb the heading still moved 1.3 to 1.7 deg while the\n")
+					TEXT("rear wheels rose (1.7 to 1.9 without), and the climbs that fail at that moment only changed places. The\n")
+						TEXT("wheels on the ground share a slope's turning moment in no one way (six driven wheels, two equations), each\n")
+							TEXT("loop's integral holding whatever share it came by; a share worked out from the loads is not the share a\n")
+								TEXT("rising wheel was carrying, and that is what the others must be handed."),
+	ECVF_Default);
+
 // The carrier's turn out of the leg's own kinematics, or fitted.
 static TAutoConsoleVariable<int32> CVarRammsCurbKinematicWheelFeed(
 	TEXT("ramms.Curb.KinematicWheelFeed"),
@@ -5208,6 +5222,50 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 		bLateralDriven = bSide[0] && bSide[1] && !bMainCarries;
 	}
 	const double Sideways = bLateralDriven ? Lateral : 0.0;
+	// (ramms.Curb.GravityFeed, an experiment, off: see the switch.) Gravity's
+	// pull along the ground, each driven wheel's share (N*m), fed forward on
+	// its speed loop: from the loads the wheels bear now and the surface under
+	// each (RammsDrive::GravityWheelForces).
+	TArray<float, TInlineAllocator<8>> GravityFeed;
+	GravityFeed.Init(0.0f, Legs.Num());
+	if (CVarRammsCurbGravityFeed.GetValueOnGameThread() != 0 && bPerWheelCrossing && ActiveTerrain.bValid)
+	{
+		TArray<FName, TInlineAllocator<8>> Motors;
+		for (const FRammsCurbLeg& Leg : Legs)
+		{
+			Motors.Add(Leg.Wheel.MotorId);
+		}
+		FRammsGroundSupport Support;
+		if (Base->GetGroundSupport(Motors, 0.1f, Support) && Support.Wheels.Num() == Legs.Num())
+		{
+			TArray<RammsDrive::FSupportWheel, TInlineAllocator<8>> Wheels;
+			for (int32 i = 0; i < Legs.Num(); ++i)
+			{
+				RammsDrive::FSupportWheel& W = Wheels.AddDefaulted_GetRef();
+				const FRammsWheelGround&   G = Support.Wheels[i];
+				W.Point = G.Point;
+				W.NormalForceN = G.bBearing ? G.NormalForceN : 0.0;
+				W.Gradient = (ActiveTerrain.DistancePastEdge(FVector2D(G.Point.X, G.Point.Y)) < 0.0 ? ActiveTerrain.Near : ActiveTerrain.Far).Gradient;
+				// (A wheel that rolls partly sideways is left to its loop.)
+				const bool bAhead = FMath::Abs(FMath::Sin(FMath::DegreesToRadians(Legs[i].Wheel.RollDirectionDeg))) < 0.2;
+				W.bDriven = Driven[i] && Roles[i].bPlanted && bAhead;
+				W.bHoldsSideways = Legs[i].Drive == ERammsCurbWheelDrive::Main;
+			}
+			TArray<double> Forces;
+			RammsDrive::GravityWheelForces(Wheels, ChassisAxisX, Forces);
+			for (int32 i = 0; i < Legs.Num(); ++i)
+			{
+				// Within what the tyre grips, where its friction is known.
+				double Force = Forces[i];
+				if (Support.Wheels[i].Friction > 0.0f)
+				{
+					const double Most = Support.Wheels[i].Friction * Wheels[i].NormalForceN;
+					Force = FMath::Clamp(Force, -Most, Most);
+				}
+				GravityFeed[i] = static_cast<float>(Force * Legs[i].WheelRadiusCm / 100.0);
+			}
+		}
+	}
 	for (int32 i = 0; i < Legs.Num(); ++i)
 	{
 		const FRammsCurbLeg& Leg = Legs[i];
@@ -5250,6 +5308,10 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 			Rate -= bMotionFeed ? Feed->GetMotionCarrierRate() : (FeedMode >= 1 && Feed->HasLinkFeed() ? Feed->GetLinkCarrierRate() : Feed->GetCarrierRate());
 		}
 		Base->SetMotorVelocityCommand(Leg.Wheel.MotorId, static_cast<float>(Leg.Wheel.bInvert ? -Rate : Rate));
+		if (GravityFeed[i] != 0.0f)
+		{
+			Base->SetMotorVelocityFeedForward(Leg.Wheel.MotorId, Leg.Wheel.bInvert ? -GravityFeed[i] : GravityFeed[i]);
+		}
 	}
 	bWheelsDriven = true;
 }

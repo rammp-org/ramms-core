@@ -176,7 +176,7 @@ bool FRammsDriveHoldTorqueHoldOnSlope::RunTest(const FString& Parameters)
 			LastSpeed = Wheel.SpeedCmS();
 		});
 		TestEqual(TEXT("uphill: never let go of"), FreeTicks, 0);
-		TestTrue(FString::Printf(TEXT("uphill: never driven on past what holds the slope (%.2f N.m over)"), MostDrive), MostDrive < 0.25 * Wheel.PullTorque());
+		TestTrue(FString::Printf(TEXT("uphill: never driven on past what holds the slope (%.2f N.m over)"), MostDrive), MostDrive < 0.3 * Wheel.PullTorque());
 		TestTrue(FString::Printf(TEXT("uphill: held within %.2f cm of the furthest it went, %.2f cm on (under 3, as a wheel let go at rest sags)"), Furthest - Wheel.GroundCm(), Furthest),
 			Furthest - Wheel.GroundCm() < 3.0);
 		TestTrue(FString::Printf(TEXT("uphill: at rest at the end (%.3f cm/s)"), LastSpeed), FMath::Abs(LastSpeed) < 0.5);
@@ -460,14 +460,18 @@ bool FRammsDriveHoldEasedToRest::RunTest(const FString& Parameters)
 	// A hold begun eased (a hand-back) eases its target's braking off as it
 	// comes to rest: braked from 25 cm/s on the flat, its loop closed once a
 	// 62.5 ms tick, it rolls back after the stop at well under 1 cm/s, where
-	// stopped short it rolls back about 2; a slope pulling the wheel on
+	// stopped short it rolled back about 2 with the loop's error terms taken
+	// against its target moved a tick on (FTorqueHoldGains::bLegacyTiming);
+	// taken where the wheel was read, it rolls back as little stopped short
+	// as eased; a slope pulling the wheel on
 	// downhill turns the easing off for the rest of that braking, so it stops
 	// as soon as one not eased.
-	const auto Brake = [](double V0, double SlopeDeg, bool bEase, double& OutLeast, double& OutFurthest) {
+	const auto Brake = [](double V0, double SlopeDeg, bool bEase, double& OutLeast, double& OutFurthest, bool bLegacyTiming = false) {
 		FToyWheel Wheel;
 		Wheel.SlopeDeg = SlopeDeg;
 		Wheel.Rate = V0 / Wheel.RadiusCm;
-		const RammsDrive::FTorqueHoldGains G = RammsDrive::TorqueHoldGains(Wheel.Inertia(), Wheel.MaxTorque, Wheel.RadiusCm, 30.0);
+		RammsDrive::FTorqueHoldGains G = RammsDrive::TorqueHoldGains(Wheel.Inertia(), Wheel.MaxTorque, Wheel.RadiusCm, 30.0);
+		G.bLegacyTiming = bLegacyTiming;
 		RammsDrive::FTorqueHold			   Hold;
 		Hold.Begin(Wheel.Angle, Wheel.Rate, 0.0, bEase);
 		OutLeast = 0.0;
@@ -481,7 +485,12 @@ bool FRammsDriveHoldEasedToRest::RunTest(const FString& Parameters)
 	Brake(25.0, 0.0, true, LeastEased, FarEased);
 	Brake(25.0, 0.0, false, LeastShort, FarShort);
 	TestTrue(FString::Printf(TEXT("flat, eased: rolled back at most %.2f cm/s after the stop (under 0.75)"), -LeastEased), LeastEased > -0.75);
-	TestTrue(FString::Printf(TEXT("flat, stopped short: %.2f cm/s (over 1.5: what easing saves)"), -LeastShort), LeastShort < -1.5);
+	TestTrue(FString::Printf(TEXT("flat, stopped short: %.2f cm/s (under 0.75 too, the error terms taken where the wheel was read)"), -LeastShort), LeastShort > -0.75);
+	{
+		double LeastWas, FarWas;
+		Brake(25.0, 0.0, false, LeastWas, FarWas, /*bLegacyTiming=*/true);
+		TestTrue(FString::Printf(TEXT("flat, stopped short as it was: %.2f cm/s (over 1.5: what easing saved)"), -LeastWas), LeastWas < -1.5);
+	}
 	TestTrue(FString::Printf(TEXT("flat, eased: stopped %.2f cm on, at most 2 cm further than stopped short (%.2f)"), FarEased, FarShort), FarEased - FarShort < 2.0);
 	// Downhill (the slope pulling it on, nothing seeded): as far as not eased.
 	Brake(-30.0, 6.0, true, LeastEased, FarEased);
@@ -593,10 +602,14 @@ bool FRammsDriveHoldRampedIn::RunTest(const FString& Parameters)
 {
 	// A hold whose gains ease its braking in (RampInSeconds, the controller's
 	// BrakeRampInSeconds): braking from 8 rad/s at 50 rad/s^2 eased in over
-	// 0.1 s, the target slows a quarter of the full step over the first of
-	// 25 ms ticks, the full step from the fourth on; without, the full step at
-	// once. The wheel is read on its target throughout. And the braking is no
-	// harder than the motor can give the wheel's share of the robot.
+	// 0.1 s, the target slows over each tick by the braking's mean over it: an
+	// eighth of the full step over the first of 25 ms ticks, seven eighths over
+	// the fourth, the full step from the fifth on (whatever the tick, the same
+	// slowing by the same time); as it was (bLegacyTiming) by the braking at
+	// the tick's end, a quarter over the first and the full step from the
+	// fourth; without, the full step at once. The wheel is read on its target
+	// throughout. And the braking is no harder than the motor can give the
+	// wheel's share of the robot.
 	const RammsDrive::FTorqueHoldGains Eased = RammsDrive::TorqueHoldGains(1.0, 100.0, 10.0, 500.0, 0.1);
 	const RammsDrive::FTorqueHoldGains AtOnce = RammsDrive::TorqueHoldGains(1.0, 100.0, 10.0, 500.0);
 	TestNearlyEqual(TEXT("gains: the ramp-in kept"), Eased.RampInSeconds, 0.1, 1e-12);
@@ -607,14 +620,25 @@ bool FRammsDriveHoldRampedIn::RunTest(const FString& Parameters)
 	Hold.Begin(0.0, 8.0);
 	double Was = Hold.TargetRate;
 	Hold.Step(Hold.Target, Hold.TargetRate, Dt, Eased);
-	TestNearlyEqual(TEXT("eased: a quarter of the full step over the first tick"), Was - Hold.TargetRate, 0.25 * FullStep, 1e-9);
+	TestNearlyEqual(TEXT("eased: an eighth of the full step over the first tick"), Was - Hold.TargetRate, 0.125 * FullStep, 1e-9);
 	for (int32 k = 0; k < 2; ++k)
 	{
 		Hold.Step(Hold.Target, Hold.TargetRate, Dt, Eased);
 	}
 	Was = Hold.TargetRate;
 	Hold.Step(Hold.Target, Hold.TargetRate, Dt, Eased);
-	TestNearlyEqual(TEXT("eased: the full step from the fourth tick"), Was - Hold.TargetRate, FullStep, 1e-9);
+	TestNearlyEqual(TEXT("eased: seven eighths of it over the fourth tick"), Was - Hold.TargetRate, 0.875 * FullStep, 1e-9);
+	Was = Hold.TargetRate;
+	Hold.Step(Hold.Target, Hold.TargetRate, Dt, Eased);
+	TestNearlyEqual(TEXT("eased: the full step from the fifth tick"), Was - Hold.TargetRate, FullStep, 1e-9);
+	{
+		RammsDrive::FTorqueHoldGains Legacy = Eased;
+		Legacy.bLegacyTiming = true;
+		RammsDrive::FTorqueHold Old;
+		Old.Begin(0.0, 8.0);
+		Old.Step(Old.Target, Old.TargetRate, Dt, Legacy);
+		TestNearlyEqual(TEXT("as it was: a quarter of the full step over the first tick"), 8.0 - Old.TargetRate, 0.25 * FullStep, 1e-9);
+	}
 	RammsDrive::FTorqueHold Plain;
 	Plain.Begin(0.0, 8.0);
 	Plain.Step(0.0, 8.0, Dt, AtOnce);

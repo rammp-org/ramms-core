@@ -22,6 +22,8 @@ class URammsRobotBaseComponent;
  * towards its wheel speeds (DifferentialWheelSpeeds) while its operator holds
  * the stick (FCarry), faded out into its own command (CarryBlend).
  */
+struct FRammsGroundSupport;
+
 namespace RammsDrive
 {
 	/** 0 at or below 0, 1 at or above 1, and an S between: 3x^2 - 2x^3, whose
@@ -348,6 +350,27 @@ namespace RammsDrive
 	 *  with torque alone where the backend has brakes too, for A/B runs. */
 	bool HoldBrakesEnabled();
 
+	/**
+	 * The development switch ramms.Drive.Fixes (all on by default), for A/B
+	 * runs: which of the differential drive's later behaviours are on, as
+	 * bits. Off, each is as the drive was before it.
+	 *   1 (FixHoldTiming)  the torque hold's error terms taken against its
+	 *                      target at the moment the wheel was read, its
+	 *                      ramp-in taken over the tick;
+	 *   2 (FixPhysicsRate) the part of the hold and of the speed loop that
+	 *                      answers a wheel's rate run at the physics rate
+	 *                      where the backend runs one (SetMotorVelocityServo);
+	 *   4 (FixGravity)     the slope's loads fed forward and carried across a
+	 *                      hold's release (FDriveGround, ReleaseLoads);
+	 *   8 (FixGrip)        the hold's braking kept within what the drive
+	 *                      wheels grip (GripBrakingDecel).
+	 */
+	int32			DriveFixes();
+	constexpr int32 FixHoldTiming = 1;
+	constexpr int32 FixPhysicsRate = 2;
+	constexpr int32 FixGravity = 4;
+	constexpr int32 FixGrip = 8;
+
 	/** A drive mode holding the robot still closes its wheels' brakes once the
 	 *  robot moves slower than this (cm/s), and opens them again for its own
 	 *  hold to take the robot back if they let it move faster than
@@ -465,6 +488,26 @@ namespace RammsDrive
 		/** A hold begun eased (FTorqueHold::bEaseToRest): how long (s) from
 		 *  rest at Decel its target starts easing off (0: BrakeTaperSeconds). */
 		double TaperSeconds = 0.0;
+		/** The most (rad/s^2) the target may brake at whatever it is asked
+		 *  (twice Decel while a slope pulls the wheel on): what the wheels
+		 *  grip (GripBrakingDecel). 0: no such limit. */
+		double MaxDecel = 0.0;
+		/**
+		 * The loop as it was before ramms.Drive.Fixes' FixHoldTiming, for A/B
+		 * runs. The target is kept one tick ahead of the wheel's reading: each
+		 * Step moves it on over the tick that has passed, which stands for the
+		 * tick to come, and feeds the braking of that move forward. As it was,
+		 * the error terms were then taken against the target moved on -- the
+		 * rate term charging the wheel for not yet having slowed as the target
+		 * is about to (on top of the braking fed forward for the same slowing:
+		 * at a 62.5 ms tick 28 N.m on 46), the angle term driving it on by the
+		 * tick's travel -- and the ramp-in was taken at the end of the tick,
+		 * so that a coarser tick braked harder sooner (62 % of the whole on the
+		 * first tick at 16 a second, 17 % at 60). Now both error terms are
+		 * taken against the target where it stood when the wheel was read, and
+		 * the ramp-in is its mean over the tick.
+		 */
+		bool bLegacyTiming = false;
 	};
 
 	/** The share of a motor's torque the target's braking may take at most
@@ -585,6 +628,42 @@ namespace RammsDrive
 		double BeganIntegral = 0.0;
 		/** Stepped since Begin: a step over no time keeps the torque it gave last. */
 		bool bStepped = false;
+		/**
+		 * For the next Step: whether the ground bears this wheel (true where
+		 * nobody says). One that bears nothing UnloadedTicks ticks running is
+		 * let go of as one spun off its target is (bFree), what its integral
+		 * held kept for when it bears again: it carries none of the robot, and
+		 * the loop's torque would only spin it.
+		 */
+		static constexpr int32 UnloadedTicksToFree = 2;
+		bool				   bBearing = true;
+		int32				   UnloadedTicks = 0;
+		bool				   bFreeUnloaded = false;
+		/** For the next Step only: a torque (N.m) added to what the loop gives, within its limit and outside its
+		 *  integral: what the caller knows this wheel needs beside the loop's own (its side's share of the
+		 *  braking with the robot's centre of mass off the middle between two wheels braked as one). */
+		double FeedForward = 0.0;
+		/** For the next Step: a wheel let go of that the ground is known to bear again is held again at once,
+		 *  braked from the rate it turns at, rather than left free until it is slow (RearmRadS): on a slope a
+		 *  robot with one wheel let go swings round the other and that wheel never slows. Set by a caller that
+		 *  knows the wheel bears and runs the rate term at the physics rate (a bearing wheel is then not spun). */
+		bool bRearmBearing = false;
+		/**
+		 * The last Step's torque taken apart, for a caller that hands the part
+		 * answering the wheel's rate to a loop run at the physics rate
+		 * (URammsRobotBaseComponent::SetMotorVelocityServo): the torque is
+		 * ServoStatic + ServoDamping x (reference - rate), the reference
+		 * ServoRate (rad/s) at the Step and changing at ServoAcceleration
+		 * (rad/s^2) until the next. Closed once a tick, the rate term's gain
+		 * (sized for the wheel's share of the robot) times the tick over a
+		 * free wheel's own inertia is in the tens, where over 2 grows: a wheel
+		 * that let go of the ground was thrown from one torque limit to the
+		 * other. At the physics rate it is a damper.
+		 */
+		double ServoStatic = 0.0;
+		double ServoDamping = 0.0;
+		double ServoRate = 0.0;
+		double ServoAcceleration = 0.0;
 
 		/** Hold from Angle (rad), braking from Rate (rad/s); Integral (N.m) is
 		 *  what the loop starts holding with -- a slope's pull already known
@@ -626,6 +705,146 @@ namespace RammsDrive
 	void StepTorqueHoldPair(FTorqueHold& Left, double LeftAngle, double LeftRate, FTorqueHold& Right, double RightAngle, double RightRate,
 		double DeltaSeconds, const FTorqueHoldGains& LeftGains, const FTorqueHoldGains& RightGains, double MaxTurnDifferenceRad,
 		double& OutLeftTorque, double& OutRightTorque);
+
+	// --- the gravity loads a differential drive can know --------------------------
+	//
+	// Two drive wheels and whatever else the robot stands on (casters, omni
+	// wheels: they roll and take no force along the ground). On a slope the
+	// two drive wheels alone hold the robot against gravity's pull along the
+	// ground: its part along the robot's way shared between them, and its
+	// turning moment about them -- the centre of mass is seldom over the drive
+	// axle -- as a difference between them. Both follow from where the robot's
+	// mass is and what it stands on (FRammsGroundSupport), with no figure of
+	// the robot's typed in.
+
+	/** What a differential drive stands on, reduced to what its wheels' loads follow from. */
+	struct FDriveGround
+	{
+		/** Both drive wheels bear, something else does, and the three make a plane within MaxSlopeDeg of level. */
+		bool					bValid = false;
+		static constexpr double MaxSlopeDeg = 30.0;
+		double					MassKg = 0.0;
+		/** Gravity's pull on the robot along its way over the ground (N; negative pulls it back) and the
+		 *  robot's weight normal to the ground (N). */
+		double AlongForceN = 0.0;
+		double NormalWeightN = 0.0;
+		/** What the right drive wheel must push forward more than the left to hold gravity's turning moment
+		 *  about the drive wheels (N). */
+		double TurnForceN = 0.0;
+		/** The centre of mass: ahead of the drive wheels' contact line along the ground (m; negative behind),
+		 *  and above the ground (m). */
+		double CentreAheadM = 0.0;
+		double CentreHeightM = 0.0;
+		/** ...and to the right of the middle between the drive wheels (m): a base kept level on a slope across
+		 *  the robot carries it uphill of the middle. */
+		double CentreRightM = 0.0;
+		/** The drive wheels' bearing points apart (m). */
+		double TrackM = 0.0;
+		/** Where the rest of the robot bears, behind the drive wheels' contact line (m; negative ahead). */
+		double SupportBehindM = 0.0;
+		/** The drive wheels' loads (N: left, right) and the lesser of their contacts' friction coefficients (0: not known). */
+		double LeftLoadN = 0.0;
+		double RightLoadN = 0.0;
+		double Friction = 0.0;
+		/** The ground under the drive wheels: its rise ahead and its fall to the right (deg), for a log. */
+		double GradeDeg = 0.0;
+		double CrossFallDeg = 0.0;
+	};
+
+	/** Support (its wheels the left and the right drive wheel, in that order) reduced; not valid where the
+	 *  robot does not stand on both and something else. Up is the world's (gravity straight down it). */
+	FDriveGround ReduceGround(const FRammsGroundSupport& Support, const FVector& Up = FVector::UpVector);
+
+	/** The torque (N.m: X left, Y right) the two drive wheels of RadiusCm need to hold the robot against
+	 *  gravity where it stands, each kept within what its tyre grips (its load times the friction, where
+	 *  known); zero where Ground is not valid. Zero on the flat. */
+	FVector2D GravityWheelTorques(const FDriveGround& Ground, double RadiusCm);
+
+	/**
+	 * What the right drive wheel must push forward more than the left (N) for
+	 * the robot to speed up or slow straight under a net force of NetForceN
+	 * along its way (what the two wheels push with beyond gravity's pull): the
+	 * two forces' moment about the centre of mass must be nothing, and a centre
+	 * of mass off the middle between the wheels (FDriveGround::CentreRightM)
+	 * wants the side it is nearer to push more. Zero where Ground is not valid.
+	 */
+	double AccelerationTurnForce(const FDriveGround& Ground, double NetForceN);
+
+	/** The share of a tyre's grip braking may ask for (GripBrakingDecel): the rest is margin. */
+	constexpr double BrakingGripShare = 0.8;
+
+	/**
+	 * The most (cm/s^2) the two drive wheels can slow the robot at, travelling
+	 * the way of TravelSign (+1 ahead, -1 back), before a tyre lets go: the
+	 * braking force acts at the ground under a centre of mass above it, so the
+	 * weight moves along the robot as it brakes -- off the drive wheels when
+	 * the rest of the robot's support lies the way the weight is thrown
+	 * (stopping from reverse with the other wheels behind the drive wheels) --
+	 * and what the tyres grip moves with it; gravity's pull along the way is
+	 * braked too, or helps. With N the drive wheels' load braking with force F
+	 * (signed, forward on the robot), N = ((c + L) W - h F) / L for the centre
+	 * of mass c ahead of the drive wheels and h up, the other support L behind
+	 * and W the weight normal to the ground, and the tyres hold while
+	 * |F| <= GripShare x friction x N (the lighter wheel's share of N, braked
+	 * alike with the other). Negative where it cannot be said (Ground not
+	 * valid, no friction known): no limit then.
+	 */
+	double GripBrakingDecel(const FDriveGround& Ground, double TravelSign, double GripShare = BrakingGripShare);
+
+	/** One wheel the robot stands on, for GravityWheelForces. */
+	struct FSupportWheel
+	{
+		/** Where it bears (world, cm) and how hard (N; 0: it bears nothing). */
+		FVector Point = FVector::ZeroVector;
+		double	NormalForceN = 0.0;
+		/** The surface under it: its rise per unit along the world's X and Y. */
+		FVector2D Gradient = FVector2D::ZeroVector;
+		/** It is driven (it can push the robot along its way). */
+		bool bDriven = false;
+		/** Its tread holds the robot sideways (not a wheel that rolls sideways freely). */
+		bool bHoldsSideways = false;
+	};
+
+	/**
+	 * The force (N) along Ahead (world, level) each driven wheel must push
+	 * with to hold the robot where it stands on its wheels, each perhaps on
+	 * its own surface (a wheel on the kerb, the rest on the road): the
+	 * surfaces bear on the wheels along their normals, and the level part of
+	 * those forces is what gravity pulls the robot along the ground with --
+	 * together a force and, the loads being uneven and off the robot's
+	 * middle, a turning moment. The wheels that hold the robot sideways take
+	 * the part across Ahead where they stand; the driven wheels take the part
+	 * along it and the turning moment about that place, shared in proportion
+	 * to their loads (the least forces that do, each wheel weighed by its
+	 * load). OutForces: one per wheel, in order, zero for one that is not
+	 * driven or bears nothing. A wheel that leaves the ground hands its share
+	 * to the others in the same tick: left to speed loops' integrals, a robot
+	 * crossing a kerb on a slope across it turned as its rear wheels rose.
+	 * The two-wheeled case is GravityWheelTorques.
+	 */
+	void GravityWheelForces(TConstArrayView<FSupportWheel> Wheels, const FVector& Ahead, TArray<double>& OutForces);
+
+	/**
+	 * What two speed loops begin with when a hold of the robot lets go (N.m:
+	 * X left, Y right): what gravity asks of each wheel where the robot stands
+	 * (Model), where that is known; else what held the robot along its way --
+	 * the two sides' mean of Held, each wheel's motor torque and brake load
+	 * together -- with what the two sides held against each other dropped, as
+	 * it always was.
+	 *
+	 * Not what each wheel was held with, though that is the wheel's load
+	 * measured where the robot stands: standing, part of a slope's turning
+	 * moment is held by the robot's other wheels (the static friction of
+	 * their rollers and hubs), and that part lets go the moment they roll.
+	 * Measured on one robot stood across a 6 deg slope on its brakes: the two
+	 * brakes held two thirds of the difference gravity asks, and a start begun
+	 * with what they held turned 3 deg in its first second (6 with the base
+	 * levelled) where one begun with gravity's figure turned a tenth of a
+	 * degree (1.7). The two sides' mean carried a residue of a couple of N.m
+	 * on level ground too (the robot wound against its other wheels as it
+	 * stopped).
+	 */
+	FVector2D ReleaseLoads(const FVector2D& Held, const FVector2D& Model, bool bModelKnown);
 
 	/**
 	 * The least time (s) a stance change on the selector's S-curve

@@ -17,6 +17,7 @@ class URammsRobotBaseComponent;
 namespace RammsDrive
 {
 	struct FCarry;
+	struct FDriveGround;
 	struct FSpeedScaleRequests;
 	struct FTorqueHold;
 	struct FWheelAngle;
@@ -164,7 +165,9 @@ public:
 	 * can, as before. The torque hold (bHoldWhenIdle where the backend simulates the wheels'
 	 * joints: MuJoCo) brakes its target to rest at this deceleration too, eased in over
 	 * BrakeRampInSeconds, at most what the drive motors can brake VehicleMass at (four
-	 * fifths of their torque); at 0 it brakes gently (30 cm/s^2), as before.
+	 * fifths of their torque) and, where the backend says what the robot stands on, what
+	 * the drive wheels grip with the weight moving along the robot as it brakes (Gravity
+	 * loads, below); at 0 it brakes gently (30 cm/s^2), as before.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drive|Braking", meta = (ClampMin = "0.0"))
 	float BrakeDeceleration = 750.0f;
@@ -185,11 +188,13 @@ public:
 	 * a slope the robot stays where it stopped instead of rolling away. Like a brake rather than a drive, with a robot base the
 	 * holding torque may reach the actuator's whole range (its registry
 	 * ControlRange), not only the motor parameters' MaxTorque the input
-	 * scales to. Moving the input off centre lets go, the holding torque
-	 * fading out over half a second into the control mode's own rather than
-	 * dropping at once (in TorqueControl the input is a torque: one smaller
-	 * than a slope's pull lets the robot roll back once the hold has faded,
-	 * as it would have without it). Nothing is held for the first second
+	 * scales to. Moving the input off centre lets go: in VelocityControl the
+	 * two speed loops begin with the wheels' loads (Gravity loads, below);
+	 * in TorqueControl the holding torque fades out over half a second into
+	 * the control mode's own rather than dropping at once (the input is a
+	 * torque there: one smaller than a slope's pull lets the robot roll back
+	 * once the hold has faded, as it would have without it). Nothing is held
+	 * for the first second
 	 * after the mode's first tick: the robot is being put down as it
 	 * spawns, its legs jumping into the initial stance (a leg carrying
 	 * its wheel fore/aft), and a wheel held meanwhile would drag the chassis
@@ -234,6 +239,71 @@ public:
 	/** Whether the drive wheels' parking brakes are engaged (ParkingBrakeSpeed). */
 	UFUNCTION(BlueprintPure, Category = "Drive|Braking")
 	bool IsParkingBrakeEngaged() const { return bParkingBrake; }
+
+	// ========== Gravity loads ==========
+	//
+	// On a slope the two drive wheels hold the robot against gravity's pull
+	// along the ground: its part along the robot's way shared between them, its
+	// turning moment about them (the centre of mass is seldom over the drive
+	// axle) as a difference between them. Where the robot base's backend says
+	// what the robot stands on and where its mass is (URammsRobotBaseComponent::
+	// GetGroundSupport: MuJoCo), the drive works those two loads out each tick
+	// -- from the robot's mass and centre of mass as simulated and the points
+	// its wheels bear on, no figure of the robot's set here -- and:
+	//  - in velocity control feeds them forward on the two wheel torques, so
+	//    that the speed loops do not have to find a slope with their integrals
+	//    (over a crest, at the foot of a ramp, turning on a slope across it);
+	//  - begins a hold with them (bHoldWhenIdle), rather than letting the robot
+	//    sag while the hold's integral finds them;
+	//  - keeps the hold's braking within what the drive wheels grip as the
+	//    weight moves along the robot (stopping from reverse it moves off them).
+	// And when a hold lets go the speed loops begin with those loads (not from
+	// nothing, and not with what each wheel was held with: RammsDrive::
+	// ReleaseLoads says why): without them a robot turned 10 deg in the first
+	// second of a start across a 6 deg slope while the two loops found the
+	// turning moment. A side asked for more than its motor has takes the same
+	// off both sides' speeds, so that what the two sides hold against each
+	// other stands. Zero on level ground.
+	//
+	// And where that backend runs a speed loop at the physics rate
+	// (URammsRobotBaseComponent::SetMotorVelocityServo: MuJoCo), the part of
+	// each of this drive's loops that answers a wheel's rate runs there: the
+	// speed loops of velocity control (with a carried motion's pull), and the
+	// torque hold's rate term. Closed once a game tick, with gains sized for a
+	// wheel's share of the robot, they were past stable on a wheel that had let
+	// go of the ground (stopping from reverse, touching down with the stick
+	// held) and threw it from one torque limit to the other.
+	//
+	// Where the backend cannot say or do these (Chaos; no robot base) none of
+	// it runs and the drive is as it was. ramms.Drive.Fixes turns each off for
+	// A/B runs.
+
+	/** Whether the drive knows what the robot stands on this tick (see above). */
+	UFUNCTION(BlueprintPure, Category = "Drive|Gravity")
+	bool IsGroundKnown() const { return bGravityKnown; }
+
+	/** The torque (N*m: X left, Y right) gravity asks of the two drive wheels where the robot stands, as fed
+	 *  forward in velocity control; zero on level ground, and where the ground is not known. */
+	UFUNCTION(BlueprintPure, Category = "Drive|Gravity")
+	FVector2D GetGravityWheelTorques() const { return GravityTorque; }
+
+	/** The ground under the drive wheels as the drive has it (deg: X its rise ahead, Y its fall to the right);
+	 *  zero where not known. */
+	UFUNCTION(BlueprintPure, Category = "Drive|Gravity")
+	FVector2D GetGroundSlopeDeg() const { return GroundSlopeDeg; }
+
+	/** Where the drive has the robot's centre of mass from the middle between the drive wheels' bearing points
+	 *  (cm: X ahead along the ground, Y to the right, Z above the ground), and where the rest of the robot bears
+	 *  behind them (cm; negative ahead); zero where the ground is not known. */
+	UFUNCTION(BlueprintPure, Category = "Drive|Gravity")
+	FVector GetCentreOfMassOffsetCm() const;
+	UFUNCTION(BlueprintPure, Category = "Drive|Gravity")
+	float GetSupportBehindCm() const;
+
+	/** Whether the wheels' speed loops (velocity control) or the hold's rate term ran at the physics rate in the
+	 *  robot base's backend this tick, rather than once a tick here. */
+	UFUNCTION(BlueprintPure, Category = "Drive|Gravity")
+	bool UsesPhysicsRateLoops() const { return bServoLoops; }
 
 	// ========== Slip/Traction ==========
 
@@ -684,6 +754,8 @@ private:
 
 	/** The smoothed rates have taken a reading since the first tick or the last reset. */
 	bool bSmoothRatesSet = false;
+	/** How fast the two smoothed rates' mean changes (rad/s^2): the robot's acceleration along its way, at the wheels. */
+	double ForwardAcceleration = 0.0;
 	/** The most (cm, of tread travel) the two held wheels' errors may differ
 	 *  by: beyond it their targets are moved together (RammsDrive::BoundTurnError),
 	 *  so the hold never turns the robot back by more than this, whatever the
@@ -707,6 +779,31 @@ private:
 	void ReleaseHold();
 	/** Add what is left of a released hold's torque. */
 	void AddReleaseTorque(float& LeftTorque, float& RightTorque) const;
+
+	/** What the robot stands on this tick, reduced (RammsDrive::FDriveGround), the torque gravity asks of each
+	 *  drive wheel there (N.m: left, right), the ground's slope (deg), and whether each drive wheel bears. */
+	TPimplPtr<RammsDrive::FDriveGround> DriveGround;
+	bool								bGravityKnown = false;
+	bool								bSupportKnown = false;
+	bool								bLeftBears = true;
+	bool								bRightBears = true;
+	FVector2D							GravityTorque = FVector2D::ZeroVector;
+	FVector2D							GroundSlopeDeg = FVector2D::ZeroVector;
+	/** Read what the robot stands on (once a tick). */
+	void UpdateGround();
+	/** A loop of this drive ran in the backend at the physics rate this tick. */
+	bool bServoLoops = false;
+	/** What the two speed loops begin with on the next velocity-control tick (N.m: left, right): what each wheel
+	 *  was held with when a hold let go or the brakes opened (RammsDrive::ReleaseLoads). Dropped by a tick that
+	 *  does not drive. */
+	FVector2D PendingSeed = FVector2D::ZeroVector;
+	bool	  bPendingSeed = false;
+	/** What each wheel is held with now (N.m: left, right), braked or under the torque hold; false where
+	 *  nothing holds them. */
+	bool HeldLoads(FVector2D& OutHeld) const;
+	/** The most (cm/s^2) the hold begun last may brake at for the wheels' grip (RammsDrive::GripBrakingDecel);
+	 *  under 0: no limit. */
+	double HoldGripDecel = -1.0;
 
 public:
 private:

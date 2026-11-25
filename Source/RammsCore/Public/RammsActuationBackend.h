@@ -39,6 +39,64 @@ struct FRammsMotorEffort
 };
 
 /**
+ * A speed loop's command beyond its target rate and gains
+ * (IRammsActuationBackend::SetVelocityServo), in the joint's own sense: what
+ * a controller that closes its own loop on a wheel hands down, so that the
+ * part of it that answers the wheel's rate runs at the physics rate.
+ */
+struct FRammsVelocityServoExtras
+{
+	/** The target rate's own rate of change (rad/s^2) from the moment of the
+	 *  command until the next: a target that brakes goes on braking between
+	 *  two game ticks instead of standing for one and stepping at the next.
+	 *  Never through rest: a target that reaches zero stays there. */
+	float TargetAcceleration = 0.0f;
+	/** A torque (N*m) added to the loop's output before it is clamped: what
+	 *  the caller already knows the wheel needs (a slope's pull, the torque
+	 *  that brakes it as its target brakes). */
+	float FeedForwardTorque = 0.0f;
+	/** Begin the loop's integral at Integral (N*m) with this command, rather
+	 *  than carrying on with what it has. */
+	bool  bSetIntegral = false;
+	float Integral = 0.0f;
+	/** Keep what the loop's integral holds through a change of its gains (a
+	 *  torque is a torque under any gain); without it a retune starts the
+	 *  integral over, as SetVelocityDrive's does. */
+	bool bKeepIntegral = false;
+};
+
+/** How the ground bears one wheel (FRammsGroundSupport). */
+struct FRammsWheelGround
+{
+	/** It bore at all over the window. */
+	bool bBearing = false;
+	/** Its contacts' normal force together (N), its mean over the window. */
+	float NormalForceN = 0.0f;
+	/** Where it bears (world, cm), weighted by the normal force. */
+	FVector Point = FVector::ZeroVector;
+	/** Its contacts' sliding friction coefficient, weighted likewise (0: not known). */
+	float Friction = 0.0f;
+};
+
+/**
+ * What a robot stands on as its physics has it, and where its mass is
+ * (IRammsActuationBackend::GetGroundSupport): for a controller that feeds a
+ * slope's pull forward or keeps its braking within what the wheels grip.
+ */
+struct FRammsGroundSupport
+{
+	/** The whole robot's mass (kg) and centre of mass (world, cm). */
+	float	MassKg = 0.0f;
+	FVector CentreOfMass = FVector::ZeroVector;
+	/** One per wheel motor asked about, in that order. */
+	TArray<FRammsWheelGround, TInlineAllocator<4>> Wheels;
+	/** Everything else of the robot that bears on the world (its other
+	 *  wheels): the normal force together (N) and where (world, cm). */
+	float	OtherNormalForceN = 0.0f;
+	FVector OtherPoint = FVector::ZeroVector;
+};
+
+/**
  * The physics I/O of a robot's motors, abstracted away from the engine that
  * simulates them. `URammsRobotBaseComponent` owns one of these (Chaos skeletal
  * by default, MuJoCo/URLab supplied by RammsMujocoSupport) and routes every
@@ -199,4 +257,44 @@ public:
 	 * motor.
 	 */
 	virtual bool SetMotorTorqueLimit(FName MotorId, float MinTorque, float MaxTorque) { return false; }
+
+	/**
+	 * SetVelocityDrive with the caller's own gains and what else it knows
+	 * (FRammsVelocityServoExtras): the loop's output is
+	 * Kp (target - rate) + integral + FeedForwardTorque, clamped to
+	 * [TorqueMin, TorqueMax], every physics step, the target moving at
+	 * TargetAcceleration between commands. For a controller that closes its
+	 * own loop on a wheel (the differential drive's speed loop and its torque
+	 * hold): closed once a game tick with gains sized for the robot's share on
+	 * the wheel, such a loop is far past stable on a wheel that has let go of
+	 * the ground. False (the default): this backend runs no loop at the
+	 * physics rate, and the caller closes its own once a tick.
+	 */
+	virtual bool SetVelocityServo(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains, float TorqueMin, float TorqueMax,
+		const FRammsVelocityServoExtras& Extras)
+	{
+		return false;
+	}
+
+	/** The integral (N*m, the joint's sense) of the loop SetVelocityDrive or
+	 *  SetVelocityServo runs on this motor now. False: none. */
+	virtual bool GetVelocityDriveIntegral(FName MotorId, float& OutTorque) const { return false; }
+
+	/**
+	 * The torque (N*m, the joint's sense) an engaged brake is holding on its
+	 * joint now: on a slope, the wheel's share of the slope's pull less what
+	 * the motor beneath the brake holds. What a drive opening the brakes
+	 * begins its own torque with, rather than finding it as the robot moves.
+	 * False: not braked, or this backend cannot say.
+	 */
+	virtual bool GetMotorBrakeLoad(FName MotorId, float& OutTorque) const { return false; }
+
+	/**
+	 * What the robot stands on (FRammsGroundSupport): its mass and centre of
+	 * mass, how the ground bears each of WheelMotors' wheels, and what else of
+	 * it bears, the forces their means over the last WindowSeconds of
+	 * simulated time. False (the default): this backend cannot say (it
+	 * resolves contact inside the engine, or has no robot yet).
+	 */
+	virtual bool GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const { return false; }
 };

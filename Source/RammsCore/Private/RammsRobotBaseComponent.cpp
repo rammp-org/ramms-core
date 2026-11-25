@@ -277,8 +277,11 @@ void URammsRobotBaseComponent::SetMotorVelocityCommand(FName MotorId, float Radi
 		}
 		return;
 	}
+	// (A caller's own loop on it ends: the base's takes the motor.)
+	VelocityServos.Remove(MotorId);
 	FVelocityDrive& Drive = VelocityDrives.FindOrAdd(MotorId);
 	Drive.Target = RadiansPerSecond;
+	Drive.FeedForward = 0.0f;
 	LastCommands.Remove(MotorId);
 }
 
@@ -309,9 +312,84 @@ void URammsRobotBaseComponent::ClearMotorVelocityCommand(FName MotorId)
 
 void URammsRobotBaseComponent::DropVelocityDrive(FName MotorId)
 {
-	if (VelocityDrives.Remove(MotorId) > 0 && Backend_)
+	const int32 Dropped = VelocityDrives.Remove(MotorId) + VelocityServos.Remove(MotorId);
+	if (Dropped > 0 && Backend_)
 	{
 		Backend_->ClearVelocityDrive(MotorId);
+	}
+}
+
+bool URammsRobotBaseComponent::SetMotorVelocityServo(FName MotorId, float RadiansPerSecond, const FRammsVelocityGains& Gains, float MinNm, float MaxNm,
+	const FRammsVelocityServoExtras& Extras)
+{
+	EnsureBackend();
+	if (!Backend_ || MotorId.IsNone() || GetMotorType(MotorId) != ERammsActuatorType::Torque)
+	{
+		return false;
+	}
+	// The robot's sense to the joint's: every signed quantity turned with the
+	// motor's Direction, the range's ends trading places with it.
+	const float				  Sign = DirectionOf(MotorId);
+	FRammsVelocityServoExtras Joint = Extras;
+	Joint.TargetAcceleration *= Sign;
+	Joint.FeedForwardTorque *= Sign;
+	Joint.Integral *= Sign;
+	float Lo = 0.0f, Hi = 0.0f;
+	if (MinNm < MaxNm)
+	{
+		Lo = FMath::Min(MinNm * Sign, MaxNm * Sign);
+		Hi = FMath::Max(MinNm * Sign, MaxNm * Sign);
+	}
+	// The base's own loop on this motor ends: one motor, one loop.
+	const bool bHadDrive = VelocityDrives.Remove(MotorId) > 0;
+	if (!Backend_->SetVelocityServo(MotorId, RadiansPerSecond * Sign, Gains, Lo, Hi, Joint))
+	{
+		if (bHadDrive || VelocityServos.Remove(MotorId) > 0)
+		{
+			Backend_->ClearVelocityDrive(MotorId);
+		}
+		return false;
+	}
+	VelocityServos.Add(MotorId);
+	LastCommands.Remove(MotorId);
+	return true;
+}
+
+bool URammsRobotBaseComponent::GetMotorVelocityServoIntegral(FName MotorId, float& OutNm) const
+{
+	EnsureBackend();
+	float Joint = 0.0f;
+	if (!Backend_ || MotorId.IsNone() || !Backend_->GetVelocityDriveIntegral(MotorId, Joint))
+	{
+		return false;
+	}
+	OutNm = Joint * DirectionOf(MotorId);
+	return true;
+}
+
+bool URammsRobotBaseComponent::GetMotorBrakeLoad(FName MotorId, float& OutNm) const
+{
+	EnsureBackend();
+	float Joint = 0.0f;
+	if (!Backend_ || MotorId.IsNone() || !Backend_->GetMotorBrakeLoad(MotorId, Joint))
+	{
+		return false;
+	}
+	OutNm = Joint * DirectionOf(MotorId);
+	return true;
+}
+
+bool URammsRobotBaseComponent::GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const
+{
+	EnsureBackend();
+	return Backend_ && Backend_->GetGroundSupport(WheelMotors, WindowSeconds, Out);
+}
+
+void URammsRobotBaseComponent::SetMotorVelocityFeedForward(FName MotorId, float TorqueNm)
+{
+	if (FVelocityDrive* Drive = VelocityDrives.Find(MotorId))
+	{
+		Drive->FeedForward = TorqueNm;
 	}
 }
 
@@ -390,6 +468,16 @@ void URammsRobotBaseComponent::StepVelocityDrives(float DeltaTime)
 				Lo = FMath::Min(Spec.ControlRange.X * Sign, Spec.ControlRange.Y * Sign);
 				Hi = FMath::Max(Spec.ControlRange.X * Sign, Spec.ControlRange.Y * Sign);
 			}
+			if (Drive.FeedForward != 0.0f)
+			{
+				// With a torque fed forward: the backend's loop with it, where it runs one.
+				FRammsVelocityServoExtras Extras;
+				Extras.FeedForwardTorque = Drive.FeedForward * Sign;
+				if (Backend_->SetVelocityServo(MotorId, Drive.Target * Sign, Gains, Lo, Hi, Extras))
+				{
+					continue;
+				}
+			}
 			if (Backend_->SetVelocityDrive(MotorId, Drive.Target * Sign, Gains, Lo, Hi))
 			{
 				continue;
@@ -404,7 +492,7 @@ void URammsRobotBaseComponent::StepVelocityDrives(float DeltaTime)
 			Integral = FMath::Clamp(Integral, -Gains.MaxIntegralTorque, Gains.MaxIntegralTorque);
 		}
 
-		float Torque = Gains.Kp * Error + Integral;
+		float Torque = Gains.Kp * Error + Integral + Drive.FeedForward;
 
 		// Clamp to the motor's authored range, and stop integrating once there
 		// -- otherwise a wheel that cannot reach its target winds the integral

@@ -23,6 +23,7 @@ URammsDifferentialDriveController::URammsDifferentialDriveController()
 
 	Carry = MakePimpl<RammsDrive::FCarry>();
 	SpeedRequests = MakePimpl<RammsDrive::FSpeedScaleRequests>();
+	DriveGround = MakePimpl<RammsDrive::FDriveGround>();
 	HoldLeft = MakePimpl<RammsDrive::FTorqueHold>();
 	HoldRight = MakePimpl<RammsDrive::FTorqueHold>();
 	LeftAngleSource = MakePimpl<RammsDrive::FWheelAngle>();
@@ -162,6 +163,9 @@ void URammsDifferentialDriveController::TickComponent(float DeltaTime, ELevelTic
 	UpdateWheelState(LeftMotorId, LeftWheelBoneName, LeftWheelState);
 	UpdateWheelState(RightMotorId, RightWheelBoneName, RightWheelState);
 
+	UpdateGround();
+	bServoLoops = false;
+
 	const double T = Now();
 	double		 Dt = 0.0;
 	if (RammsDrive::AdvanceHoldClock(T, FirstTickTime, LastTickTime, Dt))
@@ -195,9 +199,15 @@ void URammsDifferentialDriveController::TickComponent(float DeltaTime, ELevelTic
 		// A tick the physics clock has not advanced over adds nothing new: the filter keeps what it
 		// has, except to take its first reading (at the first tick, or after a reset).
 		const double Share = Dt > 0.0 ? FMath::Min(1.0, Dt / HoldRateSmoothSeconds) : (bSmoothRatesSet ? 0.0 : 1.0);
+		const double ForwardWas = 0.5 * (SmoothLeftRate + SmoothRightRate);
+		const bool	 bHadRates = bSmoothRatesSet;
 		SmoothLeftRate += Share * (LeftWheelState.AngularVelocity - SmoothLeftRate);
 		SmoothRightRate += Share * (RightWheelState.AngularVelocity - SmoothRightRate);
 		bSmoothRatesSet = true;
+		if (Dt > 0.0)
+		{
+			ForwardAcceleration = bHadRates ? (0.5 * (SmoothLeftRate + SmoothRightRate) - ForwardWas) / Dt : 0.0;
+		}
 	}
 	if (ReleaseElapsed >= 0.0)
 	{
@@ -283,6 +293,15 @@ void URammsDifferentialDriveController::TickComponent(float DeltaTime, ELevelTic
 	{
 		if (!bHeldOnBrakes)
 		{
+			// Braked with no hold begun yet (closed until it could hold) and now
+			// driven: the loops begin with what the brakes held.
+			FVector2D Held;
+			if (bParkingBrake && !bPendingSeed && bDriveModeActive && IsOperatorCommanding() && ControlMode == EDriveControlMode::VelocityControl
+				&& (RammsDrive::DriveFixes() & RammsDrive::FixGravity) != 0 && HeldLoads(Held))
+			{
+				PendingSeed = RammsDrive::ReleaseLoads(Held, GravityTorque, bGravityKnown);
+				bPendingSeed = true;
+			}
 			SetParkingBrake(false);
 		}
 		ParkFromSpeed = 0.0f;
@@ -346,18 +365,24 @@ void URammsDifferentialDriveController::TickComponent(float DeltaTime, ELevelTic
 			const double Forward = 0.5 * (SmoothLeftRate + SmoothRightRate);
 			const bool	 bHandedOver = SeedExpires >= 0.0 && T <= SeedExpires;
 			const double Seed = bHandedOver ? SeedTorque : 0.0;
+			// What gravity asks of each wheel where the robot stands, where known:
+			// the whole of it without a slope handed over, else its difference
+			// between the two sides about the slope handed over.
+			const bool	 bGravity = bGravityKnown && (RammsDrive::DriveFixes() & RammsDrive::FixGravity) != 0;
+			const double GravityTurn = bGravity ? 0.5 * (GravityTorque.Y - GravityTorque.X) : 0.0;
+			const double GravityAlong = bGravity && !bHandedOver ? 0.5 * (GravityTorque.X + GravityTorque.Y) : 0.0;
 			// Eased to rest, and settled where the robot stops (FTorqueHold::SettleSeconds),
 			// with the brake ramp (BrakeDeceleration) too: braked that hard the wheels run
 			// on past the target's stop, and the loop pulled the robot back over a
 			// centimetre after it stopped.
-			BeginHold(Forward, Forward, Seed, Seed, bHandedOver || BrakeDeceleration > 0.0f);
+			BeginHold(Forward, Forward, Seed + GravityAlong - GravityTurn, Seed + GravityAlong + GravityTurn, bHandedOver || BrakeDeceleration > 0.0f);
 			SeedExpires = -1.0;
 			ReleaseElapsed = -1.0;
 			if (bParkingBrake)
 			{
 				// Begun on the brakes (closed until it could hold): the motors
 				// take the slope's pull handed over beneath them.
-				BrakedAlongTorque = Seed;
+				BrakedAlongTorque = Seed + GravityAlong;
 			}
 		}
 		bIsBraking = true;
@@ -430,6 +455,9 @@ void URammsDifferentialDriveController::TickComponent(float DeltaTime, ELevelTic
 	{
 		bIsBraking = false;
 	}
+
+	// What a hold was holding is for the speed loops' first tick after it; a tick that did not drive drops it.
+	bPendingSeed = false;
 
 	// A tick without braking ends the brake ramp: the next braking starts from the robot's speed then.
 	if (!bBrakeRampStepped)
@@ -803,6 +831,137 @@ void URammsDifferentialDriveController::UpdateVelocityControl(float DeltaTime)
 			RightTargetAngularVel, RightWheelState.AngularVelocity, RightError);
 	}
 
+	// What the loops are given beside the wheels' speed errors: gravity's loads
+	// where the robot stands (zero on the flat, and where the ground is not
+	// known), and a carried motion's pull.
+	const int32 Fixes = RammsDrive::DriveFixes();
+	const bool	bGravity = bGravityKnown && (Fixes & RammsDrive::FixGravity) != 0;
+	float		LeftExtra = bGravity ? static_cast<float>(GravityTorque.X) : 0.0f;
+	float		RightExtra = bGravity ? static_cast<float>(GravityTorque.Y) : 0.0f;
+	if (bGravity)
+	{
+		// And what the robot's own speeding up or slowing asks of the two sides
+		// with its centre of mass off the middle between them (a base kept level
+		// across a slope): the force that gives its mass the acceleration its
+		// wheels show (their smoothed rates' change over the tick; not the
+		// torques applied, part of which goes to the other wheels' drag), split
+		// so that it does not turn.
+		const double Radius = FMath::Max(WheelRadius, 1.0f) / 100.0;
+		const double Net = DriveGround->MassKg * Radius * ForwardAcceleration;
+		const double Most = 0.25 * FMath::Min(LeftMotorParams.MaxTorque, RightMotorParams.MaxTorque) * TorqueMultiplier;
+		const float	 Half = static_cast<float>(FMath::Clamp(0.5 * Radius * RammsDrive::AccelerationTurnForce(*DriveGround, Net), -Most, Most));
+		LeftExtra -= Half;
+		RightExtra += Half;
+	}
+	// A hold has just let go: the loops begin with what each wheel was held
+	// with (less what is fed forward anyway), not from nothing.
+	const bool	bSeed = bPendingSeed && PID_Ki > 0.0f;
+	const float LeftSeed = bSeed ? static_cast<float>(PendingSeed.X) - (bGravity ? static_cast<float>(GravityTorque.X) : 0.0f) : 0.0f;
+	const float RightSeed = bSeed ? static_cast<float>(PendingSeed.Y) - (bGravity ? static_cast<float>(GravityTorque.Y) : 0.0f) : 0.0f;
+	bPendingSeed = false;
+
+	// The loops at the physics rate, where the robot base's backend runs one:
+	// closed once a game tick, a gain sized for the wheel's share of the robot
+	// is past stable on a wheel that has let go of the ground (the proportional
+	// gain times the tick over a free wheel's own inertia: 10 on one robot at
+	// 16 frames a second, where over 2 grows), and the wheel is thrown from one
+	// torque limit to the other as it touches down. Not with slip modelling
+	// (its traction limits are worked out here each tick).
+	if ((Fixes & RammsDrive::FixPhysicsRate) != 0 && UsesBase() && !bEnableSlipModeling && DeltaTime >= SMALL_NUMBER)
+	{
+		// A motion carried across a switch (SeedMotion) pulls each wheel towards
+		// its speed, and that pull is a loop on the wheel's rate too: it joins
+		// this one (its gain on the loop's, the difference of the two targets
+		// fed forward), no stiffer than the hold's own rate term -- what the
+		// wheel's share of the robot takes. Its gain is half the motor's stall
+		// torque per rad/s: with a strong motor, added once a tick, it was past
+		// stable on wheels carrying the robot (each frame's torque the opposite
+		// of the last and larger, to the motors' limit within a second).
+		const double Radius = FMath::Max(WheelRadius, 1.0f);
+		const float	 MostCarryGain = static_cast<float>(RammsDrive::TorqueHoldGains(0.5 * FMath::Max(VehicleMass, 1.0f) * FMath::Square(Radius / 100.0), 0.0, Radius, 0.0).Kd);
+		// One wheel's loop, as it stands before it is handed down: the motor's
+		// torque at this speed either way (its curve), its gain with a carried
+		// motion's pull, what is fed forward (with the error-rate term, where a
+		// robot has one, once a tick as before), and what the loop would ask now.
+		struct FSide
+		{
+			float Lo = 0.0f, Hi = 0.0f, Kp = 0.0f, FeedForward = 0.0f, Asked = 0.0f;
+		};
+		const auto Side = [this, DeltaTime, bSeed, MostCarryGain](FName MotorId, const FMotorParameters& Motor, const FRammsWheelState& Wheel, float Target, float Error,
+							  float PreviousError, float Extra, float Seed, float CarryRate) {
+			FSide		S;
+			const float RPM = URammsDifferentialDriveLibrary::RadPerSecToRPM(Wheel.AngularVelocity);
+			S.Hi = URammsDifferentialDriveLibrary::EvaluateMotorTorque(RPM, Motor, UE_BIG_NUMBER);
+			S.Lo = URammsDifferentialDriveLibrary::EvaluateMotorTorque(RPM, Motor, -UE_BIG_NUMBER);
+			const float CarryGain = CarryWeight > 0.0f ? CarryWeight * FMath::Min(0.5f * Motor.MaxTorque * TorqueMultiplier, MostCarryGain) : 0.0f;
+			S.Kp = PID_Kp + CarryGain;
+			S.FeedForward = Extra + CarryGain * (CarryRate - Target) + PID_Kd * (Error - PreviousError) / DeltaTime;
+			float Integral = Seed;
+			if (!bSeed)
+			{
+				BaseComponent->GetMotorVelocityServoIntegral(MotorId, Integral);
+			}
+			S.Asked = S.Kp * Error + Integral + S.FeedForward;
+			return S;
+		};
+		const FSide Left = Side(LeftMotorId, LeftMotorParams, LeftWheelState, LeftTargetAngularVel, LeftError, LeftPreviousError, LeftExtra, LeftSeed,
+			static_cast<float>(CarryWheelRates.X));
+		const FSide Right = Side(RightMotorId, RightMotorParams, RightWheelState, RightTargetAngularVel, RightError, RightPreviousError, RightExtra, RightSeed,
+			static_cast<float>(CarryWheelRates.Y));
+		// One side asked for more than its motor has: both sides' speeds are
+		// asked that much less, so that what the two sides hold against each
+		// other stands (a slope's turning moment, a turn being steered) and the
+		// robot speeds up as fast as the weaker side lets it. Clamped each on
+		// its own, the side that needs more (the uphill wheel across a slope)
+		// lost it, and a full-stick start across a slope turned the robot.
+		float LeftShift = 0.0f, RightShift = 0.0f; // rad/s, taken off the targets: the same torque off both sides
+		if (Left.Kp > 0.0f && Right.Kp > 0.0f)
+		{
+			const float Over = FMath::Max3(Left.Asked - Left.Hi, Right.Asked - Right.Hi, 0.0f);
+			const float Under = FMath::Max3(Left.Lo - Left.Asked, Right.Lo - Right.Asked, 0.0f);
+			// (Both ways at once -- a turn in place past both motors -- is left to the clamps.)
+			const float Torque = (Over > 0.0f && Under <= 0.0f) ? Over : ((Under > 0.0f && Over <= 0.0f) ? -Under : 0.0f);
+			LeftShift = Torque / Left.Kp;
+			RightShift = Torque / Right.Kp;
+		}
+		const auto Servo = [this, bSeed](FName MotorId, const FSide& S, FRammsWheelState& Wheel, float Target, float Shift, float Seed) {
+			FRammsVelocityGains Gains;
+			Gains.Kp = S.Kp;
+			Gains.Ki = PID_Ki;
+			Gains.MaxIntegralTorque = PID_Ki * PID_IntegralMax;
+			FRammsVelocityServoExtras Extras;
+			Extras.FeedForwardTorque = S.FeedForward;
+			Extras.bSetIntegral = bSeed;
+			Extras.Integral = Seed;
+			// (The loop's gain changes as a carried motion's pull fades: what its integral holds stands.)
+			Extras.bKeepIntegral = true;
+			if (!(S.Lo < S.Hi) || !BaseComponent->SetMotorVelocityServo(MotorId, Target - Shift, Gains, S.Lo, S.Hi, Extras))
+			{
+				return false;
+			}
+			Wheel.AppliedTorque = FMath::Clamp(S.Asked - S.Kp * Shift, S.Lo, S.Hi);
+			return true;
+		};
+		float	   LeftPrevious = LeftError, RightPrevious = RightError;
+		const bool bLeft = Servo(LeftMotorId, Left, LeftWheelState, LeftTargetAngularVel, LeftShift, LeftSeed);
+		const bool bRight = bLeft && Servo(RightMotorId, Right, RightWheelState, RightTargetAngularVel, RightShift, RightSeed);
+		if (bLeft && bRight)
+		{
+			LeftPreviousError = LeftPrevious;
+			RightPreviousError = RightPrevious;
+			// (The loops' integrals are the backend's; these start afresh if the loops come back here.)
+			LeftIntegralError = RightIntegralError = 0.0f;
+			bServoLoops = true;
+			return;
+		}
+		// One wheel refused (the backend runs no such loop, or not yet): both here.
+	}
+	if (bSeed)
+	{
+		LeftIntegralError = LeftSeed / PID_Ki;
+		RightIntegralError = RightSeed / PID_Ki;
+	}
+
 	// Calculate PID control outputs (torque)
 	float LeftTorque = CalculatePID(LeftError, LeftIntegralError, LeftPreviousError, DeltaTime);
 	float RightTorque = CalculatePID(RightError, RightIntegralError, RightPreviousError, DeltaTime);
@@ -814,10 +973,92 @@ void URammsDifferentialDriveController::UpdateVelocityControl(float DeltaTime)
 	}
 
 	// Apply torques to wheels
+	LeftTorque += LeftExtra;
+	RightTorque += RightExtra;
 	AddCarryTorque(LeftTorque, RightTorque);
 	AddReleaseTorque(LeftTorque, RightTorque);
 	ApplyWheelTorque(LeftMotorId, LeftWheelBoneName, LeftTorque, LeftMotorParams, LeftWheelState);
 	ApplyWheelTorque(RightMotorId, RightWheelBoneName, RightTorque, RightMotorParams, RightWheelState);
+}
+
+void URammsDifferentialDriveController::UpdateGround()
+{
+	bGravityKnown = false;
+	bSupportKnown = false;
+	bLeftBears = bRightBears = true;
+	GravityTorque = FVector2D::ZeroVector;
+	GroundSlopeDeg = FVector2D::ZeroVector;
+	*DriveGround = RammsDrive::FDriveGround();
+	if (!UsesBase() || (!bDriveModeActive && !bHoldInactive)
+		|| (RammsDrive::DriveFixes() & (RammsDrive::FixGravity | RammsDrive::FixGrip | RammsDrive::FixPhysicsRate)) == 0)
+	{
+		return;
+	}
+	// Over a tenth of a second of the physics: one step's contact forces swing
+	// far wider than what a wheel carries.
+	constexpr float		WindowSeconds = 0.1f;
+	FRammsGroundSupport Support;
+	const FName			Wheels[] = { LeftMotorId, RightMotorId };
+	if (!BaseComponent->GetGroundSupport(Wheels, WindowSeconds, Support) || Support.Wheels.Num() != 2)
+	{
+		return;
+	}
+	bSupportKnown = true;
+	bLeftBears = Support.Wheels[0].bBearing;
+	bRightBears = Support.Wheels[1].bBearing;
+	*DriveGround = RammsDrive::ReduceGround(Support);
+	if (!DriveGround->bValid)
+	{
+		return;
+	}
+	bGravityKnown = true;
+	GroundSlopeDeg = FVector2D(DriveGround->GradeDeg, DriveGround->CrossFallDeg);
+	// Within what each motor has (what the stick's full torque is).
+	const double	MostLeft = LeftMotorParams.MaxTorque * TorqueMultiplier;
+	const double	MostRight = RightMotorParams.MaxTorque * TorqueMultiplier;
+	const FVector2D Torques = RammsDrive::GravityWheelTorques(*DriveGround, WheelRadius);
+	GravityTorque = FVector2D(FMath::Clamp(Torques.X, -MostLeft, MostLeft), FMath::Clamp(Torques.Y, -MostRight, MostRight));
+}
+
+FVector URammsDifferentialDriveController::GetCentreOfMassOffsetCm() const
+{
+	return bGravityKnown ? 100.0 * FVector(DriveGround->CentreAheadM, DriveGround->CentreRightM, DriveGround->CentreHeightM) : FVector::ZeroVector;
+}
+
+float URammsDifferentialDriveController::GetSupportBehindCm() const
+{
+	return bGravityKnown ? static_cast<float>(100.0 * DriveGround->SupportBehindM) : 0.0f;
+}
+
+bool URammsDifferentialDriveController::HeldLoads(FVector2D& OutHeld) const
+{
+	if (!UsesBase())
+	{
+		return false;
+	}
+	if (bParkingBrake)
+	{
+		// Braked: the motor's torque beneath the brake and what the brake holds.
+		float Left = 0.0f, Right = 0.0f;
+		if (!BaseComponent->GetMotorBrakeLoad(LeftMotorId, Left) || !BaseComponent->GetMotorBrakeLoad(RightMotorId, Right))
+		{
+			return false;
+		}
+		const double Along = (HoldLeft->bActive && HoldRight->bActive) ? BrakedAlongTorque : 0.0;
+		OutHeld = FVector2D(Along + Left, Along + Right);
+		return true;
+	}
+	if (!HoldLeft->bActive || !HoldRight->bActive)
+	{
+		return false;
+	}
+	// Under the torque hold: at rest its whole torque is the wheel's load; still
+	// braking, only its integral is (the rest brakes the robot).
+	const auto Load = [](const RammsDrive::FTorqueHold& Hold) {
+		return Hold.bFree ? 0.0 : (Hold.TargetRate == 0.0 ? Hold.LastTorque : Hold.Integral);
+	};
+	OutHeld = FVector2D(Load(*HoldLeft), Load(*HoldRight));
+	return true;
 }
 
 void URammsDifferentialDriveController::StepHold(double DeltaSeconds)
@@ -842,11 +1083,45 @@ void URammsDifferentialDriveController::StepHold(double DeltaSeconds)
 	// Braked to rest as the brake ramp brakes (BrakeDeceleration, eased in over
 	// BrakeRampInSeconds and, the stick let go, eased out as long), so a robot stops
 	// alike on either backend; without the ramp, gently, as before (HoldDecelerationCmS2).
+	const int32	 Fixes = RammsDrive::DriveFixes();
 	const bool	 bRamp = BrakeDeceleration > 0.0f;
-	const double Decel = bRamp ? static_cast<double>(BrakeDeceleration) : HoldDecelerationCmS2;
+	double		 Decel = bRamp ? static_cast<double>(BrakeDeceleration) : HoldDecelerationCmS2;
+	// No harder than the drive wheels grip with the weight moving along the
+	// robot as it brakes (as worked out when the hold began, where the ground
+	// is known), nor, for that, softer than the gentle braking without a ramp.
+	const bool bGrip = (Fixes & RammsDrive::FixGrip) != 0 && HoldGripDecel >= 0.0;
+	if (bGrip)
+	{
+		Decel = FMath::Min(Decel, FMath::Max(HoldGripDecel, HoldDecelerationCmS2));
+	}
 	const double RampIn = bRamp ? static_cast<double>(BrakeRampInSeconds) : 0.0;
-	const RammsDrive::FTorqueHoldGains GainsL = RammsDrive::TorqueHoldGains(Inertia, HoldTorque(LeftMotorId, LeftMotorParams), Radius, Decel, RampIn, RampIn);
-	const RammsDrive::FTorqueHoldGains GainsR = RammsDrive::TorqueHoldGains(Inertia, HoldTorque(RightMotorId, RightMotorParams), Radius, Decel, RampIn, RampIn);
+	RammsDrive::FTorqueHoldGains GainsL = RammsDrive::TorqueHoldGains(Inertia, HoldTorque(LeftMotorId, LeftMotorParams), Radius, Decel, RampIn, RampIn);
+	RammsDrive::FTorqueHoldGains GainsR = RammsDrive::TorqueHoldGains(Inertia, HoldTorque(RightMotorId, RightMotorParams), Radius, Decel, RampIn, RampIn);
+	GainsL.bLegacyTiming = GainsR.bLegacyTiming = (Fixes & RammsDrive::FixHoldTiming) == 0;
+	if (bGrip)
+	{
+		GainsL.MaxDecel = GainsR.MaxDecel = FMath::Max(HoldGripDecel, HoldDecelerationCmS2) / Radius;
+	}
+	// Braked as one with the robot's centre of mass off the middle between the
+	// two wheels (a base kept level across a slope), the braking wants more of
+	// the side the mass is nearer to, or it turns the robot: that side's share
+	// fed forward, from the braking the targets did over the last tick.
+	if (bGravityKnown && (Fixes & RammsDrive::FixGravity) != 0 && HoldLeft->bActive && HoldRight->bActive && !HoldLeft->bFree && !HoldRight->bFree)
+	{
+		const double Braking = 0.5 * (HoldLeft->ServoAcceleration + HoldRight->ServoAcceleration); // rad/s^2
+		const double Net = DriveGround->MassKg * (Radius / 100.0) * Braking;
+		const double Half = 0.5 * (Radius / 100.0) * RammsDrive::AccelerationTurnForce(*DriveGround, Net);
+		HoldLeft->FeedForward = -Half;
+		HoldRight->FeedForward = Half;
+	}
+	// A wheel the ground does not bear is let go of (FTorqueHold::bBearing), where the backend says.
+	if (bSupportKnown && (Fixes & RammsDrive::FixPhysicsRate) != 0)
+	{
+		HoldLeft->bBearing = bLeftBears;
+		HoldRight->bBearing = bRightBears;
+		// ...and held again the moment it bears, where the rate term runs at the physics rate.
+		HoldLeft->bRearmBearing = HoldRight->bRearmBearing = true;
+	}
 	// The two sides held as one robot: braked alike, on their mean rate, and
 	// neither turning it back by more than HoldTurnErrorCm of tread travel
 	// against the other.
@@ -859,9 +1134,32 @@ void URammsDifferentialDriveController::StepHold(double DeltaSeconds)
 	RightWheelState.TargetAngularVelocity = static_cast<float>(HoldRight->TargetRate);
 	if (UsesBase())
 	{
-		// Straight to the actuator (its range clamps it), past the motor model.
-		BaseComponent->SetMotorCommand(LeftMotorId, LeftTorque);
-		BaseComponent->SetMotorCommand(RightMotorId, RightTorque);
+		// Straight to the actuator (its range clamps it), past the motor model:
+		// where the backend runs a loop at the physics rate, the part that
+		// answers the wheel's rate there (FTorqueHold::ServoDamping), the rest
+		// fed forward; else the whole torque, once a tick.
+		const auto Command = [this, Fixes](FName MotorId, const RammsDrive::FTorqueHold& Hold, const RammsDrive::FTorqueHoldGains& Gains, float Torque) {
+			if ((Fixes & RammsDrive::FixPhysicsRate) != 0 && Hold.bActive && !Hold.bFree && Hold.ServoDamping > 0.0 && Gains.MaxTorque > 0.0)
+			{
+				FRammsVelocityGains Loop;
+				Loop.Kp = static_cast<float>(Hold.ServoDamping);
+				FRammsVelocityServoExtras Extras;
+				Extras.TargetAcceleration = static_cast<float>(Hold.ServoAcceleration);
+				Extras.FeedForwardTorque = static_cast<float>(Hold.ServoStatic);
+				// (Its integral is the hold's own, in what is fed forward: none of the speed loop's stays under it.)
+				Extras.bSetIntegral = true;
+				Extras.Integral = 0.0f;
+				if (BaseComponent->SetMotorVelocityServo(MotorId, static_cast<float>(Hold.ServoRate), Loop, -static_cast<float>(Gains.MaxTorque),
+						static_cast<float>(Gains.MaxTorque), Extras))
+				{
+					bServoLoops = true;
+					return;
+				}
+			}
+			BaseComponent->SetMotorCommand(MotorId, Torque);
+		};
+		Command(LeftMotorId, *HoldLeft, GainsL, LeftTorque);
+		Command(RightMotorId, *HoldRight, GainsR, RightTorque);
 		LeftWheelState.AppliedTorque = LeftTorque;
 		RightWheelState.AppliedTorque = RightTorque;
 	}
@@ -934,6 +1232,11 @@ void URammsDifferentialDriveController::BeginHold(double ForwardLeft, double For
 {
 	HoldLeft->Begin(LeftAngle, ForwardLeft, InitialLeft, bEase);
 	HoldRight->Begin(RightAngle, ForwardRight, InitialRight, bEase);
+	// What the wheels grip braking from this way, as the robot stands now:
+	// worked out once for the braking (the loads it follows from move as the
+	// robot brakes).
+	const double Travel = 0.5 * (ForwardLeft + ForwardRight);
+	HoldGripDecel = (bGravityKnown && Travel != 0.0) ? RammsDrive::GripBrakingDecel(*DriveGround, Travel > 0.0 ? 1.0 : -1.0) : -1.0;
 }
 
 void URammsDifferentialDriveController::ResetHoldState()
@@ -1043,6 +1346,21 @@ void URammsDifferentialDriveController::ReleaseHold()
 	// pull) fades out into the control mode's torque; what the two sides held
 	// against each other -- the robot a little twisted between them -- goes at
 	// once: faded out, it would turn the robot as it moves off.
+	// In velocity control the two speed loops begin with the wheels' loads
+	// instead (RammsDrive::ReleaseLoads: gravity's where the ground is known,
+	// else what held the robot along its way), and nothing is faded.
+	FVector2D Held;
+	if (bDriveModeActive && ControlMode == EDriveControlMode::VelocityControl && (RammsDrive::DriveFixes() & RammsDrive::FixGravity) != 0
+		&& HeldLoads(Held))
+	{
+		PendingSeed = RammsDrive::ReleaseLoads(Held, GravityTorque, bGravityKnown);
+		bPendingSeed = true;
+		ReleaseTorque = FVector2D::ZeroVector;
+		ReleaseElapsed = -1.0;
+		HoldLeft->End();
+		HoldRight->End();
+		return;
+	}
 	const double Left = HoldLeft->bActive ? HoldLeft->LastTorque : 0.0;
 	const double Right = HoldRight->bActive ? HoldRight->LastTorque : 0.0;
 	const double Along = (HoldLeft->bActive && HoldRight->bActive) ? 0.5 * (Left + Right) : 0.0;

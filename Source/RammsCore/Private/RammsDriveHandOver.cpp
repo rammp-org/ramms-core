@@ -20,8 +20,257 @@ static TAutoConsoleVariable<int32> CVarRammsDriveHoldBrakes(
 			TEXT("torque alone (0: development A/B runs only)."),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarRammsDriveFixes(
+	TEXT("ramms.Drive.Fixes"),
+	15,
+	TEXT("The differential drive's later behaviours, as bits (all on by default; development A/B runs only):\n")
+		TEXT("1 the torque hold's error terms against its target where the wheel was read, its ramp-in over the tick;\n")
+			TEXT("2 the hold's and the speed loop's rate terms run at the physics rate where the backend runs one;\n")
+				TEXT("4 the slope's loads fed forward and carried across a hold's release;\n")
+					TEXT("8 the hold's braking kept within what the drive wheels grip."),
+	ECVF_Default);
+
 namespace RammsDrive
 {
+	int32 DriveFixes()
+	{
+		return CVarRammsDriveFixes.GetValueOnGameThread();
+	}
+
+	FDriveGround ReduceGround(const FRammsGroundSupport& Support, const FVector& Up)
+	{
+		FDriveGround G;
+		if (Support.Wheels.Num() < 2 || Support.MassKg <= 0.0f)
+		{
+			return G;
+		}
+		const FRammsWheelGround& Left = Support.Wheels[0];
+		const FRammsWheelGround& Right = Support.Wheels[1];
+		if (!Left.bBearing || !Right.bBearing || Support.OtherNormalForceN <= 0.0f)
+		{
+			return G;
+		}
+		// The ground: the plane through the two drive wheels' bearing points and
+		// where the rest of the robot bears. (Not the contacts' own normals: a
+		// wheel against a kerb's edge bears on a normal far from the ground's.)
+		const FVector Mid = 0.5 * (Left.Point + Right.Point);
+		const FVector Across = Right.Point - Left.Point;
+		const double  TrackCm = Across.Size();
+		const FVector ToOther = Support.OtherPoint - Mid;
+		if (TrackCm < 1.0)
+		{
+			return G;
+		}
+		const FVector Lateral = Across / TrackCm;
+		FVector		  Normal = FVector::CrossProduct(Lateral, ToOther);
+		// (The other support must lie off the drive wheels' line to make a plane.)
+		if (Normal.Size() < 5.0)
+		{
+			return G;
+		}
+		Normal.Normalize();
+		const FVector UpUnit = Up.GetSafeNormal();
+		if (FVector::DotProduct(Normal, UpUnit) < 0.0)
+		{
+			Normal = -Normal;
+		}
+		if (FVector::DotProduct(Normal, UpUnit) < FMath::Cos(FMath::DegreesToRadians(FDriveGround::MaxSlopeDeg)))
+		{
+			return G;
+		}
+		// Ahead: across the ground, square to the drive wheels' line (the engine's
+		// axes: ahead is right cross up).
+		const FVector	 Ahead = FVector::CrossProduct(Lateral, Normal).GetSafeNormal();
+		constexpr double Gravity = 9.81;
+		const double	 Weight = Support.MassKg * Gravity;
+		const FVector	 Pull = -UpUnit * Weight; // N
+		const FVector	 Arm = (Support.CentreOfMass - Mid) / 100.0;
+		G.MassKg = Support.MassKg;
+		G.AlongForceN = FVector::DotProduct(Pull, Ahead);
+		G.NormalWeightN = -FVector::DotProduct(Pull, Normal);
+		// Gravity's moment about the ground's normal through the drive wheels'
+		// midpoint, held by the two wheels' forces half a track either side: a
+		// force F ahead at the right wheel turns the robot by -F track / 2 about
+		// that normal (right cross ahead is down), at the left by +F track / 2.
+		const double Moment = FVector::DotProduct(Normal, FVector::CrossProduct(Arm, Pull));
+		G.TurnForceN = 2.0 * Moment / (TrackCm / 100.0);
+		G.CentreAheadM = FVector::DotProduct(Arm, Ahead);
+		G.CentreHeightM = FVector::DotProduct(Arm, Normal);
+		G.CentreRightM = FVector::DotProduct(Arm, Lateral);
+		G.TrackM = TrackCm / 100.0;
+		G.SupportBehindM = -FVector::DotProduct(ToOther, Ahead) / 100.0;
+		G.LeftLoadN = Left.NormalForceN;
+		G.RightLoadN = Right.NormalForceN;
+		G.Friction = (Left.Friction > 0.0f && Right.Friction > 0.0f) ? FMath::Min(Left.Friction, Right.Friction) : 0.0;
+		G.GradeDeg = FMath::RadiansToDegrees(FMath::Asin(FMath::Clamp(FVector::DotProduct(Ahead, UpUnit), -1.0, 1.0)));
+		G.CrossFallDeg = -FMath::RadiansToDegrees(FMath::Asin(FMath::Clamp(FVector::DotProduct(Lateral, UpUnit), -1.0, 1.0)));
+		G.bValid = true;
+		return G;
+	}
+
+	FVector2D GravityWheelTorques(const FDriveGround& Ground, double RadiusCm)
+	{
+		if (!Ground.bValid || RadiusCm <= 0.0)
+		{
+			return FVector2D::ZeroVector;
+		}
+		const double Radius = RadiusCm / 100.0;
+		double		 Left = Radius * 0.5 * (-Ground.AlongForceN - Ground.TurnForceN);
+		double		 Right = Radius * 0.5 * (-Ground.AlongForceN + Ground.TurnForceN);
+		if (Ground.Friction > 0.0)
+		{
+			// No more than each tyre grips: fed more, a wheel would only spin.
+			const double MostLeft = Ground.Friction * FMath::Max(Ground.LeftLoadN, 0.0) * Radius;
+			const double MostRight = Ground.Friction * FMath::Max(Ground.RightLoadN, 0.0) * Radius;
+			Left = FMath::Clamp(Left, -MostLeft, MostLeft);
+			Right = FMath::Clamp(Right, -MostRight, MostRight);
+		}
+		return FVector2D(Left, Right);
+	}
+
+	void GravityWheelForces(TConstArrayView<FSupportWheel> Wheels, const FVector& Ahead, TArray<double>& OutForces)
+	{
+		OutForces.Init(0.0, Wheels.Num());
+		const FVector Up = FVector::UpVector;
+		const FVector F = FVector(Ahead.X, Ahead.Y, 0.0).GetSafeNormal();
+		if (F.IsNearlyZero())
+		{
+			return;
+		}
+		// Each surface's push on its wheel, the level part: N times the normal's
+		// level part, which points downhill; the wheels' traction is its opposite.
+		auto Level = [](const FSupportWheel& W) {
+			const double K = FMath::Sqrt(1.0 + W.Gradient.SizeSquared());
+			return FVector(-W.Gradient.X, -W.Gradient.Y, 0.0) * (W.NormalForceN / K);
+		};
+		// Where the sideways part is held: the wheels that hold sideways, by their loads.
+		FVector Centre = FVector::ZeroVector;
+		double	Holding = 0.0, Driving = 0.0;
+		FVector DrivenCentre = FVector::ZeroVector;
+		for (const FSupportWheel& W : Wheels)
+		{
+			if (W.NormalForceN <= 0.0)
+			{
+				continue;
+			}
+			if (W.bHoldsSideways)
+			{
+				Centre += W.Point * W.NormalForceN;
+				Holding += W.NormalForceN;
+			}
+			if (W.bDriven)
+			{
+				DrivenCentre += W.Point * W.NormalForceN;
+				Driving += W.NormalForceN;
+			}
+		}
+		if (Driving <= 0.0)
+		{
+			return;
+		}
+		Centre = Holding > 0.0 ? Centre / Holding : DrivenCentre / Driving;
+		// What the driven wheels must give: the force along Ahead, and the moment
+		// about the vertical through Centre (the sideways part acts there).
+		double Along = 0.0, Moment = 0.0;
+		for (const FSupportWheel& W : Wheels)
+		{
+			if (W.NormalForceN <= 0.0)
+			{
+				continue;
+			}
+			const FVector Push = Level(W);
+			Along -= FVector::DotProduct(Push, F);
+			Moment -= FVector::DotProduct(Up, FVector::CrossProduct((W.Point - Centre) / 100.0, Push));
+		}
+		// Least forces weighed by load: F_i = N_i (a + b m_i), m_i the moment a unit force ahead at wheel i gives.
+		double								SN = 0.0, SNm = 0.0, SNmm = 0.0;
+		TArray<double, TInlineAllocator<8>> Arm;
+		Arm.Init(0.0, Wheels.Num());
+		for (int32 i = 0; i < Wheels.Num(); ++i)
+		{
+			const FSupportWheel& W = Wheels[i];
+			if (!W.bDriven || W.NormalForceN <= 0.0)
+			{
+				continue;
+			}
+			Arm[i] = FVector::DotProduct(Up, FVector::CrossProduct((W.Point - Centre) / 100.0, F));
+			SN += W.NormalForceN;
+			SNm += W.NormalForceN * Arm[i];
+			SNmm += W.NormalForceN * Arm[i] * Arm[i];
+		}
+		const double Det = SN * SNmm - SNm * SNm;
+		// (Driven wheels all in one line along Ahead cannot hold a moment: the force alone.)
+		const bool	 bTurn = Det > 1e-4 * SN * SN;
+		const double A = bTurn ? (Along * SNmm - Moment * SNm) / Det : Along / SN;
+		const double B = bTurn ? (Moment * SN - Along * SNm) / Det : 0.0;
+		for (int32 i = 0; i < Wheels.Num(); ++i)
+		{
+			const FSupportWheel& W = Wheels[i];
+			if (W.bDriven && W.NormalForceN > 0.0)
+			{
+				OutForces[i] = W.NormalForceN * (A + B * Arm[i]);
+			}
+		}
+	}
+
+	double AccelerationTurnForce(const FDriveGround& Ground, double NetForceN)
+	{
+		if (!Ground.bValid || Ground.TrackM <= 0.0)
+		{
+			return 0.0;
+		}
+		// F_left (y + track / 2) + F_right (y - track / 2) = 0 with F_left + F_right = Net.
+		return 2.0 * Ground.CentreRightM * NetForceN / Ground.TrackM;
+	}
+
+	double GripBrakingDecel(const FDriveGround& Ground, double TravelSign, double GripShare)
+	{
+		if (!Ground.bValid || Ground.Friction <= 0.0 || Ground.MassKg <= 0.0 || TravelSign == 0.0)
+		{
+			return -1.0;
+		}
+		const double L = Ground.SupportBehindM;
+		if (FMath::Abs(L) < 0.05)
+		{
+			return -1.0;
+		}
+		// The drive wheels' load with a force F ahead on the robot at the ground:
+		// N(F) = A - B F.
+		const double A = (Ground.CentreAheadM + L) * Ground.NormalWeightN / L;
+		const double B = Ground.CentreHeightM / L;
+		if (A <= 0.0)
+		{
+			return -1.0;
+		}
+		// Braked alike, the lighter wheel lets go first: its share of the load, as it stands.
+		const double Loads = Ground.LeftLoadN + Ground.RightLoadN;
+		const double Lighter = Loads > 0.0 ? FMath::Clamp(FMath::Min(Ground.LeftLoadN, Ground.RightLoadN) / Loads, 0.3, 0.5) : 0.5;
+		const double Mu = GripShare * Ground.Friction * 2.0 * Lighter;
+		// Braking pushes against the travel.
+		const double	 Sign = TravelSign > 0.0 ? -1.0 : 1.0;
+		const double	 Gives = 1.0 + Mu * Sign * B;
+		constexpr double Unbounded = 1.0e6;
+		if (Gives <= 0.05)
+		{
+			// The weight comes onto the drive wheels faster than the braking asks grip of them.
+			return Unbounded;
+		}
+		const double MostForce = Mu * A / Gives;
+		// The force brakes the robot and holds gravity's pull along its way (or is helped by it).
+		const double Travel = TravelSign > 0.0 ? 1.0 : -1.0;
+		return FMath::Max(0.0, (MostForce - Travel * Ground.AlongForceN) / Ground.MassKg * 100.0);
+	}
+
+	FVector2D ReleaseLoads(const FVector2D& Held, const FVector2D& Model, bool bModelKnown)
+	{
+		if (bModelKnown)
+		{
+			return Model;
+		}
+		const double Along = 0.5 * (Held.X + Held.Y);
+		return FVector2D(Along, Along);
+	}
+
 	bool HoldWhenIdleEnabled()
 	{
 		return CVarRammsDriveHoldWhenIdle.GetValueOnGameThread() != 0;
@@ -594,6 +843,10 @@ namespace RammsDrive
 	{
 		bActive = true;
 		bFree = false;
+		bFreeUnloaded = false;
+		UnloadedTicks = 0;
+		bBearing = true;
+		ServoStatic = ServoDamping = ServoRate = ServoAcceleration = 0.0;
 		OffTicks = 0;
 		Target = Angle;
 		TargetRate = Rate;
@@ -613,9 +866,16 @@ namespace RammsDrive
 
 	double FTorqueHold::Step(double Angle, double Rate, double DeltaSeconds, const FTorqueHoldGains& Gains)
 	{
+		const bool	 bBears = bBearing;
+		const bool	 bRearm = bRearmBearing;
+		const double Extra = FeedForward;
+		bBearing = true;
+		bRearmBearing = false;
+		FeedForward = 0.0;
 		if (!bActive)
 		{
 			LastTorque = 0.0;
+			ServoStatic = ServoDamping = ServoRate = ServoAcceleration = 0.0;
 			return 0.0;
 		}
 		if (DeltaSeconds <= 0.0 && bStepped)
@@ -647,6 +907,7 @@ namespace RammsDrive
 			}
 		}
 		const double RateWas = TargetRate;
+		double		 LeadThisStep = 0.0;
 		// The target brakes from where the wheel was turning to rest, then stays;
 		// twice as hard while the wheel runs on ahead of it (a slope pulling it
 		// on), so that downhill the loop brakes it sooner and harder; begun
@@ -664,9 +925,23 @@ namespace RammsDrive
 			}
 			bPulledThisBraking = bPulledThisBraking || (PulledTicks >= PulledOnTicks && !bCaughtUpThisBraking);
 			// Eased in over the gains' RampInSeconds: braking from none, not all at once.
+			const double BrakedWas = BrakingSeconds;
 			BrakingSeconds += Dt;
-			const double RampIn = Gains.RampInSeconds > 0.0 ? FMath::Min(1.0, BrakingSeconds / Gains.RampInSeconds) : 1.0;
-			const double Full = RampIn * (bDecided ? Scale : (bPulledOn ? PulledOnDecelScale : 1.0)) * Gains.Decel;
+			// (Its mean over the tick: the target slows over the tick by the braking's whole
+			// rise through it, whatever the tick's length. Taken at the tick's end, as it was,
+			// a coarse tick braked harder sooner.)
+			const auto RampArea = [&Gains](double S) {
+				return S <= Gains.RampInSeconds ? 0.5 * S * S / Gains.RampInSeconds : S - 0.5 * Gains.RampInSeconds;
+			};
+			const double RampIn = Gains.RampInSeconds <= 0.0 ? 1.0
+				: (Gains.bLegacyTiming || Dt <= 0.0)		 ? FMath::Min(1.0, BrakingSeconds / Gains.RampInSeconds)
+															 : (RampArea(BrakingSeconds) - RampArea(BrakedWas)) / Dt;
+			double		 Full = RampIn * (bDecided ? Scale : (bPulledOn ? PulledOnDecelScale : 1.0)) * Gains.Decel;
+			if (Gains.MaxDecel > 0.0)
+			{
+				// No harder than the wheels grip, a slope pulling the robot on or not.
+				Full = FMath::Min(Full, Gains.MaxDecel);
+			}
 			const double Decel = (bEaseToRest && !bPulledThisBraking && Full > 0.0)
 				? Full * FMath::Clamp(FMath::Abs(TargetRate) / (Full * (Gains.TaperSeconds > 0.0 ? Gains.TaperSeconds : BrakeTaperSeconds)), BrakeTaperFloor, 1.0)
 				: Full;
@@ -674,29 +949,47 @@ namespace RammsDrive
 			if (Decel <= 0.0 || FMath::Abs(TargetRate) <= Slow)
 			{
 				const double ToRest = Decel > 0.0 ? FMath::Abs(TargetRate) / Decel : 0.0;
-				Target += 0.5 * TargetRate * ToRest;
+				LeadThisStep = 0.5 * TargetRate * ToRest;
+				Target += LeadThisStep;
 				TargetRate = 0.0;
 			}
 			else
 			{
 				const double Next = TargetRate - FMath::Sign(TargetRate) * Slow;
-				Target += 0.5 * (TargetRate + Next) * Dt;
+				LeadThisStep = 0.5 * (TargetRate + Next) * Dt;
+				Target += LeadThisStep;
 				TargetRate = Next;
 			}
 		}
 		// A wheel that is not carrying (in the air) is let go of rather than
 		// spun up by gains set for one that is; held again once it is slow.
+		UnloadedTicks = bBears ? 0 : (Dt > 0.0 ? UnloadedTicks + 1 : UnloadedTicks);
+		if (!bFree && UnloadedTicks >= UnloadedTicksToFree)
+		{
+			// Bearing nothing: let go of, what it held kept for when it bears again.
+			bFree = true;
+			bFreeUnloaded = true;
+			OffTicks = 0;
+		}
 		if (bFree)
 		{
-			if (FMath::Abs(Rate) >= RearmRadS)
+			const bool bSlow = FMath::Abs(Rate) < RearmRadS;
+			if ((!bSlow && !(bRearm && bBears)) || (bFreeUnloaded && !bBears))
 			{
 				LastTorque = 0.0;
+				ServoStatic = ServoDamping = ServoRate = ServoAcceleration = 0.0;
 				return 0.0;
 			}
 			bFree = false;
 			Target = Angle;
-			TargetRate = 0.0;
-			Integral = 0.0;
+			// (Slow: held where it is. Still turning but known to bear: braked from its rate.)
+			TargetRate = bSlow ? 0.0 : Rate;
+			BrakingSeconds = 0.0;
+			if (!bFreeUnloaded)
+			{
+				Integral = 0.0;
+			}
+			bFreeUnloaded = false;
 		}
 		// Off its target by FreeSpinRadS the way the loop's own last torque
 		// drove it, FreeSpinTicks ticks running: a wheel carrying the robot that
@@ -707,8 +1000,10 @@ namespace RammsDrive
 		{
 			OffTicks = 0;
 			bFree = true;
+			bFreeUnloaded = false;
 			Integral = 0.0;
 			LastTorque = 0.0;
+			ServoStatic = ServoDamping = ServoRate = ServoAcceleration = 0.0;
 			return 0.0;
 		}
 		// Settling: a wheel running on past where its target stopped is held where it
@@ -739,21 +1034,42 @@ namespace RammsDrive
 				}
 			}
 		}
-		const double Error = Target - Angle;
+		// The wheel was read where the target stood before this Step moved it on: the
+		// error terms are taken against the target there (what the braking moved it by
+		// this Step taken off again; a catch-up or a settling moves both alike), and
+		// the move's braking is fed forward for the tick to come. (As it was: against
+		// the target moved on, FTorqueHoldGains::bLegacyTiming.)
+		const double Lead = Gains.bLegacyTiming ? 0.0 : LeadThisStep;
+		const double RateRef = Gains.bLegacyTiming ? TargetRate : RateWas;
+		const double Error = Target - Lead - Angle;
 		const double Trial = Integral + Gains.Ki * Error * Dt;
 		// The braking fed forward: what the wheel's share of the robot needs to
 		// slow as the target does (a slope's pull is the integral's to find).
-		const double Braking = Dt > 0.0 ? Gains.Inertia * (TargetRate - RateWas) / Dt : 0.0;
-		double		 Torque = Gains.Kp * Error + Gains.Kd * (TargetRate - Rate) + Trial + Braking;
+		const double RateSlope = Dt > 0.0 ? (TargetRate - RateWas) / Dt : 0.0;
+		const double Braking = Gains.Inertia * RateSlope;
+		double		 Torque = Gains.Kp * Error + Gains.Kd * (RateRef - Rate) + Trial + Braking + Extra;
+		double		 Held = Trial;
 		if (Gains.MaxTorque > 0.0 && FMath::Abs(Torque) > Gains.MaxTorque)
 		{
 			// At the limit: the integral held where it was, so it does not wind up.
 			Torque = FMath::Clamp(Torque, -Gains.MaxTorque, Gains.MaxTorque);
+			Held = Integral;
 		}
 		else
 		{
 			Integral = Gains.MaxTorque > 0.0 ? FMath::Clamp(Trial, -Gains.MaxTorque, Gains.MaxTorque) : Trial;
+			Held = Integral;
 		}
+		// Taken apart for a loop at the physics rate: all but the rate term, and the
+		// rate term's reference as it moves through the tick to come.
+		ServoStatic = Gains.Kp * Error + Held + Braking + Extra;
+		if (Gains.MaxTorque > 0.0)
+		{
+			ServoStatic = FMath::Clamp(ServoStatic, -Gains.MaxTorque, Gains.MaxTorque);
+		}
+		ServoDamping = Gains.Kd;
+		ServoRate = RateRef;
+		ServoAcceleration = Gains.bLegacyTiming ? 0.0 : RateSlope;
 		LastTorque = Torque;
 		return Torque;
 	}

@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
 #include "RammsMotorSpec.h"
+#include "RammsActuationBackend.h"
 #include "RammsRobotBaseComponent.generated.h"
 
 class USkeletalMeshComponent;
@@ -143,6 +144,17 @@ public:
 	 *  ReleaseMotor or command zero to stop the motor itself. */
 	UFUNCTION(BlueprintCallable, Category = "Robot|Motors")
 	void ClearMotorVelocityCommand(FName MotorId);
+
+	/**
+	 * A torque (N*m, the robot's sense) added to the output of the speed loop
+	 * SetMotorVelocityCommand runs on a Torque motor, until the motor's next
+	 * velocity command (which clears it: a caller that feeds forward gives it
+	 * after each command): what the caller knows the wheel needs at the speed
+	 * asked -- its share of a slope's pull -- so that the loop's integral does
+	 * not have to find it. Nothing on a motor not under a velocity command.
+	 * (Plain C++.)
+	 */
+	void SetMotorVelocityFeedForward(FName MotorId, float TorqueNm);
 
 	/** The speed this motor is being driven at, if it is. */
 	UFUNCTION(BlueprintPure, Category = "Robot|Motors")
@@ -309,6 +321,36 @@ public:
 	 *  a reading. */
 	bool GetMotorEffort(FName MotorId, double WindowSeconds, FRammsMotorEffort& Out) const;
 
+	/**
+	 * Drive a Torque motor at a speed with the caller's own loop
+	 * (IRammsActuationBackend::SetVelocityServo), everything in the robot's
+	 * sense: RadiansPerSecond the target, Gains the loop's, [MinNm, MaxNm] its
+	 * output's range (none when MinNm >= MaxNm), Extras the target's own rate
+	 * of change, a torque fed forward and, if asked, the integral to begin
+	 * with. Given every tick, as SetMotorVelocityCommand's loop is by the
+	 * base. True when the backend runs it at the physics rate; false when it
+	 * cannot (nothing is then driven: the caller closes its loop itself and
+	 * commands the torque). A direct SetMotorCommand, a velocity command or a
+	 * release on the motor ends it.
+	 */
+	bool SetMotorVelocityServo(FName MotorId, float RadiansPerSecond, const FRammsVelocityGains& Gains, float MinNm, float MaxNm,
+		const FRammsVelocityServoExtras& Extras);
+
+	/** The integral (N*m, the robot's sense) of the speed loop the backend
+	 *  runs on this motor (SetMotorVelocityServo, SetMotorVelocityCommand).
+	 *  False: none. */
+	bool GetMotorVelocityServoIntegral(FName MotorId, float& OutNm) const;
+
+	/** The torque (N*m, the robot's sense) the motor's engaged brake holds now
+	 *  (IRammsActuationBackend::GetMotorBrakeLoad). False: not braked, or the
+	 *  backend cannot say. */
+	bool GetMotorBrakeLoad(FName MotorId, float& OutNm) const;
+
+	/** What the robot stands on and where its mass is
+	 *  (IRammsActuationBackend::GetGroundSupport). False: the backend cannot
+	 *  say. */
+	bool GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const;
+
 	/** True if the registry contains a motor with this Id. */
 	UFUNCTION(BlueprintPure, Category = "Robot|Motors")
 	bool HasMotor(FName MotorId) const;
@@ -413,10 +455,14 @@ private:
 	{
 		float Target = 0.0f;   // rad/s, robot sense
 		float Integral = 0.0f; // N.m accumulated by the Ki term
+		/** SetMotorVelocityFeedForward: added to the loop's output (N*m, the robot's sense). */
+		float FeedForward = 0.0f;
 	};
 
 	/** Motors under velocity command, by Id. */
 	TMap<FName, FVelocityDrive> VelocityDrives;
+	/** Motors a caller's own speed loop runs on in the backend (SetMotorVelocityServo). */
+	TSet<FName> VelocityServos;
 
 	/** Velocity-commanded motors that are position servos (warned once each). */
 	TSet<FName> WarnedVelocityOnPosition;
