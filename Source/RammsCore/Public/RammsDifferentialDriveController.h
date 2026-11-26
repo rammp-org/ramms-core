@@ -256,14 +256,19 @@ public:
 	//  - begins a hold with them (bHoldWhenIdle), rather than letting the robot
 	//    sag while the hold's integral finds them;
 	//  - keeps the hold's braking within what the drive wheels grip as the
-	//    weight moves along the robot (stopping from reverse it moves off them).
+	//    weight moves along the robot (stopping from reverse with the other
+	//    wheels behind, it moves off them), and within what leaves the other
+	//    wheels on the ground where it moves onto the drive wheels instead
+	//    (RammsDrive::GripBrakingDecel).
 	// And when a hold lets go the speed loops begin with those loads (not from
 	// nothing, and not with what each wheel was held with: RammsDrive::
-	// ReleaseLoads says why): without them a robot turned 10 deg in the first
-	// second of a start across a 6 deg slope while the two loops found the
-	// turning moment. A side asked for more than its motor has takes the same
-	// off both sides' speeds, so that what the two sides hold against each
-	// other stands. Zero on level ground.
+	// ReleaseLoads says why): without them a robot started across a slope
+	// turns downhill while the two loops find the turning moment. A side
+	// asked for more than its motor has takes the same off both sides'
+	// speeds, so that what the two sides hold against each other stands. Zero
+	// on level ground. What the robot stands on need not be one plane: each
+	// thing that bears is taken on its own surface (RammsDrive::FDriveGround),
+	// so a level step, the foot of a ramp or a twist asks only what it does.
 	//
 	// And where that backend runs a speed loop at the physics rate
 	// (URammsRobotBaseComponent::SetMotorVelocityServo: MuJoCo), the part of
@@ -789,10 +794,31 @@ private:
 	bool								bRightBears = true;
 	FVector2D							GravityTorque = FVector2D::ZeroVector;
 	FVector2D							GroundSlopeDeg = FVector2D::ZeroVector;
-	/** Read what the robot stands on (once a tick). */
-	void UpdateGround();
+	/** The last reading's torques (N.m: left, right), and how much of them is fed forward (0..1): GravityTorque
+	 *  is their product. A reading that drops out stands a moment, then fades out, and one that returns fades
+	 *  in (UpdateGround), so bGravityFed (something is fed forward) can stand after bGravityKnown (read this
+	 *  tick) has gone. GravityUnknownSeconds: how long there has been no reading. */
+	FVector2D GravityModel = FVector2D::ZeroVector;
+	double	  GravityBlend = 0.0;
+	double	  GravityUnknownSeconds = 0.0;
+	/** What the fade put on the feed this tick (N.m: left, right; taken off it: negative): handed to the speed
+	 *  loops' integrals the other way, so the wheels' torque does not change by the fade. */
+	FVector2D GravityFadeDelta = FVector2D::ZeroVector;
+	bool	  bGravityFed = false;
+	bool	  bGravityEverKnown = false;
+	/** Read what the robot stands on (once a tick; DeltaSeconds of the physics' time since the last). */
+	void UpdateGround(double DeltaSeconds);
+	/** Nothing fed forward and nothing kept: the drive does not have the robot, or the simulation was reset. */
+	void ResetGravityFeed();
+	/** A hold lets go, or the brakes open, into velocity control: hand what the wheels were held with (Held, N.m:
+	 *  left, right; RammsDrive::ReleaseLoads) to the speed loops -- their integrals begin with it on the loops'
+	 *  next tick, or, where they have no integral, what is not fed forward anyway fades out (AddReleaseTorque). */
+	void HandOnHeldLoads(const FVector2D& Held);
 	/** A loop of this drive ran in the backend at the physics rate this tick. */
 	bool bServoLoops = false;
+	/** The speed loops of velocity control are running in the backend, begun by this drive and not ended since
+	 *  (by a hold, the brakes, another mode having the wheels): their integrals are this drive's own. */
+	bool bSpeedLoopsLive = false;
 	/** What the two speed loops begin with on the next velocity-control tick (N.m: left, right): what each wheel
 	 *  was held with when a hold let go or the brakes opened (RammsDrive::ReleaseLoads). Dropped by a tick that
 	 *  does not drive. */
@@ -801,9 +827,14 @@ private:
 	/** What each wheel is held with now (N.m: left, right), braked or under the torque hold; false where
 	 *  nothing holds them. */
 	bool HeldLoads(FVector2D& OutHeld) const;
-	/** The most (cm/s^2) the hold begun last may brake at for the wheels' grip (RammsDrive::GripBrakingDecel);
-	 *  under 0: no limit. */
+	/** The most (cm/s^2) the hold begun last may brake at for the wheels' grip and for the rest of the robot to
+	 *  stay down (RammsDrive::GripBrakingDecel); under 0: no limit. Read once for the hold, where the robot
+	 *  stands as it begins (HoldTravelSign: the way it was travelling) or on the first tick after on which the
+	 *  ground is known (bHoldGripRead). */
 	double HoldGripDecel = -1.0;
+	double HoldTravelSign = 0.0;
+	bool   bHoldGripRead = false;
+	void   ReadHoldGrip();
 
 public:
 private:

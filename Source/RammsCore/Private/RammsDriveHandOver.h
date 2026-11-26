@@ -499,11 +499,11 @@ namespace RammsDrive
 		 * tick to come, and feeds the braking of that move forward. As it was,
 		 * the error terms were then taken against the target moved on -- the
 		 * rate term charging the wheel for not yet having slowed as the target
-		 * is about to (on top of the braking fed forward for the same slowing:
-		 * at a 62.5 ms tick 28 N.m on 46), the angle term driving it on by the
-		 * tick's travel -- and the ramp-in was taken at the end of the tick,
-		 * so that a coarser tick braked harder sooner (62 % of the whole on the
-		 * first tick at 16 a second, 17 % at 60). Now both error terms are
+		 * is about to (on top of the braking fed forward for the same slowing,
+		 * and the more of it the coarser the tick), the angle term driving it
+		 * on by the tick's travel -- and the ramp-in was taken at the end of
+		 * the tick, so that a coarser tick braked harder sooner (a tick's
+		 * length over RampInSeconds of the whole on the first tick). Now both error terms are
 		 * taken against the target where it stood when the wheel was read, and
 		 * the ramp-in is its mean over the tick.
 		 */
@@ -513,6 +513,9 @@ namespace RammsDrive
 	/** The share of a motor's torque the target's braking may take at most
 	 *  (TorqueHoldGains): the rest is the loop's. */
 	constexpr double TorqueDecelShare = 0.8;
+	/** The development switch ramms.Drive.BrakeTorqueShare, for A/B runs: TorqueDecelShare, or what it is
+	 *  set to. */
+	double TorqueDecelShareNow();
 
 	/** Gains for a wheel carrying InertiaKgM2 of the robot (its share of the
 	 *  mass times the radius squared) with a motor of MaxTorqueNm: a loop of
@@ -716,20 +719,46 @@ namespace RammsDrive
 	// axle -- as a difference between them. Both follow from where the robot's
 	// mass is and what it stands on (FRammsGroundSupport), with no figure of
 	// the robot's typed in.
+	//
+	// What it stands on need not be one plane: the foot or the crest of a
+	// ramp, a threshold, a kerb's top with the road beside it, a twist between
+	// two cross falls. So nothing is fitted through the points the robot bears
+	// on. Each thing that bears is taken on its own surface (the normal its
+	// contacts bear along): the ground under the drive wheels is the surface
+	// those two bear on, and what the wheels must hold is gravity's pull along
+	// it together with the part along it of every other surface's push on the
+	// robot. On one plane that part is nothing and the pull is the plane's; on
+	// a level step it is nothing at all, whatever heights the wheels stand at;
+	// with the other wheels on a ramp the drive wheels have not reached, it is
+	// the ramp's push back on them.
+	//
+	// The turning moment is worked out for drive wheels that bear on a point
+	// and other wheels that hold nothing sideways. A tyre that bears on points
+	// apart across its tread (a flat cylinder in a simulator) holds a turning
+	// moment of its own by friction, so such a robot keeps its heading across
+	// a slope with less between its two motors than is fed here, and the tyres
+	// take the difference. That was tried the other way -- only what is beyond
+	// the tyres' own hold fed forward -- and left out: it gave up the straight
+	// start across a slope for nothing measurable elsewhere.
 
 	/** What a differential drive stands on, reduced to what its wheels' loads follow from. */
 	struct FDriveGround
 	{
-		/** Both drive wheels bear, something else does, and the three make a plane within MaxSlopeDeg of level. */
+		/** Both drive wheels bear, on a surface within MaxSlopeDeg of level. */
 		bool					bValid = false;
 		static constexpr double MaxSlopeDeg = 30.0;
+		/** A body other than the drive wheels bearing on a surface further than this from the drive wheels'
+		 *  is against an edge or a face, not standing on ground: its push is not gravity's to hold (it is
+		 *  as hard as the drive pushes the robot against it, and fed forward would feed itself). */
+		static constexpr double MaxOtherSlopeDeg = 20.0;
 		double					MassKg = 0.0;
-		/** Gravity's pull on the robot along its way over the ground (N; negative pulls it back) and the
-		 *  robot's weight normal to the ground (N). */
+		/** What pulls the robot along its way over the ground under the drive wheels (N; negative pulls it
+		 *  back): gravity's part along it and the other surfaces' push along it. And the robot's weight
+		 *  normal to that ground (N). */
 		double AlongForceN = 0.0;
 		double NormalWeightN = 0.0;
-		/** What the right drive wheel must push forward more than the left to hold gravity's turning moment
-		 *  about the drive wheels (N). */
+		/** What the right drive wheel must push forward more than the left to hold the turning moment about
+		 *  the drive wheels of gravity and of the surfaces' push (N). */
 		double TurnForceN = 0.0;
 		/** The centre of mass: ahead of the drive wheels' contact line along the ground (m; negative behind),
 		 *  and above the ground (m). */
@@ -740,8 +769,16 @@ namespace RammsDrive
 		double CentreRightM = 0.0;
 		/** The drive wheels' bearing points apart (m). */
 		double TrackM = 0.0;
-		/** Where the rest of the robot bears, behind the drive wheels' contact line (m; negative ahead). */
+		/** Where the rest of the robot bears, behind the drive wheels' contact line (m; negative ahead): all
+		 *  of it together, by load. For a log: with supports either side of the drive wheels it is no lever
+		 *  arm. */
 		double SupportBehindM = 0.0;
+		/** The rest of the robot ahead of the drive wheels' line and behind it, each side on its own: what
+		 *  it bears (N) and how far from the line (m, by load; 0 where that side bears nothing). */
+		double OtherAheadN = 0.0;
+		double OtherAheadM = 0.0;
+		double OtherBehindN = 0.0;
+		double OtherBehindM = 0.0;
 		/** The drive wheels' loads (N: left, right) and the lesser of their contacts' friction coefficients (0: not known). */
 		double LeftLoadN = 0.0;
 		double RightLoadN = 0.0;
@@ -752,7 +789,8 @@ namespace RammsDrive
 	};
 
 	/** Support (its wheels the left and the right drive wheel, in that order) reduced; not valid where the
-	 *  robot does not stand on both and something else. Up is the world's (gravity straight down it). */
+	 *  robot does not stand on both, or the backend gives no surface for them. Up is the world's (gravity
+	 *  straight down it). */
 	FDriveGround ReduceGround(const FRammsGroundSupport& Support, const FVector& Up = FVector::UpVector);
 
 	/** The torque (N.m: X left, Y right) the two drive wheels of RadiusCm need to hold the robot against
@@ -772,24 +810,45 @@ namespace RammsDrive
 
 	/** The share of a tyre's grip braking may ask for (GripBrakingDecel): the rest is margin. */
 	constexpr double BrakingGripShare = 0.8;
+	/** The share of the load on the wheels the weight is thrown off that braking may take from them
+	 *  (GripBrakingDecel): the rest keeps them on the ground. */
+	constexpr double BrakingPitchShare = 0.8;
+	/** The development switch ramms.Drive.BrakePitchShare, for A/B runs: BrakingPitchShare, or what it is
+	 *  set to (0 or less: braking is not kept within it). */
+	double BrakingPitchShareNow();
 
 	/**
-	 * The most (cm/s^2) the two drive wheels can slow the robot at, travelling
-	 * the way of TravelSign (+1 ahead, -1 back), before a tyre lets go: the
-	 * braking force acts at the ground under a centre of mass above it, so the
-	 * weight moves along the robot as it brakes -- off the drive wheels when
-	 * the rest of the robot's support lies the way the weight is thrown
-	 * (stopping from reverse with the other wheels behind the drive wheels) --
-	 * and what the tyres grip moves with it; gravity's pull along the way is
-	 * braked too, or helps. With N the drive wheels' load braking with force F
-	 * (signed, forward on the robot), N = ((c + L) W - h F) / L for the centre
-	 * of mass c ahead of the drive wheels and h up, the other support L behind
-	 * and W the weight normal to the ground, and the tyres hold while
-	 * |F| <= GripShare x friction x N (the lighter wheel's share of N, braked
-	 * alike with the other). Negative where it cannot be said (Ground not
-	 * valid, no friction known): no limit then.
+	 * The most (cm/s^2) the two drive wheels may slow the robot at, travelling
+	 * the way of TravelSign (+1 ahead, -1 back). The braking force acts at the
+	 * ground under a centre of mass h above it, so the weight is thrown the
+	 * way the robot travels, by h F over the distance between what it comes
+	 * off and what takes it. Two things bound the force F, by which of the
+	 * robot's other supports lie that way:
+	 *
+	 *  - Something bears on that side (stopping from reverse with the other
+	 *    wheels behind the drive wheels): the weight goes onto it, at worst
+	 *    all of it off the drive wheels, N = N0 - h F / L for L its distance
+	 *    from the drive wheels' line, and the tyres hold while
+	 *    F <= GripShare x friction x N (the lighter wheel's share of N, braked
+	 *    alike with the other). N0 is what the drive wheels bear: with the
+	 *    rest of the robot all on that one side, what follows from the centre
+	 *    of mass (and no more than they are measured to bear); with supports
+	 *    on both sides, where no such figure follows (the load is shared by
+	 *    how stiffly each stands), what they are measured to bear.
+	 *  - Nothing bears on that side (stopping from ahead with the other
+	 *    wheels behind): the weight comes onto the drive wheels themselves,
+	 *    off the supports behind the travel, which bear nothing once
+	 *    h F = c W (c the centre of mass's distance from the drive wheels'
+	 *    line towards them, W the weight normal to the ground): the robot
+	 *    then stands on its drive wheels alone and pitches over them. F is
+	 *    kept within PitchShare of that (and within the tyres' grip, which
+	 *    the weight coming on seldom binds).
+	 *
+	 * Gravity's pull along the way is braked too, or helps. Negative where
+	 * nothing can be said (Ground not valid; nothing else bears; no friction
+	 * known and nothing to pitch over): no limit then.
 	 */
-	double GripBrakingDecel(const FDriveGround& Ground, double TravelSign, double GripShare = BrakingGripShare);
+	double GripBrakingDecel(const FDriveGround& Ground, double TravelSign, double GripShare = BrakingGripShare, double PitchShare = BrakingPitchShare);
 
 	/** One wheel the robot stands on, for GravityWheelForces. */
 	struct FSupportWheel
@@ -835,14 +894,11 @@ namespace RammsDrive
 	 * Not what each wheel was held with, though that is the wheel's load
 	 * measured where the robot stands: standing, part of a slope's turning
 	 * moment is held by the robot's other wheels (the static friction of
-	 * their rollers and hubs), and that part lets go the moment they roll.
-	 * Measured on one robot stood across a 6 deg slope on its brakes: the two
-	 * brakes held two thirds of the difference gravity asks, and a start begun
-	 * with what they held turned 3 deg in its first second (6 with the base
-	 * levelled) where one begun with gravity's figure turned a tenth of a
-	 * degree (1.7). The two sides' mean carried a residue of a couple of N.m
-	 * on level ground too (the robot wound against its other wheels as it
-	 * stopped).
+	 * their rollers and hubs), and that part lets go the moment they roll, so
+	 * a start begun with what the brakes held is begun with too little
+	 * between the two sides and turns downhill. The two sides' mean carries a
+	 * residue on level ground too (the robot wound against its other wheels
+	 * as it stopped).
 	 */
 	FVector2D ReleaseLoads(const FVector2D& Held, const FVector2D& Model, bool bModelKnown);
 

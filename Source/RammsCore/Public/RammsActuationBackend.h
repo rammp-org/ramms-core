@@ -65,7 +65,7 @@ struct FRammsVelocityServoExtras
 	bool bKeepIntegral = false;
 };
 
-/** How the ground bears one wheel (FRammsGroundSupport). */
+/** How the ground bears one wheel, or one other body of the robot (FRammsGroundSupport). */
 struct FRammsWheelGround
 {
 	/** It bore at all over the window. */
@@ -76,6 +76,12 @@ struct FRammsWheelGround
 	FVector Point = FVector::ZeroVector;
 	/** Its contacts' sliding friction coefficient, weighted likewise (0: not known). */
 	float Friction = 0.0f;
+	/** The surface it bears on: its contacts' normals (out of the surface,
+	 *  towards the robot), weighted likewise, a unit vector; zero where it
+	 *  bears nothing or the backend cannot say. Each body has its own: a
+	 *  robot's wheels need not stand on one plane (the foot of a ramp, a
+	 *  threshold, a kerb's top and the road beside it). */
+	FVector Normal = FVector::ZeroVector;
 };
 
 /**
@@ -91,9 +97,9 @@ struct FRammsGroundSupport
 	/** One per wheel motor asked about, in that order. */
 	TArray<FRammsWheelGround, TInlineAllocator<4>> Wheels;
 	/** Everything else of the robot that bears on the world (its other
-	 *  wheels): the normal force together (N) and where (world, cm). */
-	float	OtherNormalForceN = 0.0f;
-	FVector OtherPoint = FVector::ZeroVector;
+	 *  wheels, a chassis on a kerb's lip), one entry per body, each with
+	 *  the surface it bears on. */
+	TArray<FRammsWheelGround, TInlineAllocator<8>> Others;
 };
 
 /**

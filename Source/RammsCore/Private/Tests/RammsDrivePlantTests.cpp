@@ -11,6 +11,15 @@
 // rate between the controller's ticks -- with the speed loops a backend can
 // run at that rate, or without them. Each fault is shown with ramms.Drive.Fixes
 // off (the drive as it was) and gone with it on.
+//
+// The plant does not hand the controller its own answer. What it reports is
+// what a physics engine would: where each thing bears, how hard and on what
+// surface. What pulls it along is summed from those surfaces' pushes, not read
+// off a slope; its loads are a rigid chassis on supports that give a little
+// (so with supports either side of the drive wheels they are shared by
+// stiffness, which no closed form of the controller's knows), and the rest of
+// the robot can leave the ground. Driven straight over a profile (HeightAt),
+// each support stands on its own piece of ground: a step, the foot of a ramp.
 
 #include "CoreMinimal.h"
 #include "Engine/DataTable.h"
@@ -58,11 +67,37 @@ namespace RammsDrivePlantTests
 		// --- what the backend can do ---
 		bool bPhysicsRateLoops = true;
 		bool bReportsGround = true;
+		/** Its wheels' joints are simulated, so a torque can hold them (false: as a backend that only applies
+		 *  a torque to a body, where the drive parks on the brakes instead). */
+		bool bSimulatesJoints = true;
+		/** It says what an engaged brake holds. */
+		bool bReportsBrakeLoad = true;
 
 		// --- the ground: a plane rising Slope along the world's X, or a profile of it along X ---
 		double					  Slope = 0.0;
 		TFunction<double(double)> SlopeAt;
 		bool					  bAirborne[2] = { false, false };
+		// --- or ground that is not one plane, driven straight over (heading 0): its height (m) and its
+		// rise (rad) at a distance along the world's X. The drive wheels stand on it at Up, the rest of the
+		// robot SupportBehind behind them, and a sprung front support FrontAhead ahead (0: none). ---
+		TFunction<double(double)> HeightAt;
+		TFunction<double(double)> GradeAt;
+		double					  FrontAhead = 0.0;
+		/** How stiffly the drive wheels and the rear support stand, and the front one (N/m), and how far the
+		 *  front one's spring is pressed on level ground (m). */
+		double Stiffness = 3.0e5;
+		double FrontStiffness = 5.0e3;
+		double FrontPreload = 0.03;
+		/** What the last step found: the loads behind and ahead of the drive wheels (N), the rise of the
+		 *  ground under each (rad), the chassis' pitch (rad), and the steps the rest of the robot bore nothing. */
+		double RearLoad = 0.0;
+		double FrontLoad = 0.0;
+		double DriveGrade = 0.0;
+		double RearGrade = 0.0;
+		double FrontGrade = 0.0;
+		double ChassisPitch = 0.0;
+		double PullAheadNow = 0.0;
+		int32  RearLiftedSteps = 0;
 
 		// --- state ---
 		double Time = 0.0;
@@ -90,7 +125,50 @@ namespace RammsDrivePlantTests
 		};
 		FLoop Loop[2];
 
-		double SlopeNow() const { return SlopeAt ? SlopeAt(Up) : Slope; }
+		double SlopeNow() const { return HeightAt ? (GradeAt ? GradeAt(Up) : 0.0) : (SlopeAt ? SlopeAt(Up) : Slope); }
+
+		/** Over a profile: the loads of a rigid chassis on supports that give a little, each on its own
+		 *  piece of ground; a support the ground does not reach bears nothing. Returns the drive wheels' load. */
+		double ProfileLoads(double Weight)
+		{
+			const double Hd = HeightAt(Up), Hr = HeightAt(Up - SupportBehind);
+			DriveGrade = GradeAt ? GradeAt(Up) : 0.0;
+			RearGrade = GradeAt ? GradeAt(Up - SupportBehind) : 0.0;
+			ChassisPitch = FMath::Asin(FMath::Clamp((Hd - Hr) / SupportBehind, -0.5, 0.5));
+			// The centre of mass over the drive wheels' line with the chassis pitched, and the moment the loads hold
+			// about that line: the weight's, less the drive force's at the centre of mass's height.
+			const double C = CentreAhead * FMath::Cos(ChassisPitch) - CentreHeight * FMath::Sin(ChassisPitch);
+			const double H = CentreHeight * FMath::Cos(ChassisPitch) + CentreAhead * FMath::Sin(ChassisPitch);
+			const double Lr = SupportBehind * FMath::Cos(ChassisPitch);
+			const double Moment = Weight * C - H * DriveForceLagged;
+			double		 Nr = -Moment / Lr, Nf = 0.0;
+			FrontGrade = 0.0;
+			if (FrontAhead > 0.0)
+			{
+				FrontGrade = GradeAt ? GradeAt(Up + FrontAhead) : 0.0;
+				const double Lf = FrontAhead * FMath::Cos(ChassisPitch);
+				const double Q = Lf / Lr;
+				// How far the front support's ground stands above the line of the other two, and its spring's own press.
+				const double E = HeightAt(Up + FrontAhead) - (Hd + (Hd - Hr) * FrontAhead / SupportBehind) + FrontPreload;
+				// Each support's give is its load over its stiffness, and the three lie on one line:
+				//   Nf / kf = (Nd / k) (1 + Q) - (Nr / k) Q + E, with Nr + Nd + Nf = Weight and Lf Nf - Lr Nr = Moment.
+				const double B = -Moment / Lr;
+				Nf = (Weight * (1.0 + Q) / Stiffness - B * (1.0 + 2.0 * Q) / Stiffness + E)
+					/ (1.0 / FrontStiffness + (1.0 + Q) / Stiffness + Q * (1.0 + 2.0 * Q) / Stiffness);
+				Nf = FMath::Clamp(Nf, 0.0, Weight);
+				Nr = (Lf * Nf - Moment) / Lr;
+				if (Nr < 0.0)
+				{
+					// The rear off the ground: the drive wheels and the front alone.
+					Nr = 0.0;
+					Nf = FMath::Clamp(Moment / Lf, 0.0, Weight);
+				}
+			}
+			Nr = FMath::Clamp(Nr, 0.0, Weight - Nf);
+			RearLoad = Nr;
+			FrontLoad = Nf;
+			return Weight - Nr - Nf;
+		}
 
 		/** One physics step. */
 		void Step(double Dt)
@@ -99,12 +177,28 @@ namespace RammsDrivePlantTests
 			const double Weight = Mass * Gravity;
 			const double Normal = Weight * FMath::Cos(Theta);
 			// Gravity along the ground: ahead, and to the right.
-			const double PullAhead = -Weight * FMath::Sin(Theta) * FMath::Cos(Heading);
-			const double PullRight = Weight * FMath::Sin(Theta) * FMath::Sin(Heading);
+			double PullAhead = -Weight * FMath::Sin(Theta) * FMath::Cos(Heading);
+			double PullRight = Weight * FMath::Sin(Theta) * FMath::Sin(Heading);
 			// The loads: the weight moves along the robot with the force the drive wheels put on the
 			// ground (lagged), and across it with gravity's pull to one side.
 			DriveForceLagged += (TyreForce[0] + TyreForce[1] - DriveForceLagged) * FMath::Min(1.0, Dt / LoadLagSeconds);
-			const double OnDrive = FMath::Clamp(((CentreAhead + SupportBehind) * Normal - CentreHeight * DriveForceLagged) / SupportBehind, 0.0, Normal);
+			double OnDrive = 0.0;
+			if (HeightAt)
+			{
+				// Each support on its own ground: what pulls the robot along the drive wheels' ground is gravity's
+				// part along it and the part along it of the other grounds' push on what stands on them.
+				OnDrive = ProfileLoads(Weight);
+				PullAhead = -Weight * FMath::Sin(DriveGrade) + RearLoad * FMath::Sin(DriveGrade - RearGrade) + FrontLoad * FMath::Sin(DriveGrade - FrontGrade);
+				PullRight = 0.0;
+			}
+			else
+			{
+				OnDrive = FMath::Clamp(((CentreAhead + SupportBehind) * Normal - CentreHeight * DriveForceLagged) / SupportBehind, 0.0, Normal);
+				RearLoad = Normal - OnDrive;
+				FrontLoad = 0.0;
+			}
+			PullAheadNow = PullAhead;
+			RearLiftedSteps += (RearLoad <= 0.0 && FrontLoad <= 0.0) ? 1 : 0;
 			const double RightShare = FMath::Clamp(0.5 + PullRight * CentreHeight / (Track * FMath::Max(OnDrive, 1.0)), 0.05, 0.95);
 			Load[0] = bAirborne[0] ? 0.0 : OnDrive * (1.0 - RightShare);
 			Load[1] = bAirborne[1] ? 0.0 : OnDrive * RightShare;
@@ -125,6 +219,10 @@ namespace RammsDrivePlantTests
 						}
 					}
 					L.Since += Dt;
+					if (L.Since > 0.5)
+					{
+						Target = 0.0; // a command not renewed for half a second: brought to rest, as a backend does
+					}
 					const double Error = Target - Rate[i];
 					double		 Integral = L.Integral + L.Ki * Error * Dt;
 					if (L.MaxIntegral > 0.0)
@@ -213,8 +311,16 @@ namespace RammsDrivePlantTests
 		FVector NormalDir() const { return FVector(-FMath::Sin(SlopeNow()), 0.0, FMath::Cos(SlopeNow())); }
 		FVector Ahead() const { return FMath::Cos(Heading) * UpSlope() + FMath::Sin(Heading) * FVector::RightVector; }
 		FVector Right() const { return -FMath::Sin(Heading) * UpSlope() + FMath::Cos(Heading) * FVector::RightVector; }
-		FVector AxleOnGround() const { return 100.0 * (Up * UpSlope() + Across * FVector::RightVector); }
+		FVector AxleOnGround() const
+		{
+			return HeightAt ? 100.0 * FVector(Up, Across, HeightAt(Up)) : 100.0 * (Up * UpSlope() + Across * FVector::RightVector);
+		}
 		FVector WheelOnGround(int32 i) const { return AxleOnGround() + (i == 0 ? -1.0 : 1.0) * 50.0 * Track * Right(); }
+		/** The chassis' own ahead and up (over a profile it lies on its supports, not on the drive wheels' ground). */
+		FVector ChassisAhead() const { return HeightAt ? FVector(FMath::Cos(ChassisPitch), 0.0, FMath::Sin(ChassisPitch)) : Ahead(); }
+		FVector ChassisUp() const { return HeightAt ? FVector(-FMath::Sin(ChassisPitch), 0.0, FMath::Cos(ChassisPitch)) : NormalDir(); }
+		/** The normal of ground rising Grade (rad) along the world's X. */
+		static FVector GroundNormal(double Grade) { return FVector(-FMath::Sin(Grade), 0.0, FMath::Cos(Grade)); }
 	};
 
 	const FName LeftMotor(TEXT("toy_left"));
@@ -333,7 +439,7 @@ namespace RammsDrivePlantTests
 		virtual bool GetMotorBrakeLoad(FName MotorId, float& OutTorque) const override
 		{
 			const int32 i = Index(MotorId);
-			if (i == INDEX_NONE || !Robot->bBraked[i])
+			if (i == INDEX_NONE || !Robot->bBraked[i] || !Robot->bReportsBrakeLoad)
 			{
 				return false;
 			}
@@ -348,8 +454,7 @@ namespace RammsDrivePlantTests
 			}
 			Out = FRammsGroundSupport();
 			Out.MassKg = static_cast<float>(Robot->Mass);
-			Out.CentreOfMass = Robot->AxleOnGround() + 100.0 * (Robot->CentreAhead * Robot->Ahead() + Robot->CentreHeight * Robot->NormalDir());
-			double OnDrive = 0.0;
+			Out.CentreOfMass = Robot->AxleOnGround() + 100.0 * (Robot->CentreAhead * Robot->ChassisAhead() + Robot->CentreHeight * Robot->ChassisUp());
 			for (const FName Motor : WheelMotors)
 			{
 				const int32		   i = Index(Motor);
@@ -360,13 +465,30 @@ namespace RammsDrivePlantTests
 					W.bBearing = Robot->Load[i] > 0.0;
 					W.Point = Robot->WheelOnGround(i);
 					W.Friction = static_cast<float>(Robot->Friction);
-					OnDrive += Robot->Load[i];
+					// (Over a profile: the ground the last step's loads were worked out on.)
+					W.Normal = Robot->HeightAt ? FSlopeRobot::GroundNormal(Robot->DriveGrade) : Robot->NormalDir();
 				}
 			}
-			Out.OtherNormalForceN = static_cast<float>(FMath::Max(0.0, Robot->Mass * Gravity * FMath::Cos(Robot->SlopeNow()) - OnDrive));
-			Out.OtherPoint = Robot->AxleOnGround() - 100.0 * Robot->SupportBehind * Robot->Ahead();
+			// The rest of the robot, each support where it bears and on the ground it bears on.
+			const auto Other = [&](double Load, double Ahead, double Grade) {
+				if (Load > 0.0)
+				{
+					FRammsWheelGround& W = Out.Others.AddDefaulted_GetRef();
+					W.bBearing = true;
+					W.NormalForceN = static_cast<float>(Load);
+					W.Point = Robot->AxleOnGround() + 100.0 * Ahead * Robot->ChassisAhead();
+					if (Robot->HeightAt)
+					{
+						W.Point.Z = 100.0 * Robot->HeightAt(Robot->Up + Ahead);
+					}
+					W.Normal = Robot->HeightAt ? FSlopeRobot::GroundNormal(Grade) : Robot->NormalDir();
+				}
+			};
+			Other(Robot->RearLoad, -Robot->SupportBehind, Robot->RearGrade);
+			Other(Robot->FrontLoad, Robot->FrontAhead, Robot->FrontGrade);
 			return true;
 		}
+		virtual bool SimulatesMotorJoint(FName) const override { return Robot->bSimulatesJoints; }
 
 	private:
 		TSharedRef<FSlopeRobot> Robot;
@@ -503,6 +625,7 @@ namespace RammsDrivePlantTests
 			FramesAtLimit = LimitFlips = 0;
 			MostSlip = MostWheelRate = 0.0;
 			LastAtLimit[0] = LastAtLimit[1] = 0.0;
+			Robot->RearLiftedSteps = 0;
 		}
 
 		/** One frame: the drive's tick with the stick at Stick (X turn, Y ahead), then the physics over it. */
@@ -578,10 +701,37 @@ namespace RammsDrivePlantTests
 		double Seconds = 0.0;
 		double Yaw = 0.0;
 		double MostTorque = 0.0;
+		/** Physics steps the rest of the robot bore nothing (it stood on its drive wheels alone). */
+		int32 RearLifted = 0;
 	};
 
-	/** Drive at Stick (ahead positive) for three seconds on level ground, let go, and watch the stop. */
-	FSlopeStop StopFrom(int32 Fixes, double Stick, double FrameDt, bool bPhysicsRateLoops = true)
+	/** A console variable set for a scope. */
+	struct FScopedFloatVariable
+	{
+		IConsoleVariable* Variable = nullptr;
+		float			  Was = 0.0f;
+		FScopedFloatVariable(const TCHAR* Name, float Value)
+			: Variable(IConsoleManager::Get().FindConsoleVariable(Name))
+		{
+			if (Variable)
+			{
+				Was = Variable->GetFloat();
+				Variable->Set(Value, ECVF_SetByCode);
+			}
+		}
+		~FScopedFloatVariable()
+		{
+			if (Variable)
+			{
+				Variable->Set(Was, ECVF_SetByCode);
+			}
+		}
+	};
+
+	/** Drive at Stick (ahead positive) for three seconds on level ground, let go, and watch the stop. Jitter:
+	 *  the frames alternate between FrameDt (1 + Jitter) and FrameDt (1 - Jitter) long (0: all alike).
+	 *  BlindFrames: how many of the stop's first frames the backend gives no ground reading on. */
+	FSlopeStop StopFrom(int32 Fixes, double Stick, double FrameDt, bool bPhysicsRateLoops = true, double Jitter = 0.0, int32 BlindFrames = 0)
 	{
 		FScopedDriveFixes Scope(Fixes);
 		FSlopeDriveRig	  Rig;
@@ -599,7 +749,9 @@ namespace RammsDrivePlantTests
 		Out.Seconds = -1.0;
 		for (int32 k = 0; k < FMath::RoundToInt32(3.0 / FrameDt); ++k)
 		{
-			Rig.Frame(FrameDt, FVector2D::ZeroVector);
+			// (BlindFrames: the backend has no ground reading for the stop's first frames.)
+			Rig.Robot->bReportsGround = k >= BlindFrames;
+			Rig.Frame(FrameDt * (1.0 + ((k % 2) == 0 ? Jitter : -Jitter)), FVector2D::ZeroVector);
 			Out.MostTorque = FMath::Max(Out.MostTorque, FMath::Max(FMath::Abs(Rig.Robot->Torque[0]), FMath::Abs(Rig.Robot->Torque[1])));
 			if (Out.Seconds < 0.0 && FMath::Abs(Rig.Robot->Speed) < 0.01)
 			{
@@ -611,11 +763,51 @@ namespace RammsDrivePlantTests
 		Out.MostSlip = Rig.MostSlip;
 		Out.Distance = FMath::Abs(Rig.Robot->Up - From);
 		Out.Yaw = Rig.HeadingDeg() - Heading;
+		Out.RearLifted = Rig.Robot->RearLiftedSteps;
 		return Out;
 	}
 } // namespace RammsDrivePlantTests
 
 using namespace RammsDrivePlantTests;
+
+namespace RammsDrivePlantTests
+{
+	/** A made-up reading of the made-up robot standing still, heading along the world's X: its drive wheels at
+	 *  the origin's height on ground whose normal is DriveNormal, RearLoad (N) on a support 45 cm behind them and
+	 *  FrontLoad (N) on one 40 cm ahead (each left out at 0), all on ground with that normal until a test says
+	 *  otherwise; the drive wheels bear the rest of the weight. */
+	FRammsGroundSupport MakeStanding(const FVector& DriveNormal, double RearLoad, double FrontLoad)
+	{
+		const FSlopeRobot	Robot;
+		FRammsGroundSupport S;
+		S.MassKg = static_cast<float>(Robot.Mass);
+		const FVector Ahead = FVector::CrossProduct(FVector::RightVector, DriveNormal).GetSafeNormal();
+		S.CentreOfMass = 100.0 * (Robot.CentreAhead * Ahead + Robot.CentreHeight * DriveNormal);
+		const double OnDrive = Robot.Mass * Gravity * FVector::DotProduct(DriveNormal, FVector::UpVector) - RearLoad - FrontLoad;
+		for (int32 i = 0; i < 2; ++i)
+		{
+			FRammsWheelGround& W = S.Wheels.AddDefaulted_GetRef();
+			W.bBearing = true;
+			W.NormalForceN = static_cast<float>(0.5 * OnDrive);
+			W.Point = (i == 0 ? -1.0 : 1.0) * 50.0 * Robot.Track * FVector::RightVector;
+			W.Friction = static_cast<float>(Robot.Friction);
+			W.Normal = DriveNormal;
+		}
+		const auto Other = [&](double Load, double AheadCm) {
+			if (Load > 0.0)
+			{
+				FRammsWheelGround& W = S.Others.AddDefaulted_GetRef();
+				W.bBearing = true;
+				W.NormalForceN = static_cast<float>(Load);
+				W.Point = AheadCm * Ahead;
+				W.Normal = DriveNormal;
+			}
+		};
+		Other(RearLoad, -100.0 * Robot.SupportBehind);
+		Other(FrontLoad, 40.0);
+		return S;
+	}
+} // namespace RammsDrivePlantTests
 
 // --- the gravity loads, on made-up numbers ----------------------------------------
 
@@ -626,6 +818,7 @@ bool FRammsDriveGravityLoads::RunTest(const FString& Parameters)
 	const auto	Ground = [](FSlopeRobot& R) {
 		 TSharedRef<FSlopeRobot> Shared = MakeShared<FSlopeRobot>(R);
 		 Shared->Load[0] = Shared->Load[1] = 0.5 * (Shared->CentreAhead + Shared->SupportBehind) / Shared->SupportBehind * Shared->Mass * Gravity * FMath::Cos(Shared->Slope);
+		 Shared->RearLoad = Shared->Mass * Gravity * FMath::Cos(Shared->Slope) - Shared->Load[0] - Shared->Load[1];
 		 FSlopeRobotBackend	 Reader(Shared);
 		 FRammsGroundSupport Support;
 		 const FName		 Wheels[] = { LeftMotor, RightMotor };
@@ -675,11 +868,100 @@ bool FRammsDriveGravityLoads::RunTest(const FString& Parameters)
 		const FVector2D None = RammsDrive::GravityWheelTorques(Ground(Over), Radius);
 		TestTrue(TEXT("none with the centre of mass over the axle"), FMath::Abs(None.X - None.Y) < 1e-3);
 	}
-	// Not known: a drive wheel off the ground, nothing else bearing, no backend reading.
+	// Not known: a drive wheel off the ground, no backend reading, no surface given for the drive wheels.
 	{
 		FRammsGroundSupport Support;
 		TestFalse(TEXT("no reading is not a ground"), RammsDrive::ReduceGround(Support).bValid);
 		TestTrue(TEXT("and asks nothing"), RammsDrive::GravityWheelTorques(RammsDrive::ReduceGround(Support), Radius).IsZero());
+		FRammsGroundSupport Standing = MakeStanding(FVector::UpVector, 700.0, 0.0);
+		TestTrue(TEXT("standing on level ground is known"), RammsDrive::ReduceGround(Standing).bValid);
+		Standing.Wheels[1].bBearing = false;
+		TestFalse(TEXT("a drive wheel off the ground: not known"), RammsDrive::ReduceGround(Standing).bValid);
+		Standing = MakeStanding(FVector::UpVector, 700.0, 0.0);
+		Standing.Wheels[0].Normal = Standing.Wheels[1].Normal = FVector::ZeroVector;
+		TestFalse(TEXT("no surface given for the drive wheels: not known"), RammsDrive::ReduceGround(Standing).bValid);
+		// The rest of the robot off the ground for a moment (rocked onto its drive wheels): what gravity asks of
+		// the two wheels is the same, and still known.
+		Standing = MakeStanding(FSlopeRobot::GroundNormal(FMath::DegreesToRadians(6.0)), 700.0, 0.0);
+		const FVector2D With = RammsDrive::GravityWheelTorques(RammsDrive::ReduceGround(Standing), Radius);
+		Standing.Others.Reset();
+		const RammsDrive::FDriveGround Alone = RammsDrive::ReduceGround(Standing);
+		const FVector2D				   Without = RammsDrive::GravityWheelTorques(Alone, Radius);
+		TestTrue(TEXT("on its drive wheels alone the ground is still known"), Alone.bValid);
+		TestTrue(*FString::Printf(TEXT("and asks the same of them (%.2f against %.2f N.m)"), Without.X, With.X), FMath::IsNearlyEqual(Without.X, With.X, 1e-6) && With.X > 5.0);
+	}
+	// Ground that is not one plane. Nothing is fitted through the points the robot bears on: each thing that
+	// bears is on its own surface.
+	{
+		const double Sin5 = FMath::Sin(FMath::DegreesToRadians(5.0));
+		// A level step: the drive wheels a hand's breadth higher than the rest (a kerb's top, a threshold), every
+		// surface level. Nothing pulls the robot, whatever the heights.
+		for (const double StepCm : { 2.5, 5.0, 7.6, -5.0 })
+		{
+			FRammsGroundSupport Step = MakeStanding(FVector::UpVector, 400.0, 300.0);
+			Step.Wheels[0].Point.Z = Step.Wheels[1].Point.Z = StepCm;
+			Step.CentreOfMass.Z += StepCm;
+			const RammsDrive::FDriveGround G = RammsDrive::ReduceGround(Step);
+			const FVector2D				   T = RammsDrive::GravityWheelTorques(G, Radius);
+			TestTrue(*FString::Printf(TEXT("a level step of %.1f cm asks nothing of the wheels (%.3f, %.3f N.m; read as %.2f deg)"), StepCm, T.X, T.Y, G.GradeDeg),
+				G.bValid && FMath::Abs(T.X) < 1e-6 && FMath::Abs(T.Y) < 1e-6 && FMath::Abs(G.GradeDeg) < 1e-6);
+		}
+		// The front supports on the foot of a 5 deg ramp, the drive wheels and the rear still on the flat: the
+		// ramp pushes back on what stands on it, by its load times the ramp's sine, and that is all the wheels
+		// hold -- the same sign and in proportion however the load is shared between front and rear, and never
+		// "not known".
+		double Last = 0.0;
+		for (const double FrontShare : { 0.0, 0.5, 0.6, 0.65, 0.7, 0.8, 1.0 })
+		{
+			FRammsGroundSupport Foot = MakeStanding(FVector::UpVector, 700.0 * (1.0 - FrontShare), 700.0 * FrontShare);
+			if (FrontShare > 0.0)
+			{
+				Foot.Others.Last().Normal = FSlopeRobot::GroundNormal(FMath::DegreesToRadians(5.0));
+				Foot.Others.Last().Point.Z = 1.5;
+			}
+			const RammsDrive::FDriveGround G = RammsDrive::ReduceGround(Foot);
+			const FVector2D				   T = RammsDrive::GravityWheelTorques(G, Radius);
+			const double				   Expected = 0.5 * 700.0 * FrontShare * Sin5 * Robot.Radius;
+			TestTrue(*FString::Printf(TEXT("fronts on a ramp's foot with %.0f %% of the rest's load: each wheel holds the ramp's push on them (%.2f against %.2f N.m)"),
+						 100.0 * FrontShare, T.X, Expected),
+				G.bValid && FMath::IsNearlyEqual(T.X, Expected, 1e-3) && FMath::IsNearlyEqual(T.Y, Expected, 1e-3) && T.X >= Last - 1e-9);
+			TestTrue(TEXT("and the ground under the drive wheels reads level"), FMath::Abs(G.GradeDeg) < 1e-6);
+			Last = T.X;
+		}
+		// Supports ahead of and behind the drive wheels on ONE plane: the plane's pull and no more, however the
+		// load is shared.
+		{
+			const FVector			  Plane = FSlopeRobot::GroundNormal(FMath::DegreesToRadians(5.0));
+			const FRammsGroundSupport Rear = MakeStanding(Plane, 700.0, 0.0);
+			const FRammsGroundSupport Both = MakeStanding(Plane, 300.0, 400.0);
+			const FVector2D			  A = RammsDrive::GravityWheelTorques(RammsDrive::ReduceGround(Rear), Radius);
+			const FVector2D			  B = RammsDrive::GravityWheelTorques(RammsDrive::ReduceGround(Both), Radius);
+			const double			  Each = 0.5 * Weight * Sin5 * Robot.Radius;
+			TestTrue(*FString::Printf(TEXT("straddling one plane asks the plane's pull (%.2f, %.2f against %.2f N.m)"), A.X, B.X, Each),
+				FMath::IsNearlyEqual(A.X, Each, 1e-3) && FMath::IsNearlyEqual(B.X, Each, 1e-3) && FMath::IsNearlyEqual(B.Y, Each, 1e-3));
+		}
+		// A twist: the left drive wheel on ground that climbs 2 deg, the right on ground that falls 2 deg, the
+		// rest on the flat. Each wheel holds its own ground's push: the left forward, the right back.
+		{
+			FRammsGroundSupport Twist = MakeStanding(FVector::UpVector, 700.0, 0.0);
+			Twist.Wheels[0].Normal = FSlopeRobot::GroundNormal(FMath::DegreesToRadians(2.0));
+			Twist.Wheels[1].Normal = FSlopeRobot::GroundNormal(FMath::DegreesToRadians(-2.0));
+			const RammsDrive::FDriveGround G = RammsDrive::ReduceGround(Twist);
+			const FVector2D				   T = RammsDrive::GravityWheelTorques(G, Radius);
+			const double				   Each = Twist.Wheels[0].NormalForceN * FMath::Sin(FMath::DegreesToRadians(2.0)) * Robot.Radius;
+			TestTrue(*FString::Printf(TEXT("on a twist each wheel holds its own ground (%.2f, %.2f against +-%.2f N.m)"), T.X, T.Y, Each),
+				G.bValid && FMath::IsNearlyEqual(T.X, Each, 1e-3) && FMath::IsNearlyEqual(T.Y, -Each, 1e-3));
+		}
+		// Something that bears against an edge or a face (a caster against a kerb, the chassis on a lip): it is
+		// pushed back as hard as the drive pushes it on, and that is not gravity's to hold.
+		{
+			FRammsGroundSupport Edge = MakeStanding(FVector::UpVector, 400.0, 300.0);
+			Edge.Others.Last().Normal = FSlopeRobot::GroundNormal(FMath::DegreesToRadians(45.0));
+			const RammsDrive::FDriveGround G = RammsDrive::ReduceGround(Edge);
+			const FVector2D				   T = RammsDrive::GravityWheelTorques(G, Radius);
+			TestTrue(*FString::Printf(TEXT("a support against an edge is not fed forward (%.3f N.m)"), T.X), G.bValid && FMath::Abs(T.X) < 1e-6 && FMath::Abs(T.Y) < 1e-6);
+			TestTrue(TEXT("though it still bears ahead of the drive wheels"), FMath::IsNearlyEqual(G.OtherAheadN, 300.0, 1e-3) && FMath::IsNearlyEqual(G.OtherBehindN, 400.0, 1e-3));
+		}
 	}
 	// What two speed loops begin with: gravity's loads where they are known, else what held the robot along its
 	// way (the two sides' mean) with their difference dropped.
@@ -802,6 +1084,8 @@ bool FRammsDriveGripBraking::RunTest(const FString& Parameters)
 	G.CentreAheadM = -0.10;
 	G.CentreHeightM = 0.50;
 	G.SupportBehindM = 0.45;
+	G.OtherBehindM = 0.45;
+	G.OtherBehindN = (0.10 / 0.45) * G.NormalWeightN;
 	G.Friction = 0.9;
 	G.LeftLoadN = G.RightLoadN = 0.5 * (0.35 / 0.45) * G.NormalWeightN;
 	const double Back = RammsDrive::GripBrakingDecel(G, -1.0);
@@ -810,8 +1094,66 @@ bool FRammsDriveGripBraking::RunTest(const FString& Parameters)
 	const double Mu = 0.8 * 0.9;
 	const double ByHand = Mu * (0.35 / 0.45) * G.NormalWeightN / (1.0 + Mu * 0.5 / 0.45) / 180.0 * 100.0;
 	TestTrue(*FString::Printf(TEXT("from reverse the tyres hold %.0f cm/s^2 (by hand %.0f)"), Back, ByHand), FMath::IsNearlyEqual(Back, ByHand, 0.5));
-	TestTrue(*FString::Printf(TEXT("from ahead far more (%.0f)"), Ahead), Ahead > 2.0 * Back);
 	TestTrue(TEXT("under a g of grip either way is no surprise"), Back < Mu * Gravity * 100.0);
+	// From ahead the weight comes onto the drive wheels, off the support behind: that support bears nothing once
+	// the braking force's moment at the centre of mass's height is the weight's about the drive wheels' line
+	// (0.5 F = 0.10 W), and the braking is kept to a share of that. The tyres would hold far more.
+	const double PitchByHand = RammsDrive::BrakingPitchShare * 0.10 / 0.50 * Gravity * 100.0;
+	TestTrue(*FString::Printf(TEXT("from ahead the braking leaves the rest of the robot on the ground: %.0f cm/s^2 (by hand %.0f)"), Ahead, PitchByHand),
+		FMath::IsNearlyEqual(Ahead, PitchByHand, 0.5));
+	const double TyresAlone = RammsDrive::GripBrakingDecel(G, 1.0, RammsDrive::BrakingGripShare, 0.0);
+	TestTrue(*FString::Printf(TEXT("the tyres alone would hold far more (%.0f)"), TyresAlone), TyresAlone > 2.0 * Back && TyresAlone > 4.0 * Ahead);
+	// Supports on both sides of the drive wheels (front casters down): no lever arm follows from where the rest
+	// bears as a whole, and the bound must not collapse as the load moves from the rear supports to the front
+	// ones. From reverse the weight is thrown onto the rear ones, at worst all of it off the drive wheels as they
+	// are measured to bear.
+	{
+		double Least = 1e9, Most = 0.0;
+		for (const double FrontShare : { 0.0, 0.2, 0.4, 0.5, 0.6, 0.8 })
+		{
+			RammsDrive::FDriveGround Both = G;
+			const double			 Rest = 0.3 * G.NormalWeightN;
+			Both.LeftLoadN = Both.RightLoadN = 0.35 * G.NormalWeightN;
+			Both.OtherBehindN = (1.0 - FrontShare) * Rest;
+			Both.OtherAheadN = FrontShare * Rest;
+			Both.OtherAheadM = 0.40;
+			// (What the rest bears as a whole, as the drive had it before: its lever arm goes through nothing.)
+			Both.SupportBehindM = ((1.0 - FrontShare) * 0.45 - FrontShare * 0.40);
+			const double Bound = RammsDrive::GripBrakingDecel(Both, -1.0);
+			Least = FMath::Min(Least, Bound);
+			Most = FMath::Max(Most, Bound);
+		}
+		const double Measured = Mu * 0.7 * G.NormalWeightN / (1.0 + Mu * 0.5 / 0.45) / 180.0 * 100.0;
+		TestTrue(*FString::Printf(TEXT("with supports both sides the bound from reverse stands at what the drive wheels bear (%.0f to %.0f cm/s^2, by hand %.0f)"), Least, Most, Measured),
+			FMath::IsNearlyEqual(Least, Measured, 0.5) && FMath::IsNearlyEqual(Most, Measured, 0.5));
+		// The centre of mass well behind the drive wheels with a front support carrying its share: where the
+		// rest stood all on one side the drive wheels' load would follow from the centre of mass (a third of the
+		// weight here); with supports both sides it does not, and they bear what they are measured to.
+		{
+			RammsDrive::FDriveGround Far = G;
+			Far.CentreAheadM = -0.30;
+			Far.LeftLoadN = Far.RightLoadN = 0.25 * G.NormalWeightN;
+			Far.OtherBehindN = 0.3 * G.NormalWeightN;
+			Far.OtherAheadN = 0.2 * G.NormalWeightN;
+			Far.OtherAheadM = 0.40;
+			const double Bound = RammsDrive::GripBrakingDecel(Far, -1.0);
+			const double OnMeasured = Mu * 0.5 * G.NormalWeightN / (1.0 + Mu * 0.5 / 0.45) / 180.0 * 100.0;
+			TestTrue(*FString::Printf(TEXT("supports both sides, the centre of mass far back: bounded on what the drive wheels are measured to bear (%.0f cm/s^2, by hand %.0f)"), Bound, OnMeasured),
+				FMath::IsNearlyEqual(Bound, OnMeasured, 0.5));
+		}
+		// And from ahead the front supports take the weight: no pitching over the drive wheels to bound.
+		RammsDrive::FDriveGround Both = G;
+		Both.OtherAheadN = 0.1 * G.NormalWeightN;
+		Both.OtherAheadM = 0.40;
+		TestTrue(TEXT("with a support ahead, braking from ahead is bounded by the tyres, not by pitching over"), RammsDrive::GripBrakingDecel(Both, 1.0) > 1.5 * Ahead);
+	}
+	// Nothing else bears (rocked onto the drive wheels): nothing can be said.
+	{
+		RammsDrive::FDriveGround Alone = G;
+		Alone.OtherBehindN = 0.0;
+		Alone.OtherBehindM = 0.0;
+		TestTrue(TEXT("on the drive wheels alone there is no bound to give"), RammsDrive::GripBrakingDecel(Alone, 1.0) < 0.0 && RammsDrive::GripBrakingDecel(Alone, -1.0) < 0.0);
+	}
 	// An uneven pair: the lighter wheel lets go first.
 	RammsDrive::FDriveGround Uneven = G;
 	Uneven.LeftLoadN = 0.4 * (G.LeftLoadN + G.RightLoadN);
@@ -823,11 +1165,16 @@ bool FRammsDriveGripBraking::RunTest(const FString& Parameters)
 	Slope.AlongForceN = -180.0 * Gravity * FMath::Sin(FMath::DegreesToRadians(6.0));
 	TestTrue(TEXT("rolling back down a slope there is less to brake with"), RammsDrive::GripBrakingDecel(Slope, -1.0) < Back - 50.0);
 	TestTrue(TEXT("driving up it the slope helps"), RammsDrive::GripBrakingDecel(Slope, 1.0) > Ahead);
+	// Heading down a slope the pull is braked too, and the rest of the robot leaves the ground sooner.
+	RammsDrive::FDriveGround Down = G;
+	Down.AlongForceN = 180.0 * Gravity * FMath::Sin(FMath::DegreesToRadians(6.0));
+	TestTrue(TEXT("heading down a slope there is less braking before the robot pitches"), RammsDrive::GripBrakingDecel(Down, 1.0) < Ahead - 50.0);
 	// Not known: no limit.
 	RammsDrive::FDriveGround Unknown;
 	TestTrue(TEXT("an unknown ground sets no limit"), RammsDrive::GripBrakingDecel(Unknown, -1.0) < 0.0);
 	G.Friction = 0.0;
-	TestTrue(TEXT("nor does an unknown friction"), RammsDrive::GripBrakingDecel(G, -1.0) < 0.0);
+	TestTrue(TEXT("nor does an unknown friction, from reverse"), RammsDrive::GripBrakingDecel(G, -1.0) < 0.0);
+	TestTrue(TEXT("from ahead the pitching bound needs none"), FMath::IsNearlyEqual(RammsDrive::GripBrakingDecel(G, 1.0), PitchByHand, 0.5));
 	return true;
 }
 
@@ -894,6 +1241,52 @@ bool FRammsDriveHoldTiming::RunTest(const FString& Parameters)
 			FMath::IsNearlyEqual(Hold.ServoStatic + Hold.ServoDamping * (Hold.ServoRate + 2.0), Torque, 1e-9));
 		TestTrue(TEXT("the reference moves on to the target's rate over the tick"), FMath::IsNearlyEqual(Hold.ServoRate + Hold.ServoAcceleration * 0.05, Hold.TargetRate, 1e-9));
 	}
+	// A wheel let go of that bears again while it still turns (the robot rolling on with its drive wheels
+	// unloaded for a moment) is held again from the rate it turns at. The target went on braking to rest while
+	// the wheel was free; none of that is the wheel's to answer in the step that takes it up again -- taken
+	// against it, the "braking" fed forward was the torque that speeds the wheel's share of the robot up from
+	// rest to the wheel's rate within the tick: a push the way it rolls, to the actuator's limit.
+	for (const double Tick : { 0.0625, 1.0 / 30.0, 1.0 / 60.0 })
+	{
+		const RammsDrive::FTorqueHoldGains Gains = RammsDrive::TorqueHoldGains(4.0, 100.0, 15.0, 600.0, 0.1, 0.1);
+		RammsDrive::FTorqueHold			   Hold;
+		Hold.Begin(0.0, 3.0);
+		double Angle = 0.0;
+		// Unloaded while its target brakes to rest: let go of after two ticks, coasting on at 3 rad/s.
+		for (int32 k = 0; k < FMath::RoundToInt32(1.0 / Tick); ++k)
+		{
+			Hold.bBearing = false;
+			Hold.Step(Angle, 3.0, Tick, Gains);
+			Angle += 3.0 * Tick;
+		}
+		TestTrue(TEXT("unloaded, it is let go of and its target has braked to rest"), Hold.bFree && Hold.TargetRate == 0.0);
+		// It bears again, still turning.
+		Hold.bRearmBearing = true;
+		const double First = Hold.Step(Angle, 3.0, Tick, Gains);
+		TestTrue(*FString::Printf(TEXT("at a %.1f ms tick, held again while it turns, it is not pushed on (%.1f N.m; its target at %.2f rad/s, changing at %.1f rad/s^2)"), Tick * 1000.0,
+					 First, Hold.ServoRate, Hold.ServoAcceleration),
+			!Hold.bFree && First <= 1e-6 && First > -0.3 * Gains.MaxTorque && Hold.ServoStatic <= 1e-6 && Hold.ServoAcceleration <= 1e-9);
+		TestTrue(TEXT("its target takes the wheel's rate, to brake from"), Hold.TargetRate > 2.0 && Hold.TargetRate <= 3.0 && FMath::IsNearlyEqual(Hold.ServoRate, 3.0, 1e-9));
+		// And then it brakes.
+		Angle += 3.0 * Tick;
+		Hold.bRearmBearing = true;
+		const double Second = Hold.Step(Angle, 3.0, Tick, Gains);
+		TestTrue(*FString::Printf(TEXT("and the next tick it brakes (%.1f N.m)"), Second), Second < -1.0);
+	}
+	// The same let go of for turning far off its target (not for bearing nothing), slow again: held where it
+	// is with no braking fed forward for a target that was still moving.
+	{
+		const RammsDrive::FTorqueHoldGains Gains = RammsDrive::TorqueHoldGains(4.0, 100.0, 15.0, 600.0);
+		RammsDrive::FTorqueHold			   Hold;
+		Hold.Begin(0.0, 6.0);
+		Hold.bBearing = false;
+		Hold.Step(0.0, 6.0, 0.05, Gains);
+		Hold.bBearing = false;
+		Hold.Step(0.3, 6.0, 0.05, Gains);
+		TestTrue(TEXT("let go of with its target still moving"), Hold.bFree && Hold.TargetRate != 0.0);
+		const double Torque = Hold.Step(0.6, 0.0, 0.05, Gains);
+		TestTrue(*FString::Printf(TEXT("stopped and bearing again it is held where it is, with no kick (%.2f N.m)"), Torque), !Hold.bFree && FMath::Abs(Torque) < 1e-6);
+	}
 	// A wheel the ground does not bear is let go of, and held again with what it held when it bears.
 	{
 		const RammsDrive::FTorqueHoldGains Gains = RammsDrive::TorqueHoldGains(Inertia, 100.0, 15.0, 600.0);
@@ -943,22 +1336,328 @@ bool FRammsDrivePlantStartAcrossSlope::RunTest(const FString& Parameters)
 		AddInfo(FString::Printf(TEXT("weak motors, full stick: %s"), *Note));
 		TestTrue(*FString::Printf(TEXT("with a motor at its limit the heading still holds (%.2f deg in the first second)"), Yaw), Yaw < 1.0);
 	}
+	// A turn on the spot on a slope with motors that cannot hold the slope and turn at once: as the turn brings
+	// the robot to face up or down the slope one motor is asked for more than it has. Taking the same off both
+	// sides' speeds there would ask the robot to roll down the slope (no way was asked at all), the faster the
+	// more: it is left to the clamps, and the robot stays about where it stood, as it did.
+	{
+		const auto Turn = [](int32 Fixes, double& OutTurned) {
+			FScopedDriveFixes Scope(Fixes);
+			FSlopeDriveRig	  Rig;
+			Rig.Drive->LeftMotorParams.MaxTorque = Rig.Drive->RightMotorParams.MaxTorque = 19.0f;
+			Rig.Drive->PID_IntegralMax = 16.0f / Rig.Drive->PID_Ki;
+			Rig.Robot->Slope = FMath::DegreesToRadians(8.0);
+			Rig.Robot->Heading = 0.5 * UE_PI;
+			Rig.Run(3.0, 0.0625, FVector2D::ZeroVector);
+			const double Up = Rig.Robot->Up, Across = Rig.Robot->Across, Heading = Rig.HeadingDeg();
+			double		 Most = 0.0;
+			for (int32 k = 0; k < 96; ++k)
+			{
+				Rig.Frame(0.0625, FVector2D(1.0, 0.0));
+				Most = FMath::Max(Most, FMath::Sqrt(FMath::Square(Rig.Robot->Up - Up) + FMath::Square(Rig.Robot->Across - Across)));
+			}
+			OutTurned = Rig.HeadingDeg() - Heading;
+			return Most;
+		};
+		double		 Turned = 0.0, TurnedWas = 0.0;
+		const double Moved = Turn(AllFixes, Turned);
+		const double MovedWas = Turn(0, TurnedWas);
+		AddInfo(FString::Printf(TEXT("turned on the spot across an 8 deg slope with weak motors: %.0f deg in 6 s, the drive wheels' middle %.2f m from where it stood at most (as it was %.0f deg, %.2f m)"),
+			Turned, Moved, TurnedWas, MovedWas));
+		TestTrue(*FString::Printf(TEXT("the robot turns (%.0f deg)"), Turned), FMath::Abs(Turned) > 90.0);
+		TestTrue(*FString::Printf(TEXT("and does not roll off down the slope (%.2f m from where it stood; as it was %.2f m)"), Moved, MovedWas), Moved < FMath::Min(0.25, MovedWas));
+	}
 	// Level ground: nothing is fed forward and the start is straight.
 	{
 		FString		 Note;
 		const double Yaw = StartAcrossSlope(AllFixes, 0.0, 0.5, 0.0625, true, Note);
 		TestTrue(*FString::Printf(TEXT("on level ground the start is straight (%.3f deg; %s)"), Yaw, *Note), Yaw < 0.05);
 	}
-	// A backend that says nothing of the ground: the drive is as it was (the fault, not something worse).
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDrivePlantNoGroundReading, "Ramms.Drive.Plant.NoGroundReading", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsDrivePlantNoGroundReading::RunTest(const FString& Parameters)
+{
+	// A course of driving on a slope: stand, start across it, turn, drive up it, stop, stand, back down, stop.
+	struct FTrack
 	{
+		TArray<double> Up, Across, Heading;
+		bool		   bKnown = false;
+		FVector2D	   Fed = FVector2D::ZeroVector;
+		bool		   bServo = false;
+	};
+	const auto Drive = [](int32 Fixes, bool bGround, bool bLoops, bool bJoints) {
+		FScopedDriveFixes Scope(Fixes);
+		FSlopeDriveRig	  Rig;
+		FTrack			  Out;
+		Rig.Robot->bReportsGround = bGround;
+		Rig.Robot->bPhysicsRateLoops = bLoops;
+		Rig.Robot->bSimulatesJoints = bJoints;
+		Rig.Robot->bReportsBrakeLoad = false;
+		Rig.Robot->Slope = FMath::DegreesToRadians(5.0);
+		Rig.Robot->Heading = 0.5 * UE_PI;
+		const TTuple<double, FVector2D> Legs[] = { MakeTuple(2.0, FVector2D(0.0, 0.0)), MakeTuple(2.0, FVector2D(0.0, 0.5)), MakeTuple(1.5, FVector2D(-0.5, 0.2)),
+			MakeTuple(2.0, FVector2D(0.0, 1.0)), MakeTuple(2.5, FVector2D(0.0, 0.0)), MakeTuple(2.0, FVector2D(0.0, -0.6)), MakeTuple(2.5, FVector2D(0.0, 0.0)) };
+		for (const TTuple<double, FVector2D>& Leg : Legs)
+		{
+			for (int32 k = 0; k < FMath::RoundToInt32(Leg.Get<0>() / 0.0625); ++k)
+			{
+				Rig.Frame(0.0625, Leg.Get<1>());
+				Out.Up.Add(Rig.Robot->Up);
+				Out.Across.Add(Rig.Robot->Across);
+				Out.Heading.Add(Rig.Robot->Heading);
+				Out.bKnown = Out.bKnown || Rig.Drive->IsGroundKnown();
+				Out.bServo = Out.bServo || Rig.Drive->UsesPhysicsRateLoops();
+				Out.Fed = Out.Fed.ComponentMax(Rig.Drive->GetGravityWheelTorques().GetAbs());
+			}
+		}
+		return Out;
+	};
+	const auto Apart = [](const FTrack& A, const FTrack& B) {
+		double Most = 0.0;
+		for (int32 k = 0; k < FMath::Min(A.Up.Num(), B.Up.Num()); ++k)
+		{
+			Most = FMath::Max3(Most, FMath::Abs(A.Up[k] - B.Up[k]), FMath::Max(FMath::Abs(A.Across[k] - B.Across[k]), FMath::Abs(A.Heading[k] - B.Heading[k])));
+		}
+		return A.Up.Num() == B.Up.Num() ? Most : 1e9;
+	};
+	// A backend that says nothing of the ground or of what its brakes hold, runs no loop and simulates no wheel
+	// joint (one that applies torques to bodies and resolves its contacts inside its engine): none of the
+	// drive's later behaviours has anything to act on, and the robot drives the same course to the last digit
+	// with them on and off.
+	{
+		const FTrack Now = Drive(AllFixes, false, false, false);
+		const FTrack Was = Drive(0, false, false, false);
+		const double Most = Apart(Now, Was);
+		TestTrue(TEXT("with no ground reading the ground is not known and nothing is fed forward"), !Now.bKnown && Now.Fed.IsZero() && !Now.bServo);
+		TestTrue(*FString::Printf(TEXT("the course is driven (%.2f m up the slope, %.2f m across)"), Now.Up.Last(), Now.Across.Last()), FMath::Abs(Now.Across.Last()) > 0.3);
+		TestTrue(*FString::Printf(TEXT("and driven exactly as it was (the two runs %.3g apart at most)"), Most), Most == 0.0);
+	}
+	// The same backend with its wheel joints simulated (so the torque hold holds it, on brakes): still no
+	// ground and no loop, so the loops at the physics rate and the grip bound have nothing to act on either.
+	// (The hold's own timing and what a release hands the loops act on any backend that holds with torque.)
+	{
+		const FTrack Now = Drive(RammsDrive::FixPhysicsRate | RammsDrive::FixGrip, false, false, true);
+		const FTrack Was = Drive(0, false, false, true);
+		TestTrue(*FString::Printf(TEXT("with the wheels' joints simulated too, the same course (%.3g apart at most)"), Apart(Now, Was)), Apart(Now, Was) == 0.0);
+	}
+	// A backend that runs the loops but says nothing of the ground: when a hold lets go, the loops begin with
+	// what held the robot along its way (nothing is known of the slope to feed forward), and the robot does
+	// not roll back while their integrals find it. Held on torque alone, heading up a slope.
+	{
+		IConsoleVariable* Brakes = IConsoleManager::Get().FindConsoleVariable(TEXT("ramms.Drive.HoldBrakes"));
+		const int32		  BrakesWas = Brakes ? Brakes->GetInt() : 1;
+		if (Brakes)
+		{
+			Brakes->Set(0, ECVF_SetByCode);
+		}
+		const auto RollBack = [](int32 Fixes, bool bGround, float Ki, double& OutFirstTorque, bool bStillTick = false) {
+			FScopedDriveFixes Scope(Fixes);
+			FSlopeDriveRig	  Rig;
+			Rig.Robot->bReportsGround = bGround;
+			Rig.Robot->Slope = FMath::DegreesToRadians(6.0);
+			if (Ki <= 0.0f)
+			{
+				Rig.Drive->PID_Ki = 0.0f;
+				Rig.Drive->PID_Kp = 60.0f;
+			}
+			Rig.Run(5.0, 0.0625, FVector2D::ZeroVector);
+			const double From = Rig.Robot->Up;
+			double		 Least = From;
+			if (bStillTick)
+			{
+				// The stick moves on a tick the physics has not stepped over since the last: the hold lets go
+				// there, and the loops' first tick is the next.
+				Rig.Drive->SetDriveInput(FVector2D(0.0, 0.25));
+				Rig.Drive->TickComponent(0.0625f, LEVELTICK_All, nullptr);
+			}
+			for (int32 k = 0; k < 24; ++k)
+			{
+				Rig.Frame(0.0625, FVector2D(0.0, 0.25));
+				if (k == 0)
+				{
+					OutFirstTorque = 0.5 * (Rig.Robot->Torque[0] + Rig.Robot->Torque[1]);
+				}
+				Least = FMath::Min(Least, Rig.Robot->Up);
+			}
+			return From - Least;
+		};
+		const double Pull = 0.5 * 180.0 * Gravity * FMath::Sin(FMath::DegreesToRadians(6.0)) * 0.15;
+		double		 First = 0.0, FirstKnown = 0.0, FirstWas = 0.0, FirstNoKi = 0.0, FirstStill = 0.0;
+		const double Unknown = RollBack(AllFixes, false, 24.0f, First);
+		const double Known = RollBack(AllFixes, true, 24.0f, FirstKnown);
+		const double Was = RollBack(AllFixes & ~RammsDrive::FixGravity, false, 24.0f, FirstWas);
+		const double NoKi = RollBack(AllFixes, false, 0.0f, FirstNoKi);
+		const double Still = RollBack(AllFixes, false, 24.0f, FirstStill, true);
+		if (Brakes)
+		{
+			Brakes->Set(BrakesWas, ECVF_SetByCode);
+		}
+		AddInfo(FString::Printf(TEXT("let go of a hold heading up 6 deg (each wheel holds %.1f N.m): rolled back %.2f cm with no ground reading (first torque %.1f), %.2f cm with one (%.1f), %.2f cm with the loads not handed on (%.1f), %.2f cm with no integral to hand them to (%.1f)"),
+			Pull, Unknown * 100.0, First, Known * 100.0, FirstKnown, Was * 100.0, FirstWas, NoKi * 100.0, FirstNoKi));
+		TestTrue(*FString::Printf(TEXT("with no ground reading the loops begin with what held the robot (%.1f of %.1f N.m on the first tick)"), First, Pull), First > 0.7 * Pull);
+		TestTrue(*FString::Printf(TEXT("and it does not roll back (%.2f cm)"), Unknown * 100.0), Unknown < 0.005);
+		TestTrue(*FString::Printf(TEXT("nor with the ground known (%.2f cm)"), Known * 100.0), Known < 0.005);
+		// Loops with no integral: what held the robot fades out over half a second, as it always did, rather
+		// than being dropped (there is nothing to begin with it).
+		TestTrue(*FString::Printf(TEXT("loops with no integral are handed it as a torque that fades (%.1f of %.1f N.m on the first tick)"), FirstNoKi, Pull), FirstNoKi > 0.7 * Pull);
+		// Let go on a tick the physics had not stepped over: what the hold held waits for the loops' next tick
+		// (dropped there, the loops began from nothing and the robot rolled back while they found the slope).
+		TestTrue(*FString::Printf(TEXT("let go on a tick with no physics step, the loops still begin with what held the robot (%.1f of %.1f N.m, rolled back %.2f cm)"), FirstStill, Pull, Still * 100.0),
+			FirstStill > 0.7 * Pull && Still < 0.005);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDrivePlantUnevenGround, "Ramms.Drive.Plant.UnevenGround", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsDrivePlantUnevenGround::RunTest(const FString& Parameters)
+{
+	// A level step: the drive wheels on a kerb's top 5 cm above the road the rest of the robot stands on.
+	// Every surface is level and nothing pulls the robot: nothing may be fed forward, and a start from there
+	// is the start it is on a level floor. (Read as one plane through the points the robot bears on, the
+	// step was a 6 deg slope, and its pull was fed forward and held under the brakes.)
+	{
+		const auto Start = [](bool bStep, double& OutFed, double& OutMostSpeed, double& OutHeld) {
+			FScopedDriveFixes Scope(AllFixes);
+			FSlopeDriveRig	  Rig;
+			Rig.Robot->HeightAt = [bStep](double X) { return (bStep && X > -0.2) ? 0.05 : 0.0; };
+			Rig.Run(3.0, 0.0625, FVector2D::ZeroVector);
+			OutFed = Rig.Drive->GetGravityWheelTorques().GetAbsMax();
+			OutHeld = FMath::Max(FMath::Abs(Rig.Robot->Torque[0]), FMath::Abs(Rig.Robot->Torque[1]));
+			OutMostSpeed = 0.0;
+			for (int32 k = 0; k < 8; ++k)
+			{
+				Rig.Frame(0.0625, FVector2D(0.0, 0.3));
+				OutMostSpeed = FMath::Max(OutMostSpeed, Rig.Robot->Speed);
+			}
+			return Rig.Drive->IsGroundKnown();
+		};
+		double	   Fed = 0.0, Most = 0.0, Held = 0.0, FlatFed = 0.0, FlatMost = 0.0, FlatHeld = 0.0;
+		const bool bKnown = Start(true, Fed, Most, Held);
+		Start(false, FlatFed, FlatMost, FlatHeld);
+		AddInfo(FString::Printf(TEXT("on a level 5 cm step: %.3f N.m fed forward, %.3f N.m on the motors standing, the start reaches %.3f m/s in half a second (level floor: %.3f, %.3f, %.3f)"),
+			Fed, Held, Most, FlatFed, FlatHeld, FlatMost));
+		TestTrue(TEXT("standing on a level step the ground is known"), bKnown);
+		TestTrue(*FString::Printf(TEXT("and nothing is fed forward (%.3f N.m)"), Fed), Fed < 0.05);
+		TestTrue(*FString::Printf(TEXT("nor held on the motors under the brakes (%.3f N.m)"), Held), Held < 0.05);
+		TestTrue(*FString::Printf(TEXT("the start is the level floor's (%.3f against %.3f m/s)"), Most, FlatMost), FMath::Abs(Most - FlatMost) < 0.005);
+	}
+	// The foot of an 8 deg ramp met with a sprung front support down: the front climbs it 40 cm before the
+	// drive wheels reach it, the rear leaves the flat 45 cm after them, so for a metre the robot stands on two
+	// or three surfaces at once, its load shared between front and rear by how stiffly each stands. What the
+	// drive feeds forward is what the surfaces ask (the plant sums it from their pushes), and the speed is kept.
+	{
+		const auto Foot = [](int32 Fixes, double FrameDt, double& OutLeast, double& OutMost, double& OutWorstFeed, bool& bOutAlwaysKnown) {
+			FScopedDriveFixes Scope(Fixes);
+			FSlopeDriveRig	  Rig;
+			const double	  Rise = FMath::DegreesToRadians(8.0);
+			Rig.Robot->FrontAhead = 0.40;
+			Rig.Robot->HeightAt = [Rise](double X) { return FMath::Max(0.0, (X - 1.0) * FMath::Tan(Rise)); };
+			Rig.Robot->GradeAt = [Rise](double X) { return X > 1.0 ? Rise : 0.0; };
+			Rig.Run(1.5, FrameDt, FVector2D::ZeroVector);
+			OutLeast = 1e9;
+			OutMost = OutWorstFeed = 0.0;
+			bOutAlwaysKnown = true;
+			for (int32 k = 0; k < FMath::RoundToInt32(12.0 / FrameDt) && Rig.Robot->Up < 2.2; ++k)
+			{
+				// What the drive wheels must hold where the robot stands as the drive reads it, each (N.m): the
+				// plant's own sum of its surfaces' pushes in its last step.
+				const double Asked = -0.5 * Rig.Robot->PullAheadNow * Rig.Robot->Radius;
+				Rig.Frame(FrameDt, FVector2D(0.0, 0.5));
+				if (Rig.Robot->Up > 0.5)
+				{
+					OutLeast = FMath::Min(OutLeast, Rig.Robot->Speed);
+					OutMost = FMath::Max(OutMost, Rig.Robot->Speed);
+					bOutAlwaysKnown = bOutAlwaysKnown && Rig.Drive->IsGroundKnown();
+					const FVector2D Fed = Rig.Drive->GetGravityWheelTorques();
+					OutWorstFeed = FMath::Max(OutWorstFeed, FMath::Abs(0.5 * (Fed.X + Fed.Y) - Asked));
+				}
+			}
+			return Rig.Robot->Up;
+		};
+		for (const double FrameDt : { 0.0625, 1.0 / 30.0 })
+		{
+			double		 Least = 0.0, Most = 0.0, Worst = 0.0, WasLeast = 0.0, WasMost = 0.0, WasWorst = 0.0;
+			bool		 bKnown = false, bWasKnown = false;
+			const double Reached = Foot(AllFixes, FrameDt, Least, Most, Worst, bKnown);
+			Foot(0, FrameDt, WasLeast, WasMost, WasWorst, bWasKnown);
+			AddInfo(FString::Printf(TEXT("%.1f ms, a ramp's foot with the front support down: speed %.3f to %.3f m/s (asked 0.300), fed forward within %.2f N.m of what the surfaces ask; as it was %.3f to %.3f m/s"),
+				FrameDt * 1000.0, Least, Most, Worst, WasLeast, WasMost));
+			TestTrue(TEXT("the foot is driven over"), Reached >= 2.2);
+			TestTrue(TEXT("the ground is known all the way over it"), bKnown);
+			TestTrue(*FString::Printf(TEXT("what is fed forward is what the surfaces ask (within %.2f N.m)"), Worst), Worst < 0.5);
+			// (The ramp begins at a fold, not over a length: its pull comes on within a physics step and the
+			// drive reads it a tick later, so the speed dips for that tick.)
+			TestTrue(*FString::Printf(TEXT("the speed is kept (%.3f to %.3f m/s)"), Least, Most), Least > 0.25 && Most < 0.33);
+			TestTrue(*FString::Printf(TEXT("as it was the robot slowed at the foot (%.3f m/s): the fault is there to fix"), WasLeast), WasLeast < 0.20);
+		}
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDrivePlantGroundDropout, "Ramms.Drive.Plant.GroundDropout", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsDrivePlantGroundDropout::RunTest(const FString& Parameters)
+{
+	// Driving up a 6 deg grade, the ground reading drops out and comes back (a drive wheel bearing nothing for
+	// a moment). The slope has not gone with the reading: over a short gap what is fed forward stands and the
+	// speed holds; over a long one it fades out and, the reading back, in again -- the whole of gravity's
+	// torque never steps off the wheels in one tick or back on in another.
+	struct FGap
+	{
+		double Gravitys = 0.0, MostStep = 0.0, LeastFed = 1e9, LeastSpeed = 1e9, MostSpeed = 0.0, FedOnFirst = 0.0, FedAtEnd = 0.0;
+		bool   bKnownOnFirst = true;
+	};
+	const auto Gap = [](double FrameDt, double GapSeconds) {
 		FScopedDriveFixes Scope(AllFixes);
 		FSlopeDriveRig	  Rig;
-		Rig.Robot->bReportsGround = false;
+		FGap			  Out;
 		Rig.Robot->Slope = FMath::DegreesToRadians(6.0);
-		Rig.Robot->Heading = 0.5 * UE_PI;
-		Rig.Run(4.0, 0.0625, FVector2D::ZeroVector);
-		TestFalse(TEXT("no ground reading: the ground is not known"), Rig.Drive->IsGroundKnown());
-		TestTrue(TEXT("and nothing is fed forward"), Rig.Drive->GetGravityWheelTorques().IsZero());
+		Rig.Run(1.5, FrameDt, FVector2D::ZeroVector);
+		Rig.Run(4.0, FrameDt, FVector2D(0.0, 0.5));
+		Out.Gravitys = Rig.Drive->GetGravityWheelTorques().X;
+		double		Last = Out.Gravitys;
+		const int32 Ticks = FMath::Max(1, FMath::RoundToInt32(GapSeconds / FrameDt));
+		for (int32 k = 0; k < Ticks + FMath::RoundToInt32(2.0 / FrameDt); ++k)
+		{
+			Rig.Robot->bReportsGround = k >= Ticks;
+			Rig.Frame(FrameDt, FVector2D(0.0, 0.5));
+			const double Fed = Rig.Drive->GetGravityWheelTorques().X;
+			if (k == 0)
+			{
+				Out.FedOnFirst = Fed;
+				Out.bKnownOnFirst = Rig.Drive->IsGroundKnown();
+			}
+			Out.MostStep = FMath::Max(Out.MostStep, FMath::Abs(Fed - Last));
+			Out.LeastFed = FMath::Min(Out.LeastFed, Fed);
+			Last = Fed;
+			Out.LeastSpeed = FMath::Min(Out.LeastSpeed, Rig.Robot->Speed);
+			Out.MostSpeed = FMath::Max(Out.MostSpeed, Rig.Robot->Speed);
+		}
+		Out.FedAtEnd = Last;
+		return Out;
+	};
+	for (const double FrameDt : { 0.0625, 1.0 / 30.0 })
+	{
+		// A wheel off the ground for a moment: three sixteenths of a second.
+		const FGap Short = Gap(FrameDt, 0.1875);
+		AddInfo(FString::Printf(TEXT("%.1f ms, no reading for 0.19 s: gravity asks %.1f N.m of each wheel, fed %.1f at least, speed %.3f to %.3f m/s"), FrameDt * 1000.0, Short.Gravitys,
+			Short.LeastFed, Short.LeastSpeed, Short.MostSpeed));
+		TestTrue(TEXT("on the grade the loads are fed forward"), Short.Gravitys > 10.0);
+		TestTrue(TEXT("the first tick without a reading: not known, and still fed forward whole"), !Short.bKnownOnFirst && FMath::IsNearlyEqual(Short.FedOnFirst, Short.Gravitys, 1e-3));
+		TestTrue(*FString::Printf(TEXT("over a short gap what is fed forward stands (%.1f of %.1f N.m at least)"), Short.LeastFed, Short.Gravitys), Short.LeastFed > 0.99 * Short.Gravitys);
+		TestTrue(*FString::Printf(TEXT("and the speed holds (%.3f to %.3f m/s)"), Short.LeastSpeed, Short.MostSpeed), Short.LeastSpeed > 0.28 && Short.MostSpeed < 0.32);
+		// No reading for a second: it fades out, and in again once it is back.
+		const FGap Long = Gap(FrameDt, 1.0);
+		AddInfo(FString::Printf(TEXT("%.1f ms, no reading for 1 s: fed %.1f N.m at least, changing by %.1f N.m a tick at most, speed %.3f to %.3f m/s, fed %.1f in the end"), FrameDt * 1000.0,
+			Long.LeastFed, Long.MostStep, Long.LeastSpeed, Long.MostSpeed, Long.FedAtEnd));
+		TestTrue(*FString::Printf(TEXT("over a long gap it fades out (%.2f N.m at least)"), Long.LeastFed), Long.LeastFed < 0.01);
+		TestTrue(*FString::Printf(TEXT("never by more than the fade allows (%.1f of %.1f N.m in a tick)"), Long.MostStep, Long.Gravitys),
+			Long.MostStep < 1.3 * Long.Gravitys * FrameDt / 0.2);
+		TestTrue(*FString::Printf(TEXT("back, it is fed forward in full again (%.1f N.m)"), Long.FedAtEnd), FMath::IsNearlyEqual(Long.FedAtEnd, Long.Gravitys, 0.5));
+		// What the fade takes off the feed the loops' integrals are handed, and give back as it returns: the
+		// wheels' torque does not change by it, and nor does the speed.
+		TestTrue(*FString::Printf(TEXT("and the speed holds through it (%.3f to %.3f m/s)"), Long.LeastSpeed, Long.MostSpeed), Long.LeastSpeed > 0.28 && Long.MostSpeed < 0.32);
 	}
 	return true;
 }
@@ -986,15 +1685,55 @@ bool FRammsDrivePlantReverseStop::RunTest(const FString& Parameters)
 					 Was.FramesAtLimit),
 			Was.MostSlip > 0.2 && (Stick > -0.9 || (Was.MostSlip > 2.0 && Was.FramesAtLimit >= 1)));
 	}
-	// Forward stops were clean and stay so, no longer than they were by much.
+	// Unequal ticks (a game thread that hitches): the same stop, as clean.
+	for (const double Stick : { -0.5, -1.0 })
+	{
+		const FSlopeStop Even = StopFrom(AllFixes, Stick, 0.045);
+		const FSlopeStop Uneven = StopFrom(AllFixes, Stick, 0.045, true, 0.6);
+		AddInfo(FString::Printf(TEXT("stick %.1f at ticks of 72 and 18 ms: %d frames at the limit, slip %.1f cm/s, %.1f cm in %.2f s (even ticks of 45 ms: %.1f cm in %.2f s)"), Stick,
+			Uneven.FramesAtLimit, Uneven.MostSlip * 100.0, Uneven.Distance * 100.0, Uneven.Seconds, Even.Distance * 100.0, Even.Seconds));
+		TestTrue(*FString::Printf(TEXT("stick %.1f with unequal ticks: no frame at the torque limit (%d), the tyres hold (%.1f cm/s)"), Stick, Uneven.FramesAtLimit, Uneven.MostSlip * 100.0),
+			Uneven.FramesAtLimit == 0 && Uneven.Flips == 0 && Uneven.MostSlip < 0.05);
+		TestTrue(*FString::Printf(TEXT("and it stops where it does with equal ticks (%.1f against %.1f cm)"), Uneven.Distance * 100.0, Even.Distance * 100.0),
+			Uneven.Seconds > 0.0 && FMath::Abs(Uneven.Distance - Even.Distance) < 0.03);
+	}
+	// The stick let go on a tick with no ground reading (a drive wheel off the ground for a moment): the bound
+	// is read on the first tick that has one, while the targets still brake. Read only as the hold begins, such
+	// a stop was not bounded at all.
+	{
+		const FSlopeStop Blind = StopFrom(AllFixes, -1.0, 0.0625, true, 0.0, 1);
+		const FSlopeStop Seen = StopFrom(AllFixes, -1.0, 0.0625);
+		AddInfo(FString::Printf(TEXT("stick -1.0, no reading on the stop's first tick: slip %.1f cm/s, %d frames at the limit, %.1f cm (with one: %.1f cm/s, %.1f cm)"), Blind.MostSlip * 100.0,
+			Blind.FramesAtLimit, Blind.Distance * 100.0, Seen.MostSlip * 100.0, Seen.Distance * 100.0));
+		TestTrue(*FString::Printf(TEXT("a stop begun without a ground reading is still kept within the tyres' grip (slid %.1f cm/s, %d frames at the limit)"), Blind.MostSlip * 100.0,
+					 Blind.FramesAtLimit),
+			Blind.FramesAtLimit == 0 && Blind.MostSlip < 0.05);
+	}
+	// Forward stops throw the weight onto the drive wheels, off the rest of the robot behind them: braked as
+	// hard as the motors can, the rest left the ground and the robot stood on its two drive wheels. Now the
+	// braking is kept within what leaves the rest down, and the stop is that much longer.
 	for (const double Stick : { 0.5, 1.0 })
 	{
-		const FSlopeStop Now = StopFrom(AllFixes, Stick, 0.0625);
-		const FSlopeStop Was = StopFrom(0, Stick, 0.0625);
-		AddInfo(FString::Printf(TEXT("forward stick %.1f: %.1f cm in %.2f s, peak %.0f N.m (was %.1f cm in %.2f s, peak %.0f)"), Stick, Now.Distance * 100.0, Now.Seconds,
-			Now.MostTorque, Was.Distance * 100.0, Was.Seconds, Was.MostTorque));
-		TestTrue(TEXT("a forward stop is clean"), Now.FramesAtLimit == 0 && Now.MostSlip < 0.05);
-		TestTrue(TEXT("and little longer than it was"), Now.Distance < Was.Distance + 0.03);
+		for (const double FrameDt : { 0.0625, 1.0 / 30.0 })
+		{
+			const FSlopeStop Now = StopFrom(AllFixes, Stick, FrameDt);
+			const FSlopeStop Was = StopFrom(0, Stick, FrameDt);
+			AddInfo(FString::Printf(TEXT("forward stick %.1f at %.1f ms: %.1f cm in %.2f s, peak %.0f N.m, the rest off the ground %d steps (was %.1f cm in %.2f s, peak %.0f, %d steps)"), Stick,
+				FrameDt * 1000.0, Now.Distance * 100.0, Now.Seconds, Now.MostTorque, Now.RearLifted, Was.Distance * 100.0, Was.Seconds, Was.MostTorque, Was.RearLifted));
+			TestTrue(TEXT("a forward stop is clean"), Now.FramesAtLimit == 0 && Now.MostSlip < 0.05);
+			TestTrue(*FString::Printf(TEXT("and leaves the rest of the robot on the ground (%d steps off it)"), Now.RearLifted), Now.RearLifted == 0);
+			TestTrue(*FString::Printf(TEXT("it stops (%.1f cm in %.2f s)"), Now.Distance * 100.0, Now.Seconds), Now.Seconds > 0.0 && Now.Seconds < 1.2 && Now.Distance < 0.25);
+			if (Stick > 0.9)
+			{
+				TestTrue(*FString::Printf(TEXT("as it was the robot stood on its drive wheels alone (%d steps): the fault is there to fix"), Was.RearLifted), Was.RearLifted > 5);
+			}
+		}
+	}
+	// ...and it is that bound that does it: without it (the tyres' grip alone), the rest leaves the ground.
+	{
+		FScopedFloatVariable NoPitch(TEXT("ramms.Drive.BrakePitchShare"), 0.0f);
+		const FSlopeStop	 Unbound = StopFrom(AllFixes, 1.0, 0.0625);
+		TestTrue(*FString::Printf(TEXT("kept within the tyres' grip alone the rest leaves the ground (%d steps)"), Unbound.RearLifted), Unbound.RearLifted > 5);
 	}
 	return true;
 }
@@ -1101,6 +1840,48 @@ bool FRammsDrivePlantCarriedMotion::RunTest(const FString& Parameters)
 	TestTrue(*FString::Printf(TEXT("no wheel thrown about (%d flips, %.1f rad/s at most)"), Flips, MostRate), Flips == 0 && MostRate < 1.5 * Asked / 0.15);
 	TestTrue(*FString::Printf(TEXT("as it was the pull grew to the motors' limit (%d flips, wheels to %.0f rad/s): the fault is there to fix"), WasFlips, WasMostRate),
 		WasFlips >= 3 && WasMostRate > 3.0 * Asked / 0.15);
+	// Handed the wheels with a speed loop of whoever drove them last still on the motors (another mode's, holding
+	// the slope with its integral): the drive's own loops begin from nothing, with the slope's loads fed forward
+	// -- they do not carry on with that integral under them, which would hold the slope twice.
+	{
+		const auto FirstTorque = [](bool bLeftOver, double& OutIntegral) {
+			FScopedDriveFixes Scope(AllFixes);
+			FSlopeDriveRig	  Rig;
+			Rig.Robot->Slope = FMath::DegreesToRadians(6.0);
+			Rig.Run(1.5, 0.0625, FVector2D::ZeroVector);
+			Rig.Run(3.0, 0.0625, FVector2D(0.0, 0.3));
+			const float Speed = static_cast<float>(100.0 * Rig.Robot->Speed);
+			Rig.Drive->SetDriveModeActive(false);
+			if (bLeftOver)
+			{
+				for (FSlopeRobot::FLoop& L : Rig.Robot->Loop)
+				{
+					L = FSlopeRobot::FLoop();
+					L.bOn = true;
+					L.Target = Rig.Robot->Rate[0];
+					L.Kp = 8.0;
+					L.Ki = 24.0;
+					L.Lo = -40.0;
+					L.Hi = 40.0;
+					L.Integral = 14.0;
+				}
+			}
+			Rig.Drive->SetDriveModeActive(true);
+			Rig.Drive->SeedMotion(FRammsDriveMotion(Speed, 0.0f, 0.0f), 1.5f);
+			Rig.Frame(0.0625, FVector2D(0.0, 0.3));
+			// (What the first tick set the loops' integrals to, less what the physics steps since then added: read
+			// at the frame's end, so bounded rather than exact.)
+			OutIntegral = 0.5 * (Rig.Robot->Loop[0].Integral + Rig.Robot->Loop[1].Integral);
+			return 0.5 * (Rig.Robot->Torque[0] + Rig.Robot->Torque[1]);
+		};
+		double		 Clean = 0.0, LeftOver = 0.0;
+		const double TorqueClean = FirstTorque(false, Clean);
+		const double TorqueLeftOver = FirstTorque(true, LeftOver);
+		AddInfo(FString::Printf(TEXT("taken over with the stick held on a 6 deg slope: integral %.1f N.m and torque %.1f N.m after the first tick; with a loop holding 14 N.m left on the motors %.1f and %.1f"),
+			Clean, TorqueClean, LeftOver, TorqueLeftOver));
+		TestTrue(*FString::Printf(TEXT("a loop left on the motors is not carried on with (integral %.1f against %.1f N.m)"), LeftOver, Clean), FMath::Abs(LeftOver - Clean) < 0.5);
+		TestTrue(*FString::Printf(TEXT("nor is the slope held twice (%.1f against %.1f N.m)"), TorqueLeftOver, TorqueClean), FMath::Abs(TorqueLeftOver - TorqueClean) < 0.5);
+	}
 	// And it is a pull: handed a motion faster than the stick asks, the robot is taken to it while the carry holds.
 	{
 		FScopedDriveFixes Scope(AllFixes);
@@ -1173,7 +1954,8 @@ bool FRammsDrivePlantGrade::RunTest(const FString& Parameters)
 		};
 		const double Now = Sag(AllFixes), Was = Sag(0);
 		AddInfo(FString::Printf(TEXT("stopped on the ramp the robot comes back %.2f cm (as it was %.2f cm)"), Now * 100.0, Was * 100.0));
-		TestTrue(*FString::Printf(TEXT("stopped on the ramp it does not sag back (%.2f cm)"), Now * 100.0), Now < 0.01);
+		TestTrue(*FString::Printf(TEXT("stopped on the ramp it does not sag back (%.2f cm)"), Now * 100.0), Now < 0.003);
+		TestTrue(*FString::Printf(TEXT("as it was it sagged back (%.2f cm): the fault is there to fix"), Was * 100.0), Was > 0.008);
 	}
 	// The hold begins with the slope's loads (on torque alone here: no brakes to take them): let go across a
 	// slope, the robot is not turned while the hold finds the turning moment; let go heading up one, the
@@ -1185,9 +1967,9 @@ bool FRammsDrivePlantGrade::RunTest(const FString& Parameters)
 		{
 			Brakes->Set(0, ECVF_SetByCode);
 		}
-		double Turned = 0.0, FirstTorque = 0.0, Pull = 0.0;
-		{
-			FScopedDriveFixes Scope(AllFixes);
+		double	   FirstTorque = 0.0, Pull = 0.0;
+		const auto TurnedAcross = [](int32 Fixes) {
+			FScopedDriveFixes Scope(Fixes);
 			FSlopeDriveRig	  Rig;
 			Rig.Robot->Slope = FMath::DegreesToRadians(6.0);
 			Rig.Robot->Heading = 0.5 * UE_PI;
@@ -1200,28 +1982,37 @@ bool FRammsDrivePlantGrade::RunTest(const FString& Parameters)
 				Rig.Frame(0.0625, FVector2D::ZeroVector);
 				Most = FMath::Max(Most, FMath::Abs(Rig.HeadingDeg() - Heading));
 			}
-			Turned = Most;
-		}
-		{
-			FScopedDriveFixes Scope(AllFixes);
-			FSlopeDriveRig	  Rig;
-			Rig.Robot->Slope = FMath::DegreesToRadians(8.0);
+			return Most;
+		};
+		const double Turned = TurnedAcross(AllFixes);
+		// (The drive as it was but for the loads: the hold then finds the turning moment with its integral.)
+		const double TurnedWithout = TurnedAcross(AllFixes & ~RammsDrive::FixGravity);
+		const double TurnedWas = TurnedAcross(0);
+		const auto	 HoldBegins = [&Pull](int32 Fixes) {
+			  FScopedDriveFixes Scope(Fixes);
+			  FSlopeDriveRig	Rig;
+			  Rig.Robot->Slope = FMath::DegreesToRadians(8.0);
 			Rig.Run(4.0, 0.0625, FVector2D::ZeroVector); // stood on the slope, held
 			Pull = 0.5 * Rig.Robot->Mass * Gravity * FMath::Sin(Rig.Robot->Slope) * Rig.Robot->Radius;
 			Rig.Run(2.0, 0.0625, FVector2D(0.0, 0.3));
-			// The first tick of the hold: what it puts on the wheels beside braking them (nearly at rest here).
-			Rig.Frame(0.0625, FVector2D::ZeroVector);
-			Rig.Frame(0.0625, FVector2D::ZeroVector);
-			FirstTorque = 0.5 * (Rig.Drive->GetLeftWheelState().AppliedTorque + Rig.Drive->GetRightWheelState().AppliedTorque);
-		}
+			  // The first ticks of the hold: what it puts on the wheels while it brakes them (the slope's pull
+			  // less the braking, which is still on two ticks in).
+			  Rig.Frame(0.0625, FVector2D::ZeroVector);
+			  Rig.Frame(0.0625, FVector2D::ZeroVector);
+			  return 0.5 * (Rig.Drive->GetLeftWheelState().AppliedTorque + Rig.Drive->GetRightWheelState().AppliedTorque);
+		};
+		FirstTorque = HoldBegins(AllFixes);
+		const double FirstWithout = HoldBegins(AllFixes & ~RammsDrive::FixGravity);
 		if (Brakes)
 		{
 			Brakes->Set(BrakesWas, ECVF_SetByCode);
 		}
-		AddInfo(FString::Printf(TEXT("held on torque alone: turned %.2f deg at most let go across the slope; two ticks into a hold heading up 8 deg its torque is %.1f N.m (the slope's pull %.1f, the braking less)"),
-			Turned, FirstTorque, Pull));
+		AddInfo(FString::Printf(TEXT("held on torque alone: turned %.2f deg at most let go across the slope (%.2f without the loads, %.2f as it was); two ticks into a hold heading up 8 deg its torque is %.1f N.m (the slope's pull %.1f, the braking less)"),
+			Turned, TurnedWithout, TurnedWas, FirstTorque, Pull));
 		TestTrue(*FString::Printf(TEXT("let go across a slope the hold does not let the robot turn (%.2f deg)"), Turned), Turned < 1.0);
-		TestTrue(*FString::Printf(TEXT("let go heading up a slope the hold pushes against it from the start (%.1f N.m of %.1f)"), FirstTorque, Pull), FirstTorque > 0.3 * Pull);
+		TestTrue(*FString::Printf(TEXT("without the loads it turned while the hold found them (%.2f deg): the fault is there to fix"), TurnedWithout), TurnedWithout > Turned + 0.2);
+		TestTrue(*FString::Printf(TEXT("let go heading up a slope the hold pushes against it from the start (%.1f N.m of %.1f, the braking still on)"), FirstTorque, Pull), FirstTorque > 0.2 * Pull);
+		TestTrue(*FString::Printf(TEXT("without the loads it begins with the braking alone (%.1f N.m): the fault is there to fix"), FirstWithout), FirstWithout < FirstTorque - 0.5 * Pull);
 	}
 	return true;
 }

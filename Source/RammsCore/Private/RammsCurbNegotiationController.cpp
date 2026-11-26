@@ -96,11 +96,11 @@ static TAutoConsoleVariable<int32> CVarRammsCurbGravityFeed(
 	TEXT("Curb crossing (development): 1 feeds each driven wheel's share of gravity's pull along the ground forward on its speed\n")
 		TEXT("loop, from the loads the wheels bear and the surfaces under them (RammsDrive::GravityWheelForces), where the\n")
 			TEXT("backend says what the robot stands on. 0 (the default): left to the loops' integrals. Off because it does not\n")
-				TEXT("do what it was built for: on a 6 deg slope across a climb the heading still moved 1.3 to 1.7 deg while the\n")
-					TEXT("rear wheels rose (1.7 to 1.9 without), and the climbs that fail at that moment only changed places. The\n")
-						TEXT("wheels on the ground share a slope's turning moment in no one way (six driven wheels, two equations), each\n")
-							TEXT("loop's integral holding whatever share it came by; a share worked out from the loads is not the share a\n")
-								TEXT("rising wheel was carrying, and that is what the others must be handed."),
+				TEXT("do what it was built for: on a slope across a climb the heading still moves as wheels leave the ground, by\n")
+					TEXT("little less than without it. Wheels on the ground share a slope's turning moment in no one way (more driven\n")
+						TEXT("wheels than the two equations settle), each loop's integral holding whatever share it came by; a share\n")
+							TEXT("worked out from the loads is not the share a rising wheel was carrying, and that is what the others must\n")
+								TEXT("be handed."),
 	ECVF_Default);
 
 // The carrier's turn out of the leg's own kinematics, or fitted.
