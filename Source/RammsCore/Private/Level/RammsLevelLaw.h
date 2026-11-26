@@ -183,6 +183,35 @@
  *
  * 3. THE STATE'S WORK.
  *
+ *    CLEARANCE, first, wherever the legs are allocated over (Active,
+ *    Releasing, Faulted not yet latched), once Support (a, below) has said
+ *    who stands and an adopted plane has been allocated as the plant left it:
+ *    each leg the stance carries off the ground is given GroundRiseCm, how
+ *    far the ground under it is taken to lie above where its stance's
+ *    clearance has it, and the allocation, the goal and the slew below count
+ *    its clearance less by that (Allocate's constraint for a lifted leg; so
+ *    the ride height is raised for it where there is an allowance, the
+ *    correction is cut where that is not enough -- the base then takes the
+ *    slope, as with no levelling -- and the status says a raised wheel would
+ *    come too near the ground). It is the sum of
+ *     - with Clear.Tuning.bSag: what the joints' sag lets the chassis down by
+ *       there -- the plane FitPlane puts through SagCm of the legs that stand,
+ *       at the leg, less the leg's own SagCm; not under 0;
+ *     - Clear's two (FClearance, ticked here on the legs so far, with the
+ *       ground as the gate lets it be read -- known as the speed cap's
+ *       bSeenRateKnown has it -- In.ForwardCmS, In.YawRateDegPerSec,
+ *       Ground.Tuning.BreakDeg, C and Ride as the last step left them, and
+ *       "a stance is moving" as step 1 found): the part of a break where the
+ *       grade steepens that has yet to pass under the robot, times how far the
+ *       leg is carried ahead of the standing legs; and what a carried wheel
+ *       that BEARS (FLegReach::LoadN) has shown the ground to be higher by.
+ *    Clear is reset wherever the correction is zeroed or taken up afresh
+ *    (StartFromAttitude, ColdResume, Adopt, Fold, Clear) and holds in Holding.
+ *    It is ticked at rest too: a carried wheel that comes to bear under a
+ *    resting robot moves the goal (c, below) wherever giving correction back
+ *    can lift it, and that ends the rest. While one bears the speed cap asks
+ *    for its slowest (FSpeedCapInputs::bCarriedBears).
+ *
  *    ACTIVE, and RELEASING while valid and not bReleaseOpen (closed loop):
  *    0. On the first such step after an open-loop one (a release taken back
  *       part way through its ramp; a release that lost its attitude and has
@@ -272,7 +301,8 @@
  *       RideHeightRateCmPerSec, a speed (HeightRateCmS) that is picked up
  *       and lost over RideHeightRampSeconds and never more than can still
  *       stop on what is left (FTiltTarget's rule, in one dimension); all of
- *       it at once for a rate of 0 or less. Legs quick enough to make the
+ *       it at once for a rate of 0 or less, and whatever of it would be left
+ *       for the next step once that is under HeightHairCm. Legs quick enough to make the
  *       whole of it in one frame would all be told it at once, and legs
  *       that do not answer alike pitch the base with it. Then what is left
  *       goes by the largest share (1 at most) that
@@ -284,6 +314,13 @@
  *       legs that carry the robot to its pace) and is instead given at most
  *       LegRateFraction of its own rate, on its own, catching the plane up
  *       over the next steps.
+ *       (A leg's move, for that share, is what it is really asked to move:
+ *       its offset as the allocation has it, less the common height held
+ *       back, kept within its travel as the last line below keeps it. A leg
+ *       stopped at the end of its travel is asked nothing by a height that
+ *       is held back; counted as moving by all of it -- Clear.Tuning.
+ *       bRealMoves off, as it was -- it cuts every leg's step, and the ride
+ *       height's with them, to a crawl.)
  *       When the common height or the share holds the offsets back,
  *       bRateLimited is set, RateUse takes the leg-rate use the whole step
  *       asked of the legs that count, and C and Ride stay the allocation's:
@@ -428,6 +465,13 @@ namespace RammsLevel
 		 *  times this, with no distance travelled: the ground gate allows the
 		 *  reading that much more (FGroundGate). 0 where it is not measured. */
 		double YawRateDegPerSec = 0.0;
+		/** How fast the chassis moves along its own forward axis as measured
+		 *  (cm/s, signed: negative backing), and whether it is measured at all.
+		 *  Which way the robot is going over the ground: for what lies ahead
+		 *  of the legs it stands on (FClearance). Not known: no ground is
+		 *  taken to lie ahead. */
+		double ForwardCmS = 0.0;
+		bool   bForwardKnown = false;
 		/** The stance is being changed under the legs (a drive mode switch in
 		 *  progress): no rest meanwhile, whether or not a baseline has moved
 		 *  yet; no start from nothing; and the wanted attitude waits where it
@@ -579,6 +623,12 @@ namespace RammsLevel
 		/** The plane the legs' joints make of their baselines by what they
 		 *  stand off their commands by under the load (deg; step 1). */
 		FVector2D SagDeg = FVector2D::ZeroVector;
+		/** Carried wheels kept off the ground (step 3's CLEARANCE): a wheel the
+		 *  stance carries bears on the ground now; and how much steeper than
+		 *  the ground under the standing legs the ground ahead of them is
+		 *  taken to be (deg; 0 outside a break where the grade steepens). */
+		bool   bCarriedBears = false;
+		double AheadDeg = 0.0;
 	};
 
 	/** Everything the law keeps between steps. Default-constructed is Off. */
@@ -604,6 +654,8 @@ namespace RammsLevel
 		FDivergence Divergence;
 		/** How much correction the robot may carry at the speed it has. */
 		FCarryLimit Carry;
+		/** What the ground is taken to do under the wheels the stance carries. */
+		FClearance Clear;
 		/** The limits it left, and whether they are under the tuning's; and
 		 *  the tilt that leaves in the base on top of what the legs' own reach
 		 *  does (deg: where the base is wanted, less where it would be with

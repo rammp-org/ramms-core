@@ -134,6 +134,25 @@ namespace RammsLevel
  * otherwise (a wheel the stance carries off the ground kept clear of a slope
  * rising ahead), and brought back when it is no longer needed.
  *
+ * The wheels a stance carries off the ground: they cannot follow the plane a
+ * slope asks (a raised wheel is at the top of its travel already), so they are
+ * kept Tuning.MinLiftedClearanceCm clear of the ground by the ride height
+ * first and, where that is not enough, by correcting less: the base then takes
+ * the slope, as with no levelling, and level.status says a raised wheel would
+ * come too near the ground. Where the ground is, under a wheel that does not
+ * stand on it, is reckoned from the wheels that do: lower by what their joints
+ * sag under the load; and, over a break where the grade steepens (the foot of
+ * a ramp), higher ahead of them by the part of the break that has yet to pass
+ * under the robot, which shows in how fast the ground turns under the standing
+ * wheels per cm travelled. That is all that can be known of ground no wheel
+ * has met: a kerb, a stone, or a ramp met from a slope are not seen coming.
+ * So where the robot's backend says what each wheel bears, a raised wheel that
+ * bears is taken at its word: the correction is given back until it is clear
+ * (level.status: "A raised wheel is on the ground ..."), the drive is asked
+ * for its slowest meanwhile, and what was found is forgotten as the robot
+ * drives on. Ramms.Level.Clear switches each of these off, to be measured
+ * against.
+ *
  */
 /**
  * Keeps the rider level on sloping ground by adding one rigid plane of offsets to the legs' commands (see the

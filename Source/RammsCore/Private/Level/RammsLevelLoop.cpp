@@ -577,7 +577,7 @@ namespace RammsLevel
 		}
 
 		// The error, as the backstop; past reach, the floor outright.
-		double Target = In.bPastReach ? Floor : LoopRamp(In.ErrorDeg, Tuning.SpeedCapErrorDeg, 1.0, Tuning.SpeedCapErrorFullDeg, Floor);
+		double Target = In.bPastReach || In.bCarriedBears ? Floor : LoopRamp(In.ErrorDeg, Tuning.SpeedCapErrorDeg, 1.0, Tuning.SpeedCapErrorFullDeg, Floor);
 
 		// The ground turning now faster than the legs can follow: the speed is
 		// what turns it, so the scale that would turn it at their rate.
@@ -1020,11 +1020,18 @@ namespace RammsLevel
 			bBackwards = bHas;
 			SpeedCmS = 0.0;
 			YawRateDegPerSec = 0.0;
+			ForwardCmS = 0.0;
+			bForward = false;
 		}
 		else
 		{
 			Moved = FVector::Dist(PositionCm, LastPosition);
 			SpeedCmS = Moved / Since;
+			// ... and along its own heading (the mean of the two readings'),
+			// signed: which way it is going over the ground.
+			const FVector2D Along = Heading + LastHeading;
+			bForward = !Heading.IsNearlyZero() && !LastHeading.IsNearlyZero() && !Along.IsNearlyZero();
+			ForwardCmS = bForward ? FVector2D::DotProduct(FVector2D(PositionCm - LastPosition), Along.GetSafeNormal()) / Since : 0.0;
 			// How fast the heading turned: on a slope that swings the ground
 			// from pitch into roll under a robot that has gone nowhere.
 			const bool bHeadings = !Heading.IsNearlyZero() && !LastHeading.IsNearlyZero();
@@ -1035,5 +1042,181 @@ namespace RammsLevel
 		LastSeconds = SampleSeconds;
 		bHas = true;
 		return FMath::Max(0.0, Since);
+	}
+
+	void FClearance::Tick(TConstArrayView<FLegReach> Legs, const FClearInputs& In, double MinLiftedClearanceCm, double Dt)
+	{
+		const int32 Num = Legs.Num();
+		if (FoundCm.Num() != Num)
+		{
+			FoundCm.Init(0.0, Num);
+			Bearing.Init(false, Num);
+			bBears = false;
+		}
+		if (Dt <= 0.0)
+		{
+			return;
+		}
+
+		// ---- the standing legs' ends along x ----
+		bSpan = false;
+		for (const FLegReach& Leg : Legs)
+		{
+			if (Leg.bSupport)
+			{
+				StandMinX = bSpan ? FMath::Min(StandMinX, Leg.XY.X) : Leg.XY.X;
+				StandMaxX = bSpan ? FMath::Max(StandMaxX, Leg.XY.X) : Leg.XY.X;
+				bSpan = true;
+			}
+		}
+		const double SpanCm = bSpan ? StandMaxX - StandMinX : 0.0;
+		const double TravelCm = In.bForwardKnown && FMath::IsFinite(In.ForwardCmS) ? In.ForwardCmS * Dt : 0.0;
+
+		// ---- the ground ahead ----
+		if (!Tuning.bAhead || SpanCm < GroundSpanMinCm)
+		{
+			bInBreak = false;
+			TurnPerCm = 0.0;
+			bHasPitch = false;
+		}
+		else if (!In.bGroundKnown || !FMath::IsFinite(In.GroundDeg.X))
+		{
+			// Nothing new is known of the ground: what was read stands, and
+			// the next reading is not measured from the last.
+			bHasPitch = false;
+		}
+		else
+		{
+			const double Pitch = In.GroundDeg.X;
+			if (bHasPitch && FMath::Abs(TravelCm) > 0.0 && FMath::Abs(In.ForwardCmS) >= Tuning.AheadMinSpeedCmS)
+			{
+				const double NowWay = FMath::Sign(TravelCm);
+				if (NowWay != Way)
+				{
+					// Turned back (or the first travel): what is ahead now is
+					// ground the robot came over.
+					Way = NowWay;
+					TurnPerCm = 0.0;
+					bInBreak = false;
+				}
+				// What the chassis' own turning can have swung from roll into
+				// pitch is not the ground turning along the path.
+				const double SwingDeg = FMath::Abs(In.GroundDeg.Y) * FMath::DegreesToRadians(FMath::Abs(In.YawRateDegPerSec)) * Dt;
+				const double Raw = Pitch - PrevPitch;
+				const double TurnDeg = FMath::Sign(Raw) * FMath::Max(0.0, FMath::Abs(Raw) - SwingDeg);
+				const double StepCm = FMath::Abs(TravelCm);
+				double		 Slope = NowWay * TurnDeg / StepCm;
+				if (In.MaxBreakDeg > 0.0)
+				{
+					// (No break reads as sharper than the sharpest the ground's
+					// reading follows whole: more is not ground.)
+					Slope = FMath::Clamp(Slope, -In.MaxBreakDeg / SpanCm, In.MaxBreakDeg / SpanCm);
+				}
+				TurnPerCm += (Slope - TurnPerCm) * (Tuning.AheadWindowCm > 0.0 ? FMath::Min(1.0, StepCm / Tuning.AheadWindowCm) : 1.0);
+				const double BreakDeg = FMath::Max(0.0, TurnPerCm) * SpanCm;
+				// (Begun; or still turning as much well over a span on -- past
+				// where the low-pass still carries the break that is behind --:
+				// another break, from here.)
+				if (BreakDeg >= Tuning.AheadStartDeg && (!bInBreak || SinceCm + StepCm > SpanCm + 3.0 * FMath::Max(0.0, Tuning.AheadWindowCm)))
+				{
+					bInBreak = true;
+					PeakDeg = BreakDeg;
+					TurnedDeg = 0.0;
+					SinceCm = 0.0;
+				}
+				else if (bInBreak)
+				{
+					PeakDeg = FMath::Max(PeakDeg, BreakDeg);
+					// (The break's way: the grade steepening along +x.)
+					TurnedDeg = FMath::Max(0.0, TurnedDeg + NowWay * TurnDeg);
+					SinceCm += StepCm;
+					if (BreakDeg < Tuning.AheadEndDeg)
+					{
+						bInBreak = false;
+					}
+				}
+			}
+			PrevPitch = Pitch;
+			bHasPitch = true;
+		}
+
+		// ---- a carried wheel that bears ----
+		bBears = false;
+		if (!Tuning.bBearing)
+		{
+			FoundCm.Init(0.0, Num);
+			Bearing.Init(false, Num);
+			return;
+		}
+		double TotalN = 0.0;
+		for (const FLegReach& Leg : Legs)
+		{
+			TotalN += Leg.LoadN > 0.0 ? Leg.LoadN : 0.0;
+		}
+		// What the plane and the ride height ask of each leg (Allocate's want).
+		FLegValues Rigid;
+		RigidOffsets(Legs, In.CorrectionDeg, Rigid);
+		const double AheadDeg = GetAheadDeg();
+		for (int32 Index = 0; Index < Num; ++Index)
+		{
+			const FLegReach& Leg = Legs[Index];
+			const bool		 bWas = Bearing[Index];
+			Bearing[Index] = false;
+			if (Leg.bSupport || In.bStanceMoving)
+			{
+				// It stands, or is being set down: none of this is about it.
+				FoundCm[Index] = 0.0;
+				continue;
+			}
+			const bool bNow = Leg.LoadN >= 0.0 && Leg.LoadN >= Tuning.BearMinN && Leg.LoadN >= Tuning.BearShare * TotalN;
+			if (!bNow)
+			{
+				FoundCm[Index] = FMath::Max(0.0, FoundCm[Index] - Tuning.BearForgetCmPerCm * FMath::Abs(TravelCm));
+				continue;
+			}
+			Bearing[Index] = true;
+			bBears = true;
+			if (!bWas)
+			{
+				// Where the law's own count has it: the limit then binds at once.
+				double Lever = 0.0;
+				if (bSpan && Way > 0.0)
+				{
+					Lever = FMath::Max(0.0, Leg.XY.X - StandMaxX);
+				}
+				else if (bSpan && Way < 0.0)
+				{
+					Lever = FMath::Max(0.0, StandMinX - Leg.XY.X);
+				}
+				const double WantCm = (Rigid.IsValidIndex(Index) ? Rigid[Index] : 0.0) - In.RideCm;
+				const double LostCm = FMath::Max(0.0, WantCm - FMath::Max(0.0, Leg.MaxZ - Leg.BaseZ));
+				const double HasCm = Leg.BaselineClearanceCm - Leg.GroundRiseCm - Lever * FMath::Tan(FMath::DegreesToRadians(AheadDeg)) - LostCm;
+				FoundCm[Index] = FMath::Max(FoundCm[Index], HasCm - MinLiftedClearanceCm);
+			}
+			FoundCm[Index] = FMath::Clamp(FoundCm[Index] + FMath::Max(0.0, Tuning.BearRiseCmPerSec) * Dt, 0.0, FMath::Max(0.0, Leg.BaselineClearanceCm));
+		}
+	}
+
+	void FClearance::Apply(TArrayView<FLegReach> Legs) const
+	{
+		const double AheadTan = FMath::Tan(FMath::DegreesToRadians(GetAheadDeg()));
+		for (int32 Index = 0; Index < Legs.Num(); ++Index)
+		{
+			FLegReach& Leg = Legs[Index];
+			if (Leg.bSupport)
+			{
+				continue;
+			}
+			double Lever = 0.0;
+			if (bSpan && Way > 0.0)
+			{
+				Lever = FMath::Max(0.0, Leg.XY.X - StandMaxX);
+			}
+			else if (bSpan && Way < 0.0)
+			{
+				Lever = FMath::Max(0.0, StandMinX - Leg.XY.X);
+			}
+			Leg.GroundRiseCm += Lever * AheadTan + GetFoundCm(Index);
+		}
 	}
 } // namespace RammsLevel

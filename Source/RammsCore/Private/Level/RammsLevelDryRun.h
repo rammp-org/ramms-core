@@ -55,6 +55,9 @@
  *    Floating wheels, three-point stances and rocking come out of that; the
  *    attitude is NOT a fit through the wheels. A kick (below) is added to
  *    the solved attitude.
+ *  - What each leg bears, with FOptions::bLegLoads: its share of the weight
+ *    as of the last pose solved, given to the law as FLegReach::LoadN. The
+ *    chassis' speed along its heading is given signed (FInputs::ForwardCmS).
  * Per frame (FOptions::FrameSeconds): the sensor reads the true attitude
  * (plus Bias, plus noise uniform in +-NoiseDeg per axis from a FRandomStream
  * seeded with Seed, a frame late with bDelayOneFrame); the legs are measured;
@@ -433,6 +436,15 @@ namespace RammsLevel::DryRun
 		FSeatCoverTuning SeatCover;
 		/** How much correction the robot may carry at speed (FCarryLimit::Tuning). */
 		FCarryTuning Carry;
+		/** Keeping a carried wheel off the ground (FClearance::Tuning). */
+		FClearTuning Clear;
+		/** The plant says what each leg bears (FLegReach::LoadN), as a robot
+		 *  whose backend knows what it stands on does: each leg's share of
+		 *  WeightN (N), by the least-norm loads that balance the centre of mass
+		 *  on the bottoms that touch (the sag's own reckoning), as of the last
+		 *  pose solved. False: it cannot say. */
+		bool   bLegLoads = false;
+		double WeightN = 2000.0;
 		/** The rider's preferred tilt (deg; pitch, roll), over
 		 *  Tuning.LevelReferenceDeg. Held as the level assist's component
 		 *  holds it (SplitPreference): on a robot with a seat, with the
@@ -555,6 +567,15 @@ namespace RammsLevel::DryRun
 		 *  longest unbroken spell), and how long in all at least one did. */
 		double LongestFloatSeconds = 0.0;
 		double FloatingSeconds = 0.0;
+		/** The wheels of legs that do NOT stand (carried by the stance): the
+		 *  least any was over the ground (cm; NoTravelMarginCm with none
+		 *  carried), how long in all at least one touched it (s), the longest
+		 *  unbroken spell any one did, and how long the law said so
+		 *  (FOutputs::bCarriedBears). */
+		double MinCarriedGapCm = NoTravelMarginCm;
+		double CarriedTouchSeconds = 0.0;
+		double LongestCarriedTouchSeconds = 0.0;
+		double CarriedBearsSaidSeconds = 0.0;
 		/** How long (s) the allocation was short of the plane (Fraction < 1),
 		 *  and the least ReachLeft. */
 		double SecondsAtReach = 0.0;

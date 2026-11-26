@@ -114,6 +114,9 @@ namespace RammsCommandOffsetTests
 		/** When the poses in Transforms were taken, on that clock, where a test says (a simulator stepping on its own
 		 *  thread: the poses a tick reads are older than the clock it reads). Unset: as the clock, now. */
 		TOptional<double> TransformTime;
+		/** What the ground bears on each wheel motor's wheel (N), where a test says the backend knows what the robot
+		 *  stands on (a motor not named bears nothing); unset: it cannot say, as a backend with no contact to read. */
+		TOptional<TMap<FName, float>> WheelLoadN;
 
 		/** How many commands or profile targets Motor was given. */
 		int32 CountFor(FName Motor) const
@@ -199,6 +202,22 @@ namespace RammsCommandOffsetTests
 			P.Kind = FPush::EKind::ClearProfile;
 			P.Motor = MotorId;
 			Log->Pushes.Add(P);
+		}
+		virtual bool GetGroundSupport(TConstArrayView<FName> WheelMotors, float, FRammsGroundSupport& Out) const override
+		{
+			if (!Log->WheelLoadN.IsSet())
+			{
+				return false;
+			}
+			Out = FRammsGroundSupport();
+			for (const FName& Motor : WheelMotors)
+			{
+				const float*	   Load = Log->WheelLoadN.GetValue().Find(Motor);
+				FRammsWheelGround& Wheel = Out.Wheels.AddDefaulted_GetRef();
+				Wheel.NormalForceN = Load ? *Load : 0.0f;
+				Wheel.bBearing = Wheel.NormalForceN > 0.0f;
+			}
+			return true;
 		}
 
 	private:

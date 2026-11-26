@@ -3391,16 +3391,22 @@ bool FRammsLevelDryRunRideHeight::RunTest(const FString& Parameters)
 			ExpectSound(*this, Kit, Rate, Result);
 			const FPassage OnRamp = PassageBetween(Result, Kit.Tuning, 400.0, 640.0, Options.FrameSeconds);
 			double		   MostRide = 0.0;
+			double		   MostRideOnRamp = 0.0;
 			int32		   MostTouching = 0;
 			for (const FSample& Sample : Result.Trace)
 			{
 				MostRide = FMath::Max(MostRide, Sample.Out.RideCm);
+				MostRideOnRamp = Sample.TravelCm >= 400.0 && Sample.TravelCm <= 640.0 ? FMath::Max(MostRideOnRamp, Sample.Out.RideCm) : MostRideOnRamp;
 				MostTouching = FMath::Max(MostTouching, Sample.Touching);
 			}
-			AddInfo(FString::Printf(TEXT("%s | a 10 deg ramp at 30 cm/s | %s | on the ramp %.2f deg off at most, the chassis raised %.2f cm at most; at the end %.2f deg off, raised %.2f cm"), Kit.Name, FrameNames[Rate],
-				OnRamp.PeakDeg, MostRide, Result.FinalTiltDeg, Result.Trace.Num() > 0 ? Result.Trace.Last().Out.RideCm : 0.0));
+			AddInfo(FString::Printf(TEXT("%s | a 10 deg ramp at 30 cm/s | %s | on the ramp %.2f deg off at most, the chassis raised %.2f cm at most there (%.2f over its foot); at the end %.2f deg off, raised %.2f cm"), Kit.Name,
+				FrameNames[Rate], OnRamp.PeakDeg, MostRideOnRamp, MostRide, Result.FinalTiltDeg, Result.Trace.Num() > 0 ? Result.Trace.Last().Out.RideCm : 0.0));
 			TestTrue(Label(Kit, Rate, *FString::Printf(TEXT("the ramp: level on it (%.2f deg)"), OnRamp.PeakDeg)), OnRamp.PeakDeg <= 0.5);
-			TestEqual(Label(Kit, Rate, TEXT("the ramp: the chassis raised by what it needed")), MostRide, NeededCm, 0.4);
+			// (Over the ramp's foot the ground ahead of the standing wheels is
+			// steeper than the ground under them, and the raised wheels need
+			// more for as long as that lasts: all the allowance, and no more.)
+			TestEqual(Label(Kit, Rate, TEXT("the ramp: the chassis raised by what it needed")), MostRideOnRamp, NeededCm, 0.4);
+			TestTrue(Label(Kit, Rate, *FString::Printf(TEXT("the ramp's foot: never raised past its allowance (%.2f cm)"), MostRide)), MostRide <= Kit.Tuning.RideHeightUpCm + 1.0e-6);
 			TestTrue(Label(Kit, Rate, TEXT("the landing: level")), Result.SteadyResidualDeg <= 0.3);
 			TestTrue(Label(Kit, Rate, TEXT("the landing: the ride height given back")), Result.Trace.Num() > 0 && FMath::Abs(Result.Trace.Last().Out.RideCm) <= 0.02);
 			TestEqual(Label(Kit, Rate, TEXT("the raised wheels off the ground all the way")), MostTouching, 4);

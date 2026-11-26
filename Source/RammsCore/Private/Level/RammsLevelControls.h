@@ -101,6 +101,9 @@ namespace RammsLevel
 		bool bStanceChanging = false;
 		/** At reach: what stops the correction. */
 		EReachLimit ReachLimit = EReachLimit::None;
+		/** While levelling: a wheel the stance carries off the ground is on
+		 *  it (the correction is being given back to lift it clear). */
+		bool bWheelDown = false;
 	};
 
 	/** What stops the correction, in plain words, to follow "... reach: ";

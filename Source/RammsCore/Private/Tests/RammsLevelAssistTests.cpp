@@ -649,6 +649,26 @@ bool FRammsLevelControlsStatusWords::RunTest(const FString& Parameters)
 		TestEqual(TEXT("no limit: no words"), FString(ReachLimitWords(EReachLimit::None)), FString());
 		TestEqual(TEXT("at reach with no limit named"), Line(EStatus::AtReach, Severity, 0.2), FString(TEXT("At the end of levelling reach")));
 	}
+	{
+		// A raised wheel on the ground is said before anything about the reach, while levelling; and not otherwise.
+		for (const EStatus Status : { EStatus::Levelling, EStatus::Settled, EStatus::AtReach, EStatus::PastReach })
+		{
+			FStatusFacts Facts;
+			Facts.bOn = true;
+			Facts.Status = Status;
+			Facts.ReachLimit = EReachLimit::LiftedClearance;
+			Facts.OffReferenceDeg = 6.0;
+			Facts.bWheelDown = true;
+			TestEqual(*FString::Printf(TEXT("status %d with a raised wheel on the ground"), static_cast<int32>(Status)), StatusLine(Facts, Severity),
+				FString(TEXT("A raised wheel is on the ground: giving the tilt back to lift it clear")));
+			TestTrue(TEXT("... asks for attention"), Severity == ESeverity::Attention);
+		}
+		FStatusFacts StandingBy;
+		StandingBy.bOn = true;
+		StandingBy.Status = EStatus::Yielded;
+		StandingBy.bWheelDown = true;
+		TestEqual(TEXT("standing by for a crossing: its wheels are the crossing's"), StatusLine(StandingBy, Severity), FString(TEXT("Standing by: a curb crossing has the legs")));
+	}
 	TestEqual(TEXT("past reach names the tilt"), Line(EStatus::PastReach, Severity, 7.4), FString(TEXT("Slope past levelling reach: 7 deg")));
 	TestTrue(TEXT("... and asks for attention"), Severity == ESeverity::Attention);
 	TestTrue(TEXT("a tilt past the fault line names it"), Line(EStatus::TiltFault, Severity, 13.2).Contains(TEXT("13 deg")));
@@ -723,6 +743,30 @@ bool FRammsLevelLegPlantMeasuresLegs::RunTest(const FString& Parameters)
 	TestTrue(TEXT("a centre leg's lowest reach is reachable"), bReach);
 	R.Left->SolveTarget(FVector2D(CentreX, Legs[2].MinZ - 0.5), bReach);
 	TestFalse(TEXT("... and half a centimetre past it is not"), bReach);
+
+	// What the ground bears on each leg's wheel: not known on a backend that cannot say what the robot stands on, and
+	// each leg's own wheel motor's where it can.
+	for (int32 Index = 0; Index < 6; ++Index)
+	{
+		TestTrue(*FString::Printf(TEXT("leg %d: no load known on a backend with no contact to read"), Index), Legs[Index].LoadN < 0.0);
+	}
+	{
+		TMap<FName, float> Loads;
+		Loads.Add(FName(TEXT("wheel_fr")), 140.0f);
+		Loads.Add(FName(TEXT("wheel_cl")), 610.0f);
+		Loads.Add(FName(TEXT("wheel_cr")), 590.0f);
+		Loads.Add(FName(TEXT("wheel_rl")), 330.0f);
+		R.Log->WheelLoadN = Loads;
+		TestTrue(TEXT("measured with the loads known"), Plant->MeasureLegs(Legs));
+		const double Expected[6] = { 0.0, 140.0, 610.0, 590.0, 330.0, 0.0 };
+		for (int32 Index = 0; Index < 6 && Index < Legs.Num(); ++Index)
+		{
+			TestEqual(*FString::Printf(TEXT("leg %d: the load its own wheel bears"), Index), Legs[Index].LoadN, Expected[Index], 1.0e-6);
+		}
+		R.Log->WheelLoadN.Reset();
+		TestTrue(TEXT("measured again"), Plant->MeasureLegs(Legs));
+		TestTrue(TEXT("... and not known again once the backend cannot say"), Legs[1].LoadN < 0.0);
+	}
 
 	// A joint short of its command: the measured height moves, the baseline height does not.
 	R.Log->Joints.Add(CrankFL, 0.1f);

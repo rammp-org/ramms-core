@@ -10,6 +10,7 @@ class URammsCurbNegotiationController;
 class URammsRammpGen1CurbController;
 class URammsRobotBaseComponent;
 struct FRammsDriveStance;
+struct FRammsGroundSupport;
 
 /**
  * The robot as the level assist's law sees it: a set of legs, each with a
@@ -28,6 +29,26 @@ namespace RammsLevel
 {
 	using FPlantLegs = TArray<FLegReach, TInlineAllocator<8>>;
 	using FPlantPoints = TArray<FClearancePoint, TInlineAllocator<8>>;
+
+	/** A leg's load (FLegReach::LoadN) is asked of the robot's backend as its
+	 *  mean over this long (s of the physics): one step's contact force is as
+	 *  much the solver's as the ground's. */
+	constexpr float LegLoadWindowSeconds = 0.1f;
+	/** A body's bearing point belongs to a wheel when it is within the
+	 *  wheel's radius and this (cm) of the wheel's centre (WheelLoadsByPlace). */
+	constexpr double WheelLoadSlackCm = 4.0;
+
+	/**
+	 * The load each wheel bears (N), for a robot whose wheels are not all
+	 * motors that can be asked about by name: from everything of the robot
+	 * that bears (Support's Wheels and Others alike) and where the wheels are.
+	 * Each bearing body is taken for the wheel whose centre (Centres, world,
+	 * cm) its bearing point is nearest, when that is no further off than the
+	 * wheel's radius (RadiiCm) and WheelLoadSlackCm; a body that is no wheel's
+	 * (the chassis on a kerb's lip) is nobody's. OutN: one per wheel, 0 for a
+	 * wheel nothing bears on.
+	 */
+	void WheelLoadsByPlace(const FRammsGroundSupport& Support, TConstArrayView<FVector> Centres, TConstArrayView<double> RadiiCm, FLegValues& OutN);
 
 	class IPlant
 	{
@@ -98,7 +119,10 @@ namespace RammsLevel
 		/**
 		 * The legs now, in a fixed order: each one's place, its height at its
 		 * baseline command and as its joints measure it, its travel and its
-		 * rate (bSupport and BaselineClearanceCm are the law's to fill). Also
+		 * rate, and the load the ground bears on its wheels where the robot's
+		 * backend says what it stands on (LoadN; else left as "cannot say")
+		 * (bSupport, BaselineClearanceCm and GroundRiseCm are the law's to
+		 * fill). Also
 		 * notes each motor's baseline, for FoldOrZero. False when a leg's
 		 * joints cannot be turned into a height (its linkage does not close):
 		 * the law then holds.

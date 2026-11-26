@@ -538,6 +538,9 @@ namespace RammsLevel
 		double YawRateDegPerSec = 0.0;
 		/** The legs are stopped with the base beyond the tilt policy. */
 		bool bPastReach = false;
+		/** A wheel the stance carries off the ground bears on it
+		 *  (FClearance::IsBearing): the slowest there is, until it is clear. */
+		bool bCarriedBears = false;
 		/** How fast the ground moved over this tick as the gate lets it be
 		 *  read (deg/s, pitch and roll: FGroundGate's value, before the
 		 *  terrain estimate's low-pass), and whether that is the ground's
@@ -620,7 +623,8 @@ namespace RammsLevel
 	 *  - THE ERROR, as a backstop for what those two do not see: 1 at
 	 *    ErrorDeg <= SpeedCapErrorDeg, the floor at SpeedCapErrorFullDeg or
 	 *    more, a straight line between.
-	 *  - PAST REACH: the floor outright with bPastReach.
+	 *  - PAST REACH: the floor outright with bPastReach; and with
+	 *    bCarriedBears, a carried wheel on the ground.
 	 * Standing at a limit is no reason to be slow, and nothing here looks at
 	 * how much reach is left: a steady slope at the very end of the legs'
 	 * travel is driven at its ExitSpeed like any other.
@@ -861,6 +865,154 @@ namespace RammsLevel
 		bool   bHasSpeed = false;
 	};
 
+	/** What FClearance is told each tick, beside the legs. */
+	struct FClearInputs
+	{
+		/** The ground under the standing legs as the gate lets it be read (deg;
+		 *  FGroundGate's value: pitch, roll), and whether a change of it since
+		 *  the last tick is the ground's doing: a valid attitude, not on a tick
+		 *  that seeded the estimate afresh, nor while the legs' own baselines
+		 *  move (FSpeedCapInputs::bSeenRateKnown's rule). */
+		FVector2D GroundDeg = FVector2D::ZeroVector;
+		bool	  bGroundKnown = false;
+		/** How fast the chassis moves along its own forward axis (cm/s, signed:
+		 *  negative backing), and whether that is measured. */
+		double ForwardCmS = 0.0;
+		bool   bForwardKnown = false;
+		/** How fast it turns about the vertical (deg/s; the sign does not
+		 *  matter): on a slope that swings the ground from roll into pitch in
+		 *  the chassis' frame, which is not a break. */
+		double YawRateDegPerSec = 0.0;
+		/** The sharpest break the ground's reading is followed through whole
+		 *  (deg; FGroundTuning::BreakDeg): the ground is taken to turn no more
+		 *  than that over the standing legs' span. 0 or less: no bound. */
+		double MaxBreakDeg = 0.0;
+		/** The correction plane and ride-height shift the legs carry (deg, cm):
+		 *  for the clearance a carried leg has by the law's own count. */
+		FVector2D CorrectionDeg = FVector2D::ZeroVector;
+		double	  RideCm = 0.0;
+		/** A stance is being changed under the legs, or a baseline moves: a
+		 *  wheel being set down is not a carried wheel that has met the ground. */
+		bool bStanceMoving = false;
+	};
+
+	/**
+	 * Keeping a carried wheel off the ground: what the plane through the
+	 * standing legs does not say about the ground under a wheel that is carried
+	 * (FClearTuning says why each part is there). It keeps, and gives each
+	 * carried leg as FLegReach::GroundRiseCm (Apply, added to what the leg
+	 * already has there: the law's own count of the joints' sag):
+	 *
+	 * THE GROUND AHEAD. With P the ground's pitch under the standing legs (deg,
+	 * nose up) and x the travel along the chassis' forward axis, the slope
+	 * dP/dx (deg/cm) is read each tick the robot travels (faster than
+	 * AheadMinSpeedCmS, with the ground's reading and the travel both known):
+	 * this tick's change of P -- less what the chassis' own turning can have
+	 * swung in from the roll, |roll| times the yaw turned, in rad -- over this
+	 * tick's signed travel, kept within +-MaxBreakDeg over the span and low-passed over
+	 * AheadWindowCm of travel. It is a property of the ground, whichever way
+	 * the robot is going: positive where the grade steepens along +x (a foot,
+	 * a valley: concave), negative over a crest. A BREAK is in progress from
+	 * the tick max(0, dP/dx) times the standing legs' span along x (the whole
+	 * angle of a break that passes under them in one span) reaches
+	 * AheadStartDeg, until it is back under AheadEndDeg. While it is, PEAK is
+	 * the largest that angle has read in it, TURNED how far P has moved the
+	 * break's way since it began (0 or more) and SINCE how far the robot has
+	 * travelled in it (cm); and the ground beyond the standing legs on the side
+	 * the robot is travelling TOWARDS is taken to be steeper than the plane
+	 * through them by
+	 *
+	 *     Ahead = max(0, min(PEAK - TURNED, PEAK (1 - SINCE / span)))
+	 *
+	 * (deg; 0 outside a break): the part of the break that has yet to pass under
+	 * the robot. Both say the same of a break read exactly; the second is there
+	 * because PEAK is the largest of a reading that has noise on it, and what it
+	 * reads over the break by would otherwise stand as "still to come" when the
+	 * whole break is behind: a break is past once the robot has travelled its
+	 * span. (A ground still turning as much three AheadWindowCm past that, where
+	 * the low-pass no longer carries the break that is behind, is taken for
+	 * another break, from there.) A leg
+	 * carried beyond the standing legs on that side, by Lever cm along x past
+	 * the furthest of them, has the ground Lever tan(Ahead) nearer. A robot
+	 * that stops on a break keeps what it has read; one that turns back
+	 * starts again from nothing (what is then behind it is ground it came
+	 * over, and the wheels it carries there were clear of it). Legs must have
+	 * been through SupportMask; with no standing legs apart along x
+	 * (GroundSpanMinCm) there is no reading. A crest takes nothing: the ground
+	 * falls away from the plane on both sides. A ground that curves on for
+	 * longer than the standing legs' span reads as one break after another, each
+	 * all but past as the next begins: what lies ahead on a long curve is taken
+	 * for less than it is.
+	 *
+	 * A CARRIED WHEEL THAT BEARS. A leg that does not stand, with a load known
+	 * (LoadN 0 or more) of at least BearMinN and BearShare of the legs' loads
+	 * together, BEARS: for as long as it does (and no stance is being moved
+	 * under the legs), FOUND for that leg rises at BearRiseCmPerSec -- on the
+	 * tick it first bears, from what the law's own count gives the leg over
+	 * Tuning.MinLiftedClearanceCm (its BaselineClearanceCm less its
+	 * GroundRiseCm as given, less what the plane and ride height ask of it
+	 * beyond its travel), so that the allocation's limit binds at once -- and
+	 * no further than the leg's whole BaselineClearanceCm. While it does not
+	 * bear, FOUND falls by BearForgetCmPerCm for every cm travelled; a leg that
+	 * stands has none. IsBearing says any does: the drive is then asked for
+	 * its slowest.
+	 *
+	 * Dt <= 0: nothing moves.
+	 */
+	class FClearance
+	{
+	public:
+		/** Its own tuning; a test, the dry run or the shell may change it. */
+		FClearTuning Tuning;
+
+		/** Forget (the tuning stays). */
+		void Reset()
+		{
+			const FClearTuning Kept = Tuning;
+			*this = FClearance();
+			Tuning = Kept;
+		}
+		/** One tick. Legs as the allocation will have them (through
+		 *  SupportMask), each carried leg's GroundRiseCm what the law already
+		 *  counts for it. */
+		void Tick(TConstArrayView<FLegReach> Legs, const FClearInputs& In, double MinLiftedClearanceCm, double Dt);
+		/** Each carried leg's GroundRiseCm, with what is kept here added. */
+		void Apply(TArrayView<FLegReach> Legs) const;
+
+		/** The part of a break still ahead (deg, 0 or more), which way the
+		 *  robot was travelling when it was read (+1 forward, -1 backing, 0 not
+		 *  yet), and the ground's slope dP/dx as filtered (deg/cm). */
+		double GetAheadDeg() const
+		{
+			const double SpanCm = bSpan ? StandMaxX - StandMinX : 0.0;
+			return Tuning.bAhead && bInBreak && SpanCm > 0.0 ? FMath::Max(0.0, FMath::Min(PeakDeg - TurnedDeg, PeakDeg * (1.0 - SinceCm / SpanCm))) : 0.0;
+		}
+		double GetWay() const { return Way; }
+		double GetTurnDegPerCm() const { return TurnPerCm; }
+		bool   IsInBreak() const { return Tuning.bAhead && bInBreak; }
+		/** A carried leg bears now; and how far the ground is taken higher
+		 *  under leg Index for it (cm). */
+		bool   IsBearing() const { return Tuning.bBearing && bBears; }
+		double GetFoundCm(int32 Index) const { return Tuning.bBearing && FoundCm.IsValidIndex(Index) ? FoundCm[Index] : 0.0; }
+
+	private:
+		double PrevPitch = 0.0;
+		bool   bHasPitch = false;
+		double Way = 0.0;
+		double TurnPerCm = 0.0;
+		bool   bInBreak = false;
+		double PeakDeg = 0.0;
+		double TurnedDeg = 0.0;
+		double SinceCm = 0.0;
+		/** The standing legs' ends along x as of the last tick (cm). */
+		double							  StandMinX = 0.0;
+		double							  StandMaxX = 0.0;
+		bool							  bSpan = false;
+		FLegValues						  FoundCm;
+		TArray<bool, TInlineAllocator<8>> Bearing;
+		bool							  bBears = false;
+	};
+
 	/**
 	 * At rest: once the chassis has been slower than QuietSpeedCmS with the
 	 * error under SettleErrorDeg, the stick still and bMayRest, for
@@ -989,6 +1141,11 @@ namespace RammsLevel
 		 *  readings that were apart in time. */
 		double GetSpeedCmS() const { return SpeedCmS; }
 		double GetYawRateDegPerSec() const { return YawRateDegPerSec; }
+		/** How fast the chassis moved along its heading between those two
+		 *  readings (cm/s, signed: negative backing), and whether that is
+		 *  known (both readings came with a heading). */
+		double GetForwardCmS() const { return ForwardCmS; }
+		bool   HasForward() const { return bForward; }
 		/** How far the last Tick's reading was from the one before (cm; 0 for a
 		 *  first reading), and whether its time was before the last one's. */
 		double MovedCm() const { return Moved; }
@@ -1004,6 +1161,8 @@ namespace RammsLevel
 		bool	  bHas = false;
 		double	  SpeedCmS = 0.0;
 		double	  YawRateDegPerSec = 0.0;
+		double	  ForwardCmS = 0.0;
+		bool	  bForward = false;
 		double	  Moved = 0.0;
 		bool	  bBackwards = false;
 	};

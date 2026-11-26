@@ -42,6 +42,7 @@ namespace RammsLevel
 			State.bRateLimited = false;
 			State.bLegsBehind = false;
 			State.bLoopOpen = false;
+			State.Clear.Reset();
 		}
 
 		/** The base's wanted attitude W: the rider's (FState::Tilt) less the
@@ -89,7 +90,7 @@ namespace RammsLevel
 		{
 			return IsFinite(Leg.XY) && FMath::IsFinite(Leg.BaseZ) && FMath::IsFinite(Leg.MeasuredZ) && FMath::IsFinite(Leg.MinZ) && FMath::IsFinite(Leg.MaxZ)
 				&& FMath::IsFinite(Leg.MaxRateCmS) && FMath::IsFinite(Leg.RadiusCm) && FMath::IsFinite(Leg.BaselineClearanceCm) && FMath::IsFinite(Leg.CarryShare)
-				&& FMath::IsFinite(Leg.StanceGroundZ);
+				&& FMath::IsFinite(Leg.StanceGroundZ) && FMath::IsFinite(Leg.LoadN) && FMath::IsFinite(Leg.GroundRiseCm);
 		}
 
 		bool IsFinite(const FClearancePoint& Point)
@@ -140,6 +141,8 @@ namespace RammsLevel
 			State.PrevGroundDeg = State.Terrain.Get();
 			// What may be carried starts again from what is carried.
 			State.Carry.Reset();
+			// ... and nothing is known of the ground under the carried wheels.
+			State.Clear.Reset();
 			// (The estimates were taken afresh: what the stance leaned by before is not gone on from.)
 			State.bStanceLean = false;
 		}
@@ -223,7 +226,7 @@ namespace RammsLevel
 		 * InOutRateUse.
 		 */
 		bool LimitLegSteps(const FLegs& Legs, const FLegValues& From, FLegValues& InOutDz, double Dt, const FTuning& Tuning, double& InOutRateUse,
-			double& InOutHeightRate, bool& bOutLiftedBehind)
+			double& InOutHeightRate, bool& bOutLiftedBehind, bool bRealMoves)
 		{
 			bOutLiftedBehind = false;
 			if (Dt <= 0.0 || From.Num() != InOutDz.Num() || Legs.Num() != InOutDz.Num() || Legs.Num() == 0)
@@ -232,6 +235,10 @@ namespace RammsLevel
 			}
 			// A lifted leg let down is not the plane's business.
 			const auto Counts = [&Legs](int32 Index, double Move) { return Legs[Index].bSupport || Move > 0.0; };
+			// Allocate's last resort: an offset never past the leg's travel.
+			const auto WithinTravel = [&Legs](int32 Index, double Dz) {
+				return FMath::Clamp(Dz, FMath::Min(0.0, Legs[Index].MinZ - Legs[Index].BaseZ), FMath::Max(0.0, Legs[Index].MaxZ - Legs[Index].BaseZ));
+			};
 			double	   Use = 0.0;
 			double	   SupportSum = 0.0;
 			double	   AllSum = 0.0;
@@ -277,6 +284,15 @@ namespace RammsLevel
 					Given = Common;
 				}
 				Held = Common - Given;
+				// (A hair left for the next step is no height held back: the
+				// "can still stop" rule leaves the square of a small move
+				// behind, a ride height that follows a correction being
+				// trimmed moves a little every step, and "held back" would
+				// then hold the integral that is doing the trimming.)
+				if (bRealMoves && FMath::Abs(Held) <= HeightHairCm)
+				{
+					Held = 0.0;
+				}
 			}
 
 			// The legs' rate, on what is left.
@@ -286,7 +302,12 @@ namespace RammsLevel
 				double LeftUse = 0.0;
 				for (int32 Index = 0; Index < Legs.Num(); ++Index)
 				{
-					const double Move = InOutDz[Index] - Held - From[Index];
+					// What the leg is really asked to move: a leg the allocation
+					// has stopped at the end of its travel (a carried wheel on its
+					// retract stop) is not moved by the common height that is held
+					// back, and must not be counted as if it were -- it would hold
+					// every other leg, and the ride height with them, to a crawl.
+					const double Move = bRealMoves ? WithinTravel(Index, InOutDz[Index] - Held) - From[Index] : InOutDz[Index] - Held - From[Index];
 					if (Legs[Index].MaxRateCmS > 0.0 && Counts(Index, Move))
 					{
 						LeftUse = FMath::Max(LeftUse, FMath::Abs(Move) / (Dt * Legs[Index].MaxRateCmS));
@@ -893,6 +914,61 @@ namespace RammsLevel
 			}
 		}
 
+		// ---- carried wheels kept off the ground ----
+		// From here each leg the stance carries off the ground also says how
+		// far the ground under it is taken to lie above where its stance's
+		// clearance has it, and its clearance is counted less by that: what the
+		// standing legs' joints sag by under the load, the part of a break
+		// where the grade steepens that has yet to pass under the robot, and
+		// what a carried wheel that bears has shown (FClearance).
+		if ((bClosed || bOpen) && bLegsValid && Legs.Num() > 0)
+		{
+			if (State.Clear.Tuning.bSag && State.SagCm.Num() == Legs.Num())
+			{
+				TArray<FVector2D, TInlineAllocator<8>> XY;
+				TArray<bool, TInlineAllocator<8>>	   Use;
+				TArray<bool, TInlineAllocator<8>>	   Roll;
+				for (const FLegReach& Leg : Legs)
+				{
+					XY.Add(Leg.XY);
+					Use.Add(Leg.bSupport);
+					Roll.Add(Leg.bRoll);
+				}
+				FVector2D PlaneDeg = FVector2D::ZeroVector;
+				double	  HeightCm = 0.0;
+				if (Use.Contains(true) && FitPlane(XY, State.SagCm, Use, Roll, PlaneDeg, HeightCm))
+				{
+					for (int32 Index = 0; Index < Legs.Num(); ++Index)
+					{
+						FLegReach& Leg = Legs[Index];
+						if (!Leg.bSupport)
+						{
+							// The chassis sits lower by the plane of the standing
+							// legs' sag; the carried wheel hangs where its own
+							// joint has it.
+							Leg.GroundRiseCm += FMath::Max(0.0, PlaneRise(Leg.XY, true, PlaneDeg) + HeightCm - State.SagCm[Index]);
+						}
+					}
+				}
+			}
+			FClearInputs Seen;
+			Seen.GroundDeg = State.Ground.Get();
+			Seen.bGroundKnown = Dt > 0.0 && bValid && !bWantedSet && !bBaselinesMoving && bSeenBefore && State.Ground.IsSeeded();
+			Seen.ForwardCmS = In.ForwardCmS;
+			Seen.bForwardKnown = In.bForwardKnown && FMath::IsFinite(In.ForwardCmS);
+			Seen.YawRateDegPerSec = FMath::IsFinite(In.YawRateDegPerSec) ? In.YawRateDegPerSec : 0.0;
+			Seen.MaxBreakDeg = State.Ground.Tuning.BreakDeg;
+			Seen.CorrectionDeg = State.CorrectionDeg;
+			Seen.RideCm = State.RideCm;
+			Seen.bStanceMoving = bBaselinesMoving;
+			State.Clear.Tick(Legs, Seen, Tuning.MinLiftedClearanceCm, Dt);
+			State.Clear.Apply(Legs);
+		}
+		else if (Now != EState::Holding)
+		{
+			State.Clear.Reset();
+		}
+
 		bool bQuiet = false;
 		bool bWrite = bCleared;
 		// The legs' rate use, as reported: the slew's, with the offsets' own
@@ -1022,6 +1098,9 @@ namespace RammsLevel
 				// lifted leg being let down at its own pace): it would be left
 				// where the rest found it.
 				// (Nor while the seat is still on its way.)
+				// (A wheel the stance carries that comes to bear ends a rest by
+				// itself where anything can be done for it: the ground found
+				// under it moves the goal.)
 				const bool bMayRest = State.Tilt.IsNear(RiderGoalDeg) && State.SeatShare.IsNear(ShareGoal) && !State.SeatTrim.IsBehind() && !bBaselinesMoving && !State.bLegsBehind;
 				bQuiet = State.Quiet.Tick(In.SpeedCmS, (AttitudeDeg - LawImpl::BaseWanted(State)).Size(), In.bStick, bMayRest, Dt, Tuning);
 				bAboutToRest = bMayRest && !In.bStick && FMath::Abs(In.SpeedCmS) < QuietSpeedCmS;
@@ -1102,7 +1181,7 @@ namespace RammsLevel
 					State.Loop.BackCalculate(SlewedDeg, Alloc.AppliedDeg, Eff);
 				}
 				bool	   bLiftedBehind = false;
-				const bool bPlaneHeld = LawImpl::LimitLegSteps(Legs, State.LastDz, Alloc.Dz, Dt, Tuning, RateUse, State.HeightRateCmS, bLiftedBehind);
+				const bool bPlaneHeld = LawImpl::LimitLegSteps(Legs, State.LastDz, Alloc.Dz, Dt, Tuning, RateUse, State.HeightRateCmS, bLiftedBehind, State.Clear.Tuning.bRealMoves);
 				State.bLegsBehind = bPlaneHeld || bLiftedBehind;
 				State.bRateLimited = State.bRateLimited || bPlaneHeld;
 				LawImpl::KeepAllocation(State, Alloc);
@@ -1158,7 +1237,7 @@ namespace RammsLevel
 				State.bSaturated = Alloc.Fraction < 1.0;
 				State.bAxisLimited = false;
 				bool	   bLiftedBehind = false;
-				const bool bPlaneHeld = LawImpl::LimitLegSteps(Legs, State.LastDz, Alloc.Dz, Dt, Tuning, RateUse, State.HeightRateCmS, bLiftedBehind);
+				const bool bPlaneHeld = LawImpl::LimitLegSteps(Legs, State.LastDz, Alloc.Dz, Dt, Tuning, RateUse, State.HeightRateCmS, bLiftedBehind, State.Clear.Tuning.bRealMoves);
 				State.bLegsBehind = bPlaneHeld || bLiftedBehind;
 				State.bRateLimited = State.bRateLimited || bPlaneHeld;
 				LawImpl::KeepAllocation(State, Alloc);
@@ -1273,6 +1352,9 @@ namespace RammsLevel
 				Cap.ErrorDeg = FVector2D(Off.X, Off.Y * RollShare).Size();
 			}
 			Cap.bPastReach = bPastReach;
+			// A wheel the stance carries is on the ground: as slow as there is,
+			// while the legs give its clearance back.
+			Cap.bCarriedBears = bActive && State.Clear.IsBearing();
 			Cap.SpeedCmS = In.SpeedCmS;
 			Cap.AskedSpeedCmS = In.AskedSpeedCmS;
 			Cap.YawRateDegPerSec = In.YawRateDegPerSec;
@@ -1378,6 +1460,8 @@ namespace RammsLevel
 		Out.CarryDeg = State.CarryDeg;
 		Out.bEased = State.bEased;
 		Out.SagDeg = SagDeg;
+		Out.bCarriedBears = (bClosed || bOpen) && State.Clear.IsBearing();
+		Out.AheadDeg = (bClosed || bOpen) ? State.Clear.GetAheadDeg() : 0.0;
 
 		switch (Now)
 		{
