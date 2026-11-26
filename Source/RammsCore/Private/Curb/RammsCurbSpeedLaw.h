@@ -673,4 +673,33 @@ namespace RammsCurb
 	 * Up x its rolling direction.
 	 */
 	double TurnAbout(const FQuat& From, const FQuat& To, const FVector& Axis);
+
+	/** The leg's part of a driven wheel's speed command (WheelLegPart). */
+	struct FWheelLegPart
+	{
+		/** How fast the leg carries the wheel fore/aft over the tick to come
+		 *  (cm/s): added to the chassis speed the wheel is asked. */
+		float LegXRate = 0.0f;
+		/** How fast the link the wheel hangs from turns over it (rad/s): taken
+		 *  off the wheel joint's rate. */
+		float CarrierRate = 0.0f;
+	};
+
+	/**
+	 * What a driven wheel's speed command carries for its leg's own motion
+	 * over the tick to come, out of the leg's feed (FWheelFeed; none: nothing):
+	 * by FeedMode (ramms.Curb.KinematicWheelFeed: 0 the fitted carrier, 1 the
+	 * link's own kinematics where told, 2 the motors' profiles where given),
+	 * the carrier's turn only with bCarrierTerm.
+	 *
+	 * bFollowed: the wheel's speed loop follows its leg itself, every physics
+	 * step (FRammsVelocityServoExtras::bFollowLeg) -- then nothing: the
+	 * command is the speed the wheel is to roll the chassis at, and the
+	 * leg's part sent as well would be counted twice. What this function
+	 * gives is a tick old by the time the wheel runs on it -- the leg as
+	 * measured over the tick gone, with a model's change -- which is right
+	 * for a leg that moves as told and wrong by the loop's gain times the
+	 * difference for one that starts, stops or shakes under its load.
+	 */
+	FWheelLegPart WheelLegPart(const FWheelFeed* Feed, int32 FeedMode, bool bCarrierTerm, bool bFollowed);
 } // namespace RammsCurb

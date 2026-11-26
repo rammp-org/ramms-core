@@ -880,8 +880,37 @@ namespace RammsDrive
 	 * to the others in the same tick: left to speed loops' integrals, a robot
 	 * crossing a kerb on a slope across it turned as its rear wheels rose.
 	 * The two-wheeled case is GravityWheelTorques.
+	 *
+	 * bAlong false: the turning moment alone, the forces along Ahead summing
+	 * to nothing -- for driven wheels that share the pull along the way with
+	 * others this function is not told of (wheels that roll at an angle, on
+	 * loops of their own): fed the whole pull, the wheels here would push
+	 * against those.
 	 */
-	void GravityWheelForces(TConstArrayView<FSupportWheel> Wheels, const FVector& Ahead, TArray<double>& OutForces);
+	void GravityWheelForces(TConstArrayView<FSupportWheel> Wheels, const FVector& Ahead, TArray<double>& OutForces, bool bAlong = true);
+
+	/**
+	 * The force (N) along Ahead (world, level) each of the wheels at
+	 * DrivenPoints (world, cm) must push with to hold the turning moment
+	 * gravity has on a robot standing across a slope, from the robot's mass
+	 * alone: gravity's pull along the ground (MassKg on the surface whose
+	 * rise per unit along the world's X and Y is Gradient) acts at
+	 * CentreOfMass, the wheels that hold the robot sideways hold it at HeldAt
+	 * (world, cm), and where the centre of mass stands ahead of or behind
+	 * that place the pull across the way turns the robot about it -- by the
+	 * pull times that distance, which changes as legs walk their wheels
+	 * under the robot. The forces sum to nothing along Ahead (the pull along
+	 * the way is left to whatever drives the robot) and are the least that
+	 * give the moment. OutForces: one per point, zero where the points stand
+	 * in one line along Ahead (they hold no moment).
+	 *
+	 * GravityWheelForces finds the same moment from the loads the wheels
+	 * bear, which in a robot at rest the mass's place decides; in one that
+	 * rocks from wheel to wheel the loads swing, and a feed worked out from
+	 * them swings with them. This one does not.
+	 */
+	void GravityTurnForces(TConstArrayView<FVector> DrivenPoints, const FVector& HeldAt, const FVector& CentreOfMass, double MassKg, const FVector2D& Gradient,
+		const FVector& Ahead, TArray<double>& OutForces);
 
 	/**
 	 * What two speed loops begin with when a hold of the robot lets go (N.m:

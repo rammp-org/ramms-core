@@ -124,6 +124,25 @@ namespace RammsCurb
 			return CVarCurbLevelInWalkRamp.GetValueOnAnyThread() != 0;
 		}
 
+		TAutoConsoleVariable<float> CVarCurbHipAccelWalk(TEXT("Ramms.Curb.HipAccelWalk"), 1.0f,
+			TEXT("The share of a 5-bar's hip motors' MaxAcceleration its fore/aft command may ask of them (1, the default: all of it): "
+				 "the walk's command changes its rate no harder than turns either hip that hard (RammsCurb::HipWalkAccelCmS2), closing "
+				 "on the plan's fore/aft and moving with it, slowing in time for where the plan's walk stops or turns back. 0: its "
+				 "rate changes in one tick, as before 2026-11-26 -- a walk that starts, stops or turns back in one tick asks a hip "
+				 "for several times its motor's acceleration; each hip's own profile then falls behind its command by a different "
+				 "time, the wheel leaves its commanded height for as long, and a leg carrying the robot tips it: on a slope across "
+				 "the way, where the two centre wheels walk at different times, the robot rocked from one to the other."),
+			ECVF_Default);
+
+		TAutoConsoleVariable<float> CVarCurbWalkSmoothSeconds(TEXT("Ramms.Curb.WalkSmoothSeconds"), 0.1f,
+			TEXT("With Ramms.Curb.HipAccelWalk: the plan's fore/aft a centre wheel is walked to is its mean over this long (s, 0.1 the "
+				 "default) of travel either side of where the plan is read (a servo lag ahead), at the speed the robot travels. The "
+				 "plan's walk has corners -- it starts, stops and turns back between two samples -- which no leg follows; read as its "
+				 "mean about the place, a corner is rounded where it stands, the walk beginning that much before it and ending "
+				 "that much after, instead of the command falling behind the plan at each corner and the robot being slowed for "
+				 "it. 0: the plan's own."),
+			ECVF_Default);
+
 		TAutoConsoleVariable<int32> CVarCurbBrakeWalk(TEXT("Ramms.Curb.BrakeWalk"), 1,
 			TEXT("Development: 1 (the default) a planted centre wheel's hard braking cap -- or a lifting one's still on the ground, to "
 				 "its unloading room -- takes the walk the plan has it make with the travel (WalkedDistance), only the walk it is sure to "
@@ -206,6 +225,88 @@ namespace RammsCurb
 		{
 			return Value + FMath::Clamp(Target - Value, -MaxStep, MaxStep);
 		}
+	} // namespace
+
+	double HipWalkAccelCmS2(const FExecLeg& L, double Share)
+	{
+		double		 Least = TNumericLimits<double>::Max();
+		const double Accels[2] = { L.HipMaxAccel.X, L.HipMaxAccel.Y };
+		const double PerX[2] = { FMath::Abs(L.HipTurnPerCmX.X), FMath::Abs(L.HipTurnPerCmX.Y) };
+		for (int32 k = 0; k < 2; ++k)
+		{
+			if (Accels[k] > 0.0 && PerX[k] > 1e-6)
+			{
+				Least = FMath::Min(Least, Share * Accels[k] / PerX[k]);
+			}
+		}
+		return Share > 0.0 && Least < TNumericLimits<double>::Max() ? Least : 0.0;
+	}
+
+	double MeanAbout(TFunctionRef<double(double)> Walk, double SAt, double HalfCm, double StepCm)
+	{
+		if (!(HalfCm > 0.0))
+		{
+			return Walk(SAt);
+		}
+		const int32 Steps = FMath::Clamp(FMath::CeilToInt32(2.0 * HalfCm / FMath::Max(0.1, StepCm)), 2, 64);
+		double		Sum = 0.0;
+		for (int32 k = 0; k <= Steps; ++k)
+		{
+			const double X = Walk(SAt - HalfCm + 2.0 * HalfCm * k / Steps);
+			Sum += k == 0 || k == Steps ? 0.5 * X : X;
+		}
+		return Sum / Steps;
+	}
+
+	void ShapedStep(double& Cmd, double& Rate, double TargetWas, double Target, double MaxStep, double Accel, double Dt, const double* StopAt)
+	{
+		if (!(Dt > 0.0))
+		{
+			return;
+		}
+		if (!(Accel > 0.0))
+		{
+			const double Was = Cmd;
+			Cmd = StepTowards(Cmd, Target, FMath::Max(0.0, MaxStep));
+			Rate = (Cmd - Was) / Dt;
+			return;
+		}
+		double		 Most = FMath::Max(0.0, MaxStep) / Dt;
+		const double Short = StopAt ? *StopAt - Cmd : 0.0;
+		// (Brought to the place its way ends, where the step would carry it to or past it: it comes there all but
+		// at rest, and a command left a hair past its target has to walk back to it.)
+		const auto Land = [&]() {
+			if (StopAt && Short != 0.0 && (*StopAt - Cmd) * Short <= 0.0)
+			{
+				Cmd = *StopAt;
+				Rate = 0.0;
+			}
+		};
+		if (StopAt)
+		{
+			// No faster than stops where the target's way ends: the fastest rate
+			// this tick may end at and still stop there (as the motion profile
+			// plans its own arrivals, RammsMotion::StepToward).
+			const double Toward = *StopAt >= Cmd ? 1.0 : -1.0;
+			const double Left = FMath::Abs(*StopAt - Cmd) - 0.5 * FMath::Max(0.0, Rate * Toward) * Dt;
+			const double Half = 0.5 * Accel * Dt;
+			Most = FMath::Min(Most, -Half + FMath::Sqrt(Half * Half + 2.0 * Accel * FMath::Max(0.0, Left)));
+		}
+		if (Most * Dt <= 1e-9)
+		{
+			// Held: to rest at the limit, over the mean of the two rates.
+			const double Slower = StepTowards(Rate, 0.0, Accel * Dt);
+			Cmd += 0.5 * (Rate + Slower) * Dt;
+			Rate = Slower;
+			Land();
+			return;
+		}
+		RammsMotion::StepTowardMoving(Cmd, Rate, TargetWas, (Target - TargetWas) / Dt, Most, Accel, Dt);
+		Land();
+	}
+
+	namespace
+	{
 
 		/** Whether every attitude Plan calls for inclines the base no more than
 		 *  the tuning's MaxPlannedTiltDeg (its total tilt, not pitch and roll
@@ -462,6 +563,8 @@ namespace RammsCurb
 			W.CmdZ = W.TargetZ = bTakeOver && L.bValid ? L.LagZ : L.XZ.Y;
 			W.CmdVz = 0.0;
 			W.CmdX = bTakeOver && L.bValid && L.bLagX ? L.LagX : L.XZ.X;
+			W.CmdVx = 0.0;
+			W.bWalkToWas = false;
 		}
 		Phase = EExecPhase::Approach;
 		Status = TEXT("Approach");
@@ -750,6 +853,12 @@ namespace RammsCurb
 		Out.Pitch = FinishAttitude.X;
 		Out.Roll = FinishAttitude.Y;
 		return Out;
+	}
+
+	double FExecutor::MeanWalkAt(int32 Side, double SAt, double HalfCm) const
+	{
+		// (Steps of half a sample: the plan is a line between its samples.)
+		return MeanAbout([this, Side](double At) { return Between(At).X[Side]; }, SAt, HalfCm, 0.5 * Plan.SampleCm);
 	}
 
 	double FExecutor::EndCentreX(double PlanX) const
@@ -1136,6 +1245,12 @@ namespace RammsCurb
 	{
 		if (Wheels.IsValidIndex(Leg))
 		{
+			if (!FMath::IsNearlyEqual(Wheels[Leg].CmdX, X, 1e-4))
+			{
+				// (Not where it was sent: its walk begins again from rest there.)
+				Wheels[Leg].CmdVx = 0.0;
+				Wheels[Leg].bWalkToWas = false;
+			}
 			Wheels[Leg].CmdX = X;
 			if (!FMath::IsNearlyEqual(Wheels[Leg].CmdZ, Z, 1e-4))
 			{
@@ -3462,6 +3577,7 @@ namespace RammsCurb
 			const bool		bCentre = M->IsCentre(i);
 			// (Not walked this tick, its target is where it is sent.)
 			W.WalkTo = W.CmdX;
+			bool bWalked = false;
 			if (bCentre && bLevelInBegun && bLoweredDown)
 			{
 				// A 5-bar walks to the plan's fore/aft a servo lag ahead; at a planned
@@ -3472,6 +3588,22 @@ namespace RammsCurb
 				// stance's fore/aft (EndCentreX).
 				// (Short of where the level-in is done, where the plan has it there.)
 				double To = bDwelling && Plan.Samples.IsValidIndex(NextStop + 1) ? Plan.Samples[NextStop + 1].X[Side] : EndCentreX(LevelEnd.X[Side]);
+				// (Whether it is the plan's own walk a servo lag ahead that it follows: where that walk ends is then known.)
+				const bool bPlanWalk = !bDwelling && !bFinishInPlace && !bToLevelEnd && EndCentreX(LevelEnd.X[Side]) == LevelEnd.X[Side];
+				// How hard its walk's command may change its rate (Ramms.Curb.HipAccelWalk;
+				// 0: nothing bounds it -- no hips told, or the switch off -- and it is
+				// walked as it always was).
+				const double WalkAccel = HipWalkAccelCmS2(L, static_cast<double>(CVarCurbHipAccelWalk.GetValueOnAnyThread()));
+				// The plan's walk with its corners rounded (Ramms.Curb.WalkSmoothSeconds):
+				// its mean over the travel of that long either side of where it is read.
+				const double SmoothCm = bPlanWalk && WalkAccel > 0.0
+					? FMath::Max(0.0, VHat) * FMath::Max(0.0, static_cast<double>(CVarCurbWalkSmoothSeconds.GetValueOnAnyThread()))
+					: 0.0;
+				if (SmoothCm > 0.05)
+				{
+					To = MeanWalkAt(Side, S + AheadCm, SmoothCm);
+				}
+				const double PlanTo = To;
 				// Still in the air at its landing, not yet setting down: walked aft no
 				// further than keeps it past the end of its window (or where it is,
 				// short of that) -- the plan holds a landing wheel still over the
@@ -3583,8 +3715,50 @@ namespace RammsCurb
 					// (Towards it no faster than Step: a re-plan adopted in the ramp, or
 					// the hand-off's aft-walk cap, still bound each tick.)
 					W.WalkTo = bRampWalk ? FMath::Lerp(W.StanceX, To, Ramp) : To;
-					W.CmdX = StepTowards(W.CmdX, W.WalkTo, Step);
+					// Within what its hips follow (Ramms.Curb.HipAccelWalk): the walk's
+					// rate changed no harder than turns either hip at that share of its
+					// motor's acceleration. A walk that starts, stops or turns back in
+					// one tick is beyond the motors' profiles, each hip falling behind
+					// its command by its own time, and the wheel leaves the height it
+					// is commanded for as long: under a leg that carries the robot,
+					// that is the robot tipped.
+					// Where its walk ends, for it to slow in time: the place it is sent,
+					// or -- following the plan's own walk -- where the plan's walk next
+					// stops or turns back.
+					double StopAt = W.WalkTo;
+					if (bPlanWalk && !bRampWalk && To == PlanTo)
+					{
+						const double Way = W.WalkTo >= W.CmdX ? 1.0 : -1.0;
+						double		 At = S + AheadCm;
+						for (int32 k = 0; k < 64; ++k)
+						{
+							At += FMath::Max(0.5, Plan.SampleCm);
+							const double X = Between(At).X[Side];
+							if ((X - StopAt) * Way <= 1e-3)
+							{
+								break;
+							}
+							StopAt = X;
+						}
+					}
+					ShapedStep(W.CmdX, W.CmdVx, W.bWalkToWas ? W.WalkToWas : W.CmdX, W.WalkTo, Step,
+						WalkAccel, Dt, &StopAt);
+					W.WalkToWas = W.WalkTo;
+					W.bWalkToWas = bWalked = true;
 				}
+				else if (W.CmdVx != 0.0)
+				{
+					// Held while it walks: brought to rest as its hips can (at once without the bound).
+					ShapedStep(W.CmdX, W.CmdVx, W.CmdX, W.CmdX, 0.0, WalkAccel, Dt);
+					W.bWalkToWas = false;
+					bWalked = true;
+				}
+			}
+			if (!bWalked)
+			{
+				// (Held, or not a centre leg: its walk begins again from rest.)
+				W.CmdVx = 0.0;
+				W.bWalkToWas = false;
 			}
 			if (!bLevelInBegun)
 			{
@@ -4614,6 +4788,12 @@ namespace RammsCurb
 			MeasureWheels(Measure, Bias, Dt);
 		}
 		Phase = EExecPhase::Halted;
+		// (Halted, nothing walks: the walks' commands begin again from rest.)
+		for (FExecWheel& W : Wheels)
+		{
+			W.CmdVx = 0.0;
+			W.bWalkToWas = false;
+		}
 		if (!bHaltSetUp)
 		{
 			// Once: where the legs go while the robot stops. Every leg keeps the
@@ -4950,6 +5130,22 @@ namespace RammsCurb
 		Leg.SetNum(N);
 		LagZ.SetNum(N);
 		Shown.SetNum(N);
+		// (The centre walks' commands from tick to tick, for how hard their rates change.)
+		TArray<int32>  WalkSeen;
+		TArray<double> WalkCmdWas, WalkRateWas;
+		WalkSeen.Init(0, N);
+		WalkCmdWas.Init(0.0, N);
+		WalkRateWas.Init(0.0, N);
+		// (...and the span of fore/aft the plan's walk has for each side.)
+		FVector2D WalkSpan[2] = { FVector2D(TNumericLimits<double>::Max(), -TNumericLimits<double>::Max()), FVector2D(TNumericLimits<double>::Max(), -TNumericLimits<double>::Max()) };
+		for (const FScheduleSample& Sm : Plan.Samples)
+		{
+			for (int32 Side = 0; Side < 2; ++Side)
+			{
+				WalkSpan[Side].X = FMath::Min(WalkSpan[Side].X, Sm.X[Side]);
+				WalkSpan[Side].Y = FMath::Max(WalkSpan[Side].Y, Sm.X[Side]);
+			}
+		}
 		for (int32 i = 0; i < N; ++i)
 		{
 			Leg[i] = In.Legs[i].Measured;
@@ -5001,6 +5197,11 @@ namespace RammsCurb
 				  L.XZ = FVector2D(M.IsCentre(i) ? Leg[i].X : M.CornerX(i, Shown[i]), Shown[i]);
 				  L.LagZ = LagZ[i];
 				  L.bValid = true;
+				  if (M.IsCentre(i))
+				  {
+					  L.HipTurnPerCmX = Options.CentreHipTurnPerCmX;
+					  L.HipMaxAccel = Options.CentreHipMaxAccel;
+				  }
 				  // The terrain as it is, traced along the heading from the wheel's
 				  // centre.
 				  for (int32 k = 0; Options.bProbes && k < NumProbes; ++k)
@@ -5103,6 +5304,32 @@ namespace RammsCurb
 			else
 			{
 				E.Tick(Meas, Level, Cmd);
+				// How hard the centre walks' commands changed their rates, and how far
+				// they stood off the plan's own walk (crossing; not the walk home).
+				if (E.GetPhase() == EExecPhase::Cross && Cmd.LegX.Num() == N)
+				{
+					for (int32 i = 0; i < N; ++i)
+					{
+						if (!M.IsCentre(i))
+						{
+							continue;
+						}
+						const double Rate = WalkSeen[i] > 0 ? (Cmd.LegX[i] - WalkCmdWas[i]) / Dt : 0.0;
+						if (WalkSeen[i] > 1)
+						{
+							Out.MaxCentreWalkAccelCmS2 = FMath::Max(Out.MaxCentreWalkAccelCmS2, FMath::Abs(Rate - WalkRateWas[i]) / Dt);
+						}
+						Out.MaxCentreWalkOffCm = FMath::Max(Out.MaxCentreWalkOffCm, FMath::Abs(Cmd.LegX[i] - E.PlanCentreX(M.Side(i))));
+						Out.MaxCentreWalkPastCm = FMath::Max(Out.MaxCentreWalkPastCm, FMath::Max(Cmd.LegX[i] - WalkSpan[M.Side(i)].Y, WalkSpan[M.Side(i)].X - Cmd.LegX[i]));
+						WalkCmdWas[i] = Cmd.LegX[i];
+						WalkRateWas[i] = Rate;
+						++WalkSeen[i];
+					}
+				}
+				else
+				{
+					WalkSeen.Init(0, N);
+				}
 				// The hold's time as the controller counts it (it faults a hold
 				// over HoldTimeoutSeconds; the dry run only reports the longest).
 				HoldFor = StepHoldSeconds(E.GetPhase() == EExecPhase::Hold, bPaused, HoldFor, Dt);

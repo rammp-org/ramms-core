@@ -63,6 +63,59 @@ struct FRammsVelocityServoExtras
 	 *  torque is a torque under any gain); without it a retune starts the
 	 *  integral over, as SetVelocityDrive's does. */
 	bool bKeepIntegral = false;
+	/**
+	 * The wheel hangs from a leg that moves under the robot (a swing arm, a
+	 * linkage that walks its wheel fore and aft): the target is then how fast
+	 * the wheel is to roll the robot's body over the ground, as if its hub
+	 * were fixed to the body, and the loop itself adds, every physics step,
+	 * what the leg's own motion turns the wheel by (LegFollowRate): the turn
+	 * of the link the wheel hangs from taken off -- the joint's rate is
+	 * measured against that link -- and, with RollRadiusCm > 0, the spin
+	 * that rolls the wheel as fast as its hub moves over the robot's root
+	 * body, along the wheel's own rolling direction, added.
+	 *
+	 * A caller that works the leg's part out itself, once a game tick from
+	 * what it measured over the tick before, is a tick late with it: while
+	 * a leg starts, stops or shakes under its load, the wheel's loop pushes
+	 * the ground with its gain times the error, and a robot whose two
+	 * sides' legs move at different times is turned by it. Only a backend
+	 * that says it can (IRammsActuationBackend::CanFollowLeg) takes this;
+	 * another ignores it.
+	 */
+	bool  bFollowLeg = false;
+	float RollRadiusCm = 0.0f;
+
+	/**
+	 * What a leg's motion turns its wheel by (rad/s, about Axis, the sense
+	 * of the wheel joint's own rate): added to the target of a loop that
+	 * follows its leg. CarrierTurn: how fast the body the wheel hangs from
+	 * turns about Axis (rad/s, in the world). HubOverBody: the hub's
+	 * velocity over the robot's root body -- the hub's own less that of the
+	 * body's point where the hub is (any length unit per second). Axis: the
+	 * wheel joint's axis; Up: the way up (unit vectors, one frame with
+	 * HubOverBody). RollRadius: the wheel's rolling radius (HubOverBody's
+	 * length unit; 0 or less: the carrier's turn alone).
+	 *
+	 * A wheel that spins by +w about Axis rolls its hub along Axis x Up at
+	 * w times its radius, so a hub carried at v along that direction needs
+	 * v / radius more spin to roll and not push; the joint reads the wheel's
+	 * spin less its link's turn, so the link's turn comes off.
+	 */
+	static double LegFollowRate(double CarrierTurn, const FVector& HubOverBody, const FVector& Axis, const FVector& Up, double RollRadius)
+	{
+		double Rate = -CarrierTurn;
+		if (RollRadius > 0.0)
+		{
+			const FVector Roll = FVector::CrossProduct(Axis, Up);
+			const double  Length = Roll.Size();
+			// (An axle that stands upright rolls nowhere.)
+			if (Length > 1e-6)
+			{
+				Rate += FVector::DotProduct(HubOverBody, Roll) / Length / RollRadius;
+			}
+		}
+		return Rate;
+	}
 };
 
 /** How the ground bears one wheel, or one other body of the robot (FRammsGroundSupport). */
@@ -285,6 +338,15 @@ public:
 	/** The integral (N*m, the joint's sense) of the loop SetVelocityDrive or
 	 *  SetVelocityServo runs on this motor now. False: none. */
 	virtual bool GetVelocityDriveIntegral(FName MotorId, float& OutTorque) const { return false; }
+
+	/**
+	 * Whether SetVelocityServo would follow this motor's leg now
+	 * (FRammsVelocityServoExtras::bFollowLeg): it runs the loop at the physics
+	 * rate and reads there how the body the wheel hangs from turns and how
+	 * the hub moves over the robot. False (the default): the caller works the
+	 * leg's part into its command itself, as before.
+	 */
+	virtual bool CanFollowLeg(FName MotorId) const { return false; }
 
 	/**
 	 * The torque (N*m, the joint's sense) an engaged brake is holding on its

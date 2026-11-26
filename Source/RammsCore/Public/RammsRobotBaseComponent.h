@@ -156,6 +156,25 @@ public:
 	 */
 	void SetMotorVelocityFeedForward(FName MotorId, float TorqueNm);
 
+	/**
+	 * Whether the speed loop SetMotorVelocityCommand runs on this motor can
+	 * follow the motor's leg itself (IRammsActuationBackend::CanFollowLeg): a
+	 * wheel on a leg that moves under the robot. Asked before a command is
+	 * worked out, since what is commanded differs. (Plain C++.)
+	 */
+	bool CanFollowMotorLeg(FName MotorId) const;
+
+	/**
+	 * Have the speed loop SetMotorVelocityCommand runs on this motor follow
+	 * the motor's leg (FRammsVelocityServoExtras::bFollowLeg, RollRadiusCm the
+	 * wheel's rolling radius), until the motor's next velocity command, which
+	 * clears it: given after each command, as a torque fed forward is. The
+	 * command is then the speed the wheel is to roll the robot at, with
+	 * nothing in it for the leg's own motion. Only where CanFollowMotorLeg
+	 * says so; nothing on a motor not under a velocity command. (Plain C++.)
+	 */
+	void SetMotorVelocityLegFollow(FName MotorId, float RollRadiusCm);
+
 	/** The speed this motor is being driven at, if it is. */
 	UFUNCTION(BlueprintPure, Category = "Robot|Motors")
 	bool GetMotorVelocityCommand(FName MotorId, float& OutRadiansPerSecond) const;
@@ -457,6 +476,9 @@ private:
 		float Integral = 0.0f; // N.m accumulated by the Ki term
 		/** SetMotorVelocityFeedForward: added to the loop's output (N*m, the robot's sense). */
 		float FeedForward = 0.0f;
+		/** SetMotorVelocityLegFollow: the loop follows the motor's leg, the wheel rolling on this radius (cm). */
+		bool  bFollowLeg = false;
+		float RollRadiusCm = 0.0f;
 	};
 
 	/** Motors under velocity command, by Id. */

@@ -89,18 +89,31 @@ static TAutoConsoleVariable<int32> CVarRammsCurbSeatLevelsRider(
 				TEXT("start's slope for the whole crossing (as before 2026-11-22; the plan has the rider level either way)."),
 	ECVF_Default);
 
-// Gravity's loads fed forward on the driven wheels' speed loops (an experiment: off).
+// The wheels' speed loops follow their own legs, or are told the legs' motion once a tick.
+static TAutoConsoleVariable<int32> CVarRammsCurbWheelFollow(
+	TEXT("ramms.Curb.WheelFollow"),
+	1,
+	TEXT("Curb crossing: 1 (the default) has each driven wheel's speed loop follow its own leg, every physics step, where the\n")
+		TEXT("backend can (URammsRobotBaseComponent::CanFollowMotorLeg): the turn of the link the wheel hangs from and the\n")
+			TEXT("hub's motion over the chassis are read there, and the command is the speed the wheel is to roll the chassis at.\n")
+				TEXT("0: the controller works the leg's part into each command itself (ramms.Curb.KinematicWheelFeed), from what it\n")
+					TEXT("measured over the tick before -- a tick late, so that a leg starting, stopping or shaking under its load has\n")
+						TEXT("its wheel push the ground with the loop's gain times the error, and two legs that move at different times\n")
+							TEXT("turn the robot (as before 2026-11-26; kept for comparison)."),
+	ECVF_Default);
+
+// Gravity's turning moment fed forward on the straight-rolling driven wheels' speed loops.
 static TAutoConsoleVariable<int32> CVarRammsCurbGravityFeed(
 	TEXT("ramms.Curb.GravityFeed"),
 	0,
-	TEXT("Curb crossing (development): 1 feeds each driven wheel's share of gravity's pull along the ground forward on its speed\n")
-		TEXT("loop, from the loads the wheels bear and the surfaces under them (RammsDrive::GravityWheelForces), where the\n")
-			TEXT("backend says what the robot stands on. 0 (the default): left to the loops' integrals. Off because it does not\n")
-				TEXT("do what it was built for: on a slope across a climb the heading still moves as wheels leave the ground, by\n")
-					TEXT("little less than without it. Wheels on the ground share a slope's turning moment in no one way (more driven\n")
-						TEXT("wheels than the two equations settle), each loop's integral holding whatever share it came by; a share\n")
-							TEXT("worked out from the loads is not the share a rising wheel was carrying, and that is what the others must\n")
-								TEXT("be handed."),
+	TEXT("Curb crossing (per-wheel gait), what of gravity's pull along the ground is fed forward on the speed loops of the driven\n")
+		TEXT("wheels that roll straight ahead, where the backend says what the robot stands on. 0: nothing, left to the loops.\n")
+			TEXT("3: the turning moment the pull across the way has about the wheels that hold the robot sideways, from the robot's\n")
+				TEXT("mass and where its centre stands over those wheels (RammsDrive::GravityTurnForces), as forces that sum to\n")
+					TEXT("nothing along the way. 2: that moment from the loads the wheels bear instead (RammsDrive::GravityWheelForces,\n")
+						TEXT("the moment alone). 1: the loads' moment and the whole pull along the way as well -- which the wheels that\n")
+							TEXT("roll at an angle resist too, on loops of their own, so that the two push against each other (measured: a\n")
+								TEXT("climb straight up a grade held its heading worse with it)."),
 	ECVF_Default);
 
 // The carrier's turn out of the leg's own kinematics, or fitted.
@@ -834,6 +847,7 @@ bool URammsCurbNegotiationController::ResolveLegs(FString& OutReason)
 			// (FExecLeg::HipMaxRate): the spec the 5-bar resolves, its table's row
 			// over its inline one.
 			State.HipMaxRate = FVector2D::ZeroVector;
+			State.HipMaxAccel = FVector2D::ZeroVector;
 			const FRamms5BarLinkageSpec* Spec = &State.FiveBar->Linkage;
 			if (State.FiveBar->KinematicTable && !State.FiveBar->LinkageRow.IsNone())
 			{
@@ -845,8 +859,17 @@ bool URammsCurbNegotiationController::ResolveLegs(FString& OutReason)
 			FRammsMotorSpec Motor;
 			if (const URammsRobotBaseComponent* Base = EnsureBase())
 			{
-				State.HipMaxRate.X = Base->GetMotorSpec(Spec->ProximalMotorA, Motor) ? FMath::Max(0.0f, Motor.MaxVelocity) : 0.0f;
-				State.HipMaxRate.Y = Base->GetMotorSpec(Spec->ProximalMotorB, Motor) ? FMath::Max(0.0f, Motor.MaxVelocity) : 0.0f;
+				// (And how hard their profiles change their rates, FExecLeg::HipMaxAccel.)
+				if (Base->GetMotorSpec(Spec->ProximalMotorA, Motor))
+				{
+					State.HipMaxRate.X = FMath::Max(0.0f, Motor.MaxVelocity);
+					State.HipMaxAccel.X = FMath::Max(0.0f, Motor.MaxAcceleration);
+				}
+				if (Base->GetMotorSpec(Spec->ProximalMotorB, Motor))
+				{
+					State.HipMaxRate.Y = FMath::Max(0.0f, Motor.MaxVelocity);
+					State.HipMaxAccel.Y = FMath::Max(0.0f, Motor.MaxAcceleration);
+				}
 			}
 			State.LoadMotors[0] = Spec->ProximalMotorA;
 			State.LoadMotors[1] = Spec->ProximalMotorB;
@@ -3848,6 +3871,7 @@ void URammsCurbNegotiationController::StartCrossingCommon(const FRammsCurbProfil
 	LateralTrim = 0.0;
 	LateralCmd = 0.0;
 	bLateralDriven = false;
+	WheelsFollowingLegs = -1;
 	bSlopedDrive = false;
 
 	// Take over the wheels from whatever mode has them, and remember it -- only
@@ -5203,6 +5227,7 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 	}
 	const bool bCarrierTerm = CVarRammsCurbCarrierSpin.GetValueOnGameThread() != 0;
 	const int32 FeedMode = CVarRammsCurbKinematicWheelFeed.GetValueOnGameThread();
+	const bool	bFollowLegs = CVarRammsCurbWheelFollow.GetValueOnGameThread() != 0;
 	// Sideways only through wheels on both sides that roll partly sideways and
 	// carry -- through one side alone it would turn the robot -- and only with
 	// no main wheel carrying: a main wheel's tread holds the robot sideways
@@ -5222,13 +5247,16 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 		bLateralDriven = bSide[0] && bSide[1] && !bMainCarries;
 	}
 	const double Sideways = bLateralDriven ? Lateral : 0.0;
-	// (ramms.Curb.GravityFeed, an experiment, off: see the switch.) Gravity's
-	// pull along the ground, each driven wheel's share (N*m), fed forward on
-	// its speed loop: from the loads the wheels bear now and the surface under
-	// each (RammsDrive::GravityWheelForces).
+	// (ramms.Curb.GravityFeed: see the switch.) Gravity's pull along the
+	// ground, each straight-rolling driven wheel's share (N*m), fed forward on
+	// its speed loop. Standing across a slope, the wheels that hold the robot
+	// sideways hold it where they stand, and the pull acts at the centre of
+	// mass: ahead of or behind those wheels it turns the robot about them,
+	// more as they walk away from under it.
 	TArray<float, TInlineAllocator<8>> GravityFeed;
 	GravityFeed.Init(0.0f, Legs.Num());
-	if (CVarRammsCurbGravityFeed.GetValueOnGameThread() != 0 && bPerWheelCrossing && ActiveTerrain.bValid)
+	const int32 GravityMode = CVarRammsCurbGravityFeed.GetValueOnGameThread();
+	if (GravityMode != 0 && bPerWheelCrossing && ActiveTerrain.bValid)
 	{
 		TArray<FName, TInlineAllocator<8>> Motors;
 		for (const FRammsCurbLeg& Leg : Legs)
@@ -5252,7 +5280,45 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 				W.bHoldsSideways = Legs[i].Drive == ERammsCurbWheelDrive::Main;
 			}
 			TArray<double> Forces;
-			RammsDrive::GravityWheelForces(Wheels, ChassisAxisX, Forces);
+			if (GravityMode >= 3)
+			{
+				// From the mass: the pull at the centre of mass about where the
+				// wheels that hold sideways stand (their middle, not their loads'
+				// centre, which swings as the robot rocks), on the surface under them.
+				TArray<FVector, TInlineAllocator<8>> Points;
+				TArray<int32, TInlineAllocator<8>>	 Index;
+				FVector								 HeldAt = FVector::ZeroVector;
+				FVector2D							 Gradient = FVector2D::ZeroVector;
+				int32								 NumHolding = 0;
+				for (int32 i = 0; i < Legs.Num(); ++i)
+				{
+					if (Wheels[i].bHoldsSideways && Roles[i].bPlanted && Support.Wheels[i].bBearing)
+					{
+						HeldAt += Wheels[i].Point;
+						Gradient += Wheels[i].Gradient;
+						++NumHolding;
+					}
+					if (Wheels[i].bDriven && Support.Wheels[i].bBearing)
+					{
+						Points.Add(Wheels[i].Point);
+						Index.Add(i);
+					}
+				}
+				Forces.Init(0.0, Legs.Num());
+				if (NumHolding > 0)
+				{
+					TArray<double> Turn;
+					RammsDrive::GravityTurnForces(Points, HeldAt / NumHolding, Support.CentreOfMass, Support.MassKg, Gradient / NumHolding, ChassisAxisX, Turn);
+					for (int32 k = 0; k < Index.Num(); ++k)
+					{
+						Forces[Index[k]] = Turn[k];
+					}
+				}
+			}
+			else
+			{
+				RammsDrive::GravityWheelForces(Wheels, ChassisAxisX, Forces, /*bAlong=*/GravityMode == 1);
+			}
 			for (int32 i = 0; i < Legs.Num(); ++i)
 			{
 				// Within what the tyre grips, where its friction is known.
@@ -5266,6 +5332,7 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 			}
 		}
 	}
+	int32 NumFollowed = 0, NumDriven = 0;
 	for (int32 i = 0; i < Legs.Num(); ++i)
 	{
 		const FRammsCurbLeg& Leg = Legs[i];
@@ -5283,37 +5350,55 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 		const double				 Dx = FMath::Cos(Theta);
 		const double				 Dy = FMath::Sin(Theta);
 		// The wheel's centre moves over the ground at the chassis speed plus
-		// however fast its leg carries it fore/aft -- as measured, brought up to
-		// the tick to come; a wheel that does not roll along with its leg drags
-		// the robot instead.
+		// however fast its leg carries it fore/aft; a wheel that does not roll
+		// along with its leg drags the robot instead. And the motor turns the
+		// wheel relative to the link it hangs from: when that link turns too --
+		// a 5-bar's as it walks the wheel fore/aft, a swing arm's as it lifts --
+		// the wheel's turn over the ground is the sum of the two, so the link's
+		// share comes off the joint's.
+		// Where the wheel's speed loop can follow its leg itself it does, every
+		// physics step, and the command carries nothing for the leg
+		// (ramms.Curb.WheelFollow). Elsewhere the leg's part is in the command:
+		// as measured over the tick gone, brought up to the tick to come
+		// (RammsCurb::WheelLegPart; ramms.Curb.KinematicWheelFeed).
 		// A carrying wheel takes the speed trim too (what its speed loop needs to
 		// carry the robot's load at the speed asked); a lifted one spun up to
 		// land goes at the ground speed alone.
-		// (ramms.Curb.KinematicWheelFeed 2: the leg's rate by its motors' own
-		// profiles, where the leg has them.)
-		const bool	 bMotionFeed = FeedMode >= 2 && Feed && Feed->HasMotionFeed();
-		const double Vx = Speed + (Roles[i].bPlanted ? Trim : 0.0f) + (Feed ? (bMotionFeed ? Feed->GetMotionLegXRate() : Feed->GetLegXRate()) : 0.0f);
+		const bool					   bFollowed = bFollowLegs && Base->CanFollowMotorLeg(Leg.Wheel.MotorId);
+		const RammsCurb::FWheelLegPart LegPart = RammsCurb::WheelLegPart(Feed, FeedMode, bCarrierTerm, bFollowed);
+		const double				   Vx = Speed + (Roles[i].bPlanted ? Trim : 0.0f) + LegPart.LegXRate;
 		// A wheel rolling partly sideways (an omni hub turned off the heading)
 		// moves the chassis sideways too: it is asked the sideways speed.
 		const double Ground = Dx * Vx + Dy * Sideways + YawRate * (State.MeasuredX * Dy - Leg.Wheel.Position.Y * Dx);
 		double		 Rate = Ground / FMath::Max(Leg.WheelRadiusCm, 0.1f);
-		// The motor turns the wheel relative to the link it hangs from. When
-		// that link turns too -- a 5-bar's as it walks the wheel fore/aft, a
-		// swing arm's as it lifts -- the wheel's turn over the ground is the sum
-		// of the two, so the link's share comes off the joint's.
-		if (bCarrierTerm && Feed)
-		{
-			// (ramms.Curb.KinematicWheelFeed: by the link's own kinematics where
-			// the leg has links and the one that carries the wheel is told.)
-			Rate -= bMotionFeed ? Feed->GetMotionCarrierRate() : (FeedMode >= 1 && Feed->HasLinkFeed() ? Feed->GetLinkCarrierRate() : Feed->GetCarrierRate());
-		}
+		Rate -= LegPart.CarrierRate;
 		Base->SetMotorVelocityCommand(Leg.Wheel.MotorId, static_cast<float>(Leg.Wheel.bInvert ? -Rate : Rate));
+		++NumDriven;
+		if (bFollowed)
+		{
+			Base->SetMotorVelocityLegFollow(Leg.Wheel.MotorId, Leg.WheelRadiusCm);
+			++NumFollowed;
+		}
 		if (GravityFeed[i] != 0.0f)
 		{
 			Base->SetMotorVelocityFeedForward(Leg.Wheel.MotorId, Leg.Wheel.bInvert ? -GravityFeed[i] : GravityFeed[i]);
 		}
 	}
 	bWheelsDriven = true;
+	// (Said once, and again if it changes: which way the wheels are told of their legs.)
+	if (NumDriven > 0 && (WheelsFollowingLegs < 0 || (WheelsFollowingLegs > 0) != (NumFollowed > 0)))
+	{
+		const FString Line = NumFollowed > 0
+			? FString::Printf(TEXT("t=%5.2fs the driven wheels' speed loops follow their own legs (%d of %d)"), Elapsed, NumFollowed, NumDriven)
+			: FString::Printf(TEXT("t=%5.2fs the driven wheels are told their legs' motion once a tick (%s)"), Elapsed,
+				  bFollowLegs ? TEXT("their loops cannot follow them") : TEXT("ramms.Curb.WheelFollow 0"));
+		StepLog.Add(Line);
+		UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *Line);
+	}
+	if (NumDriven > 0)
+	{
+		WheelsFollowingLegs = NumFollowed;
+	}
 }
 
 float URammsCurbNegotiationController::PerWheelSteering(float DeltaTime, double TrimCapCmS)
@@ -6367,6 +6452,8 @@ void URammsCurbNegotiationController::GatherExecMeasure(float DeltaTime, RammsCu
 		L.bLagX = State.FiveBar != nullptr;
 		L.bValid = State.bHasWorld;
 		L.HipMaxRate = FiveBarHipTurns(State, L.HipTurnPerCmX, L.HipTurnPerCmZ) ? State.HipMaxRate : FVector2D::ZeroVector;
+		// (With its hips' turns per cm known, their accelerations bound its walk's as well.)
+		L.HipMaxAccel = L.HipMaxRate.IsZero() ? FVector2D::ZeroVector : State.HipMaxAccel;
 		L.LoadN = State.LoadN;
 		L.bLoad = State.bLoad;
 		L.CapBoundShare = State.CapBoundShare;

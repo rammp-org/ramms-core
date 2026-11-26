@@ -282,6 +282,8 @@ void URammsRobotBaseComponent::SetMotorVelocityCommand(FName MotorId, float Radi
 	FVelocityDrive& Drive = VelocityDrives.FindOrAdd(MotorId);
 	Drive.Target = RadiansPerSecond;
 	Drive.FeedForward = 0.0f;
+	Drive.bFollowLeg = false;
+	Drive.RollRadiusCm = 0.0f;
 	LastCommands.Remove(MotorId);
 }
 
@@ -393,6 +395,21 @@ void URammsRobotBaseComponent::SetMotorVelocityFeedForward(FName MotorId, float 
 	}
 }
 
+bool URammsRobotBaseComponent::CanFollowMotorLeg(FName MotorId) const
+{
+	EnsureBackend();
+	return Backend_ && !MotorId.IsNone() && GetMotorType(MotorId) == ERammsActuatorType::Torque && Backend_->CanFollowLeg(MotorId);
+}
+
+void URammsRobotBaseComponent::SetMotorVelocityLegFollow(FName MotorId, float RollRadiusCm)
+{
+	if (FVelocityDrive* Drive = VelocityDrives.Find(MotorId))
+	{
+		Drive->bFollowLeg = true;
+		Drive->RollRadiusCm = FMath::Max(0.0f, RollRadiusCm);
+	}
+}
+
 bool URammsRobotBaseComponent::GetMotorVelocityCommand(FName MotorId, float& OutRadiansPerSecond) const
 {
 	if (const FVelocityDrive* Drive = VelocityDrives.Find(MotorId))
@@ -468,11 +485,13 @@ void URammsRobotBaseComponent::StepVelocityDrives(float DeltaTime)
 				Lo = FMath::Min(Spec.ControlRange.X * Sign, Spec.ControlRange.Y * Sign);
 				Hi = FMath::Max(Spec.ControlRange.X * Sign, Spec.ControlRange.Y * Sign);
 			}
-			if (Drive.FeedForward != 0.0f)
+			if (Drive.FeedForward != 0.0f || Drive.bFollowLeg)
 			{
-				// With a torque fed forward: the backend's loop with it, where it runs one.
+				// With a torque fed forward, or its leg to follow: the backend's loop with it, where it runs one.
 				FRammsVelocityServoExtras Extras;
 				Extras.FeedForwardTorque = Drive.FeedForward * Sign;
+				Extras.bFollowLeg = Drive.bFollowLeg;
+				Extras.RollRadiusCm = Drive.RollRadiusCm;
 				if (Backend_->SetVelocityServo(MotorId, Drive.Target * Sign, Gains, Lo, Hi, Extras))
 				{
 					continue;

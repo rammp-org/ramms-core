@@ -192,7 +192,7 @@ namespace RammsDrive
 		return FVector2D(Left, Right);
 	}
 
-	void GravityWheelForces(TConstArrayView<FSupportWheel> Wheels, const FVector& Ahead, TArray<double>& OutForces)
+	void GravityWheelForces(TConstArrayView<FSupportWheel> Wheels, const FVector& Ahead, TArray<double>& OutForces, bool bAlong)
 	{
 		OutForces.Init(0.0, Wheels.Num());
 		const FVector Up = FVector::UpVector;
@@ -246,6 +246,11 @@ namespace RammsDrive
 			Along -= FVector::DotProduct(Push, F);
 			Moment -= FVector::DotProduct(Up, FVector::CrossProduct((W.Point - Centre) / 100.0, Push));
 		}
+		if (!bAlong)
+		{
+			// (The moment alone: nothing asked along the way.)
+			Along = 0.0;
+		}
 		// Least forces weighed by load: F_i = N_i (a + b m_i), m_i the moment a unit force ahead at wheel i gives.
 		double								SN = 0.0, SNm = 0.0, SNmm = 0.0;
 		TArray<double, TInlineAllocator<8>> Arm;
@@ -274,6 +279,47 @@ namespace RammsDrive
 			{
 				OutForces[i] = W.NormalForceN * (A + B * Arm[i]);
 			}
+		}
+	}
+
+	void GravityTurnForces(TConstArrayView<FVector> DrivenPoints, const FVector& HeldAt, const FVector& CentreOfMass, double MassKg, const FVector2D& Gradient,
+		const FVector& Ahead, TArray<double>& OutForces)
+	{
+		OutForces.Init(0.0, DrivenPoints.Num());
+		const FVector Up = FVector::UpVector;
+		const FVector F = FVector(Ahead.X, Ahead.Y, 0.0).GetSafeNormal();
+		if (F.IsNearlyZero() || MassKg <= 0.0 || DrivenPoints.Num() < 2)
+		{
+			return;
+		}
+		// Gravity's pull along the ground, its level part: the weight times the
+		// surface's fall, downhill (the surface bears the rest).
+		constexpr double Gravity = 9.81;
+		const FVector	 Pull = FVector(-Gradient.X, -Gradient.Y, 0.0) * (MassKg * Gravity / (1.0 + Gradient.SizeSquared()));
+		// What the wheels must give about the vertical through HeldAt: against the pull's own moment there.
+		const double Moment = -FVector::DotProduct(Up, FVector::CrossProduct((CentreOfMass - HeldAt) / 100.0, Pull));
+		// The least forces that sum to nothing and give it: F_i = b (m_i - mean m), m_i the moment of a unit force ahead at wheel i.
+		TArray<double, TInlineAllocator<8>> Arm;
+		double								Mean = 0.0;
+		for (const FVector& Point : DrivenPoints)
+		{
+			Arm.Add(FVector::DotProduct(Up, FVector::CrossProduct((Point - HeldAt) / 100.0, F)));
+			Mean += Arm.Last();
+		}
+		Mean /= DrivenPoints.Num();
+		double Spread = 0.0;
+		for (const double M : Arm)
+		{
+			Spread += FMath::Square(M - Mean);
+		}
+		// (All in one line along Ahead, within a centimetre: no moment to be had.)
+		if (Spread < 1e-4)
+		{
+			return;
+		}
+		for (int32 i = 0; i < DrivenPoints.Num(); ++i)
+		{
+			OutForces[i] = Moment * (Arm[i] - Mean) / Spread;
 		}
 	}
 

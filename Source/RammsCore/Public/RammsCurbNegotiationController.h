@@ -788,6 +788,8 @@ private:
 		float GoalZ = 0.0f;
 		/** A 5-bar's hip motors' MaxVelocity (rad/s; A, B; 0 where unbounded). */
 		FVector2D HipMaxRate = FVector2D::ZeroVector;
+		/** ...and their MaxAcceleration (rad/s^2; 0 where unbounded). */
+		FVector2D HipMaxAccel = FVector2D::ZeroVector;
 		/** The surface the wheel follows: the far one (or, lifted, headed
 		 *  for it); else the near one. */
 		bool bOnFar = false;
@@ -1791,6 +1793,10 @@ private:
 	double					LateralTrim = 0.0;
 	bool					bLateralDriven = false;
 	static constexpr double LateralAuthorityShare = 0.2;
+	/** How many driven wheels' speed loops followed their own legs at the last
+	 *  wheel command (ramms.Curb.WheelFollow; -1 before a crossing's first):
+	 *  said in the run log when it changes between none and some. */
+	int32 WheelsFollowingLegs = -1;
 	/** The surface under the chassis slopes (any way) more than
 	 *  RammsCurb::SpeedTrimGradeDeg: the fallback wheels drive too whenever they
 	 *  carry. */
