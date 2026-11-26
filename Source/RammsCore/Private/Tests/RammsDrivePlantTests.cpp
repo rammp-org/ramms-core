@@ -628,11 +628,19 @@ namespace RammsDrivePlantTests
 			Robot->RearLiftedSteps = 0;
 		}
 
+		/** Called in every frame between the drive's tick and the physics over it, where set: what the tick put
+		 *  on the wheels, before the physics has answered it. */
+		TFunction<void()> AfterTick;
+
 		/** One frame: the drive's tick with the stick at Stick (X turn, Y ahead), then the physics over it. */
 		void Frame(double Dt, const FVector2D& Stick)
 		{
 			Drive->SetDriveInput(Stick);
 			Drive->TickComponent(static_cast<float>(Dt), LEVELTICK_All, nullptr);
+			if (AfterTick)
+			{
+				AfterTick();
+			}
 			double AtLimit[2] = { 0.0, 0.0 };
 			bool   bAny = false;
 			for (int32 Steps = FMath::Max(1, FMath::RoundToInt32(Dt / PhysicsStep)), k = 0; k < Steps; ++k)
@@ -1452,7 +1460,10 @@ bool FRammsDrivePlantNoGroundReading::RunTest(const FString& Parameters)
 		{
 			Brakes->Set(0, ECVF_SetByCode);
 		}
-		const auto RollBack = [](int32 Fixes, bool bGround, float Ki, double& OutFirstTorque, bool bStillTick = false) {
+		// What the loops begin with: the integral and the torque fed forward that the drive's tick gives them on
+		// the first tick they run, read before the physics has answered it (a frame later the loops' own
+		// proportional and integral terms have found the slope whatever they began with, and say nothing).
+		const auto RollBack = [](int32 Fixes, bool bGround, float Ki, double& OutBegins, bool bStillTick = false) {
 			FScopedDriveFixes Scope(Fixes);
 			FSlopeDriveRig	  Rig;
 			Rig.Robot->bReportsGround = bGround;
@@ -1465,47 +1476,59 @@ bool FRammsDrivePlantNoGroundReading::RunTest(const FString& Parameters)
 			Rig.Run(5.0, 0.0625, FVector2D::ZeroVector);
 			const double From = Rig.Robot->Up;
 			double		 Least = From;
+			bool		 bRead = false;
+			OutBegins = 0.0;
+			Rig.AfterTick = [&Rig, &bRead, &OutBegins]() {
+				const FSlopeRobot::FLoop& L = Rig.Robot->Loop[0];
+				const FSlopeRobot::FLoop& R = Rig.Robot->Loop[1];
+				if (!bRead && L.bOn && R.bOn)
+				{
+					bRead = true;
+					OutBegins = 0.5 * (L.Integral + L.FeedForward + R.Integral + R.FeedForward);
+				}
+			};
 			if (bStillTick)
 			{
-				// The stick moves on a tick the physics has not stepped over since the last: the hold lets go
-				// there, and the loops' first tick is the next.
+				// The stick moves on a tick the physics has not stepped over since the last (two ticks of the
+				// drive with no physics between them, the stick moved on the second): the hold lets go there,
+				// the loops cannot run on it, and their first tick is the next the physics has stepped over.
+				Rig.Drive->SetDriveInput(FVector2D::ZeroVector);
+				Rig.Drive->TickComponent(0.0625f, LEVELTICK_All, nullptr);
 				Rig.Drive->SetDriveInput(FVector2D(0.0, 0.25));
 				Rig.Drive->TickComponent(0.0625f, LEVELTICK_All, nullptr);
 			}
 			for (int32 k = 0; k < 24; ++k)
 			{
 				Rig.Frame(0.0625, FVector2D(0.0, 0.25));
-				if (k == 0)
-				{
-					OutFirstTorque = 0.5 * (Rig.Robot->Torque[0] + Rig.Robot->Torque[1]);
-				}
 				Least = FMath::Min(Least, Rig.Robot->Up);
 			}
 			return From - Least;
 		};
 		const double Pull = 0.5 * 180.0 * Gravity * FMath::Sin(FMath::DegreesToRadians(6.0)) * 0.15;
-		double		 First = 0.0, FirstKnown = 0.0, FirstWas = 0.0, FirstNoKi = 0.0, FirstStill = 0.0;
-		const double Unknown = RollBack(AllFixes, false, 24.0f, First);
-		const double Known = RollBack(AllFixes, true, 24.0f, FirstKnown);
-		const double Was = RollBack(AllFixes & ~RammsDrive::FixGravity, false, 24.0f, FirstWas);
-		const double NoKi = RollBack(AllFixes, false, 0.0f, FirstNoKi);
-		const double Still = RollBack(AllFixes, false, 24.0f, FirstStill, true);
+		double		 Begins = 0.0, BeginsKnown = 0.0, BeginsWas = 0.0, BeginsNoKi = 0.0, BeginsStill = 0.0;
+		const double Unknown = RollBack(AllFixes, false, 24.0f, Begins);
+		const double Known = RollBack(AllFixes, true, 24.0f, BeginsKnown);
+		const double Was = RollBack(AllFixes & ~RammsDrive::FixGravity, false, 24.0f, BeginsWas);
+		const double NoKi = RollBack(AllFixes, false, 0.0f, BeginsNoKi);
+		const double Still = RollBack(AllFixes, false, 24.0f, BeginsStill, true);
 		if (Brakes)
 		{
 			Brakes->Set(BrakesWas, ECVF_SetByCode);
 		}
-		AddInfo(FString::Printf(TEXT("let go of a hold heading up 6 deg (each wheel holds %.1f N.m): rolled back %.2f cm with no ground reading (first torque %.1f), %.2f cm with one (%.1f), %.2f cm with the loads not handed on (%.1f), %.2f cm with no integral to hand them to (%.1f)"),
-			Pull, Unknown * 100.0, First, Known * 100.0, FirstKnown, Was * 100.0, FirstWas, NoKi * 100.0, FirstNoKi));
-		TestTrue(*FString::Printf(TEXT("with no ground reading the loops begin with what held the robot (%.1f of %.1f N.m on the first tick)"), First, Pull), First > 0.7 * Pull);
+		AddInfo(FString::Printf(TEXT("let go of a hold heading up 6 deg (each wheel holds %.1f N.m): the loops begin with %.1f N.m with no ground reading (rolled back %.2f cm), %.1f with one (%.2f cm), %.1f with nothing of the slope fed forward (%.2f cm), %.1f with no integral to hand them to (%.2f cm), %.1f let go on a tick with no physics step (%.2f cm)"),
+			Pull, Begins, Unknown * 100.0, BeginsKnown, Known * 100.0, BeginsWas, Was * 100.0, BeginsNoKi, NoKi * 100.0, BeginsStill, Still * 100.0));
+		TestTrue(*FString::Printf(TEXT("with no ground reading the loops begin with what held the robot (%.1f of %.1f N.m)"), Begins, Pull), FMath::Abs(Begins - Pull) < 0.3 * Pull);
 		TestTrue(*FString::Printf(TEXT("and it does not roll back (%.2f cm)"), Unknown * 100.0), Unknown < 0.005);
-		TestTrue(*FString::Printf(TEXT("nor with the ground known (%.2f cm)"), Known * 100.0), Known < 0.005);
+		TestTrue(*FString::Printf(TEXT("with the ground known they begin with it too, fed forward (%.1f of %.1f N.m), and it does not roll back (%.2f cm)"), BeginsKnown, Pull, Known * 100.0),
+			FMath::Abs(BeginsKnown - Pull) < 0.3 * Pull && Known < 0.005);
+		TestTrue(*FString::Printf(TEXT("and with nothing of the slope fed forward at all they begin with it as well (%.1f of %.1f N.m)"), BeginsWas, Pull), FMath::Abs(BeginsWas - Pull) < 0.3 * Pull);
 		// Loops with no integral: what held the robot fades out over half a second, as it always did, rather
 		// than being dropped (there is nothing to begin with it).
-		TestTrue(*FString::Printf(TEXT("loops with no integral are handed it as a torque that fades (%.1f of %.1f N.m on the first tick)"), FirstNoKi, Pull), FirstNoKi > 0.7 * Pull);
+		TestTrue(*FString::Printf(TEXT("loops with no integral are handed it as a torque that fades (%.1f of %.1f N.m on their first tick)"), BeginsNoKi, Pull), FMath::Abs(BeginsNoKi - Pull) < 0.3 * Pull);
 		// Let go on a tick the physics had not stepped over: what the hold held waits for the loops' next tick
-		// (dropped there, the loops began from nothing and the robot rolled back while they found the slope).
-		TestTrue(*FString::Printf(TEXT("let go on a tick with no physics step, the loops still begin with what held the robot (%.1f of %.1f N.m, rolled back %.2f cm)"), FirstStill, Pull, Still * 100.0),
-			FirstStill > 0.7 * Pull && Still < 0.005);
+		// (dropped there, the loops began from nothing).
+		TestTrue(*FString::Printf(TEXT("let go on a tick with no physics step, the loops still begin with what held the robot (%.1f of %.1f N.m, rolled back %.2f cm)"), BeginsStill, Pull, Still * 100.0),
+			FMath::Abs(BeginsStill - Pull) < 0.3 * Pull && Still < 0.005);
 	}
 	return true;
 }
