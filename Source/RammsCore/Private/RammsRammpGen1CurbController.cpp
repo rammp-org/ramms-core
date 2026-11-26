@@ -125,6 +125,8 @@ void URammsRammpGen1CurbController::BeginPlay()
 {
 	Super::BeginPlay();
 	SetTickGroup(TG_PrePhysics);
+	AuthoredAssist = Assist;
+	AuthoredStyle = Style;
 	Base = GetOwner() ? GetOwner()->FindComponentByClass<URammsRobotBaseComponent>() : nullptr;
 	if (Base)
 	{
@@ -394,6 +396,11 @@ FString URammsRammpGen1CurbController::GetStatusLine(ERammsControlTextSeverity& 
 {
 	using ESeverity = ERammsControlTextSeverity;
 	OutSeverity = ESeverity::Info;
+	if (Base && Base->IsStopActive())
+	{
+		OutSeverity = ESeverity::Fault;
+		return Base->IsPowerLost() ? TEXT("Stopped: power lost.") : TEXT("Stopped: emergency stop.");
+	}
 	if (bStartPending)
 	{
 		return TEXT("Starting: ") + Status;
@@ -714,6 +721,11 @@ bool URammsRammpGen1CurbController::StartCrossing(FString& OutReason)
 
 bool URammsRammpGen1CurbController::CanStart(FString& OutReason) const
 {
+	if (Base && Base->IsStopActive())
+	{
+		OutReason = Base->IsPowerLost() ? TEXT("the robot has no power") : TEXT("the robot's emergency stop is set");
+		return false;
+	}
 	if (IsCrossing() || bStartPending)
 	{
 		OutReason = TEXT("a crossing is already under way");
@@ -956,6 +968,12 @@ void URammsRammpGen1CurbController::TickComponent(float DeltaTime, ELevelTick Ti
 	};
 	if (!Base)
 	{
+		return;
+	}
+	if (Base->IsStopActive())
+	{
+		// The robot is stopped (its emergency stop, a power loss): no crossing, no hand-back, no curb assist.
+		LastSimTime = -1.0;
 		return;
 	}
 	if (!bModeActive)
@@ -3012,4 +3030,76 @@ float URammsRammpGen1CurbController::ComAheadOfAxleCm() const
 	const float L = Along(BodyPos(Config.DriveWheelLeftBody)), R = Along(BodyPos(Config.DriveWheelRightBody));
 	const float Off = Config.DriveAssemblyComFromHubCm;
 	return RammsRammpGen1Curb::CentreOfMass(Config.FixedMassKg, Fixed, Config.DriveAssemblyMassKg, L + Off, R + Off) - 0.5f * (L + R);
+}
+
+// --- IRammsStopParticipant ----------------------------------------------------
+
+bool URammsRammpGen1CurbController::AllowsControlWhileStopped(FName Id) const
+{
+	return Id.ToString().StartsWith(TEXT("curb.view."));
+}
+
+void URammsRammpGen1CurbController::OnRobotStopped(ERammsStopCause Cause)
+{
+	// A crossing (or one asked for and not begun) ends where it stands: every lift left where the robot base
+	// holds it. With the drive wheels up it holds on the front hubs until they are down (Finish).
+	Abort(Cause == ERammsStopCause::EmergencyStop ? TEXT("emergency stop") : TEXT("power lost"));
+	StickInput = FVector::ZeroVector;
+}
+
+void URammsRammpGen1CurbController::OnRobotStopCleared()
+{
+	// Its lifts' commands are what the robot base holds them at: nothing moves when its tick goes on.
+	if (Base)
+	{
+		for (FLift& L : Lifts)
+		{
+			float Command = 0.0f;
+			if (!L.Motor.IsNone() && Base->GetMotorCommand(L.Motor, Command))
+			{
+				L.Cmd = L.Goal = Command;
+			}
+		}
+	}
+	LastSimTime = -1.0;
+}
+
+void URammsRammpGen1CurbController::OnRobotPowerRestored()
+{
+	// As at BeginPlay: idle, the lifts where their brakes held them (the base's commands), nothing to hand back or
+	// try again, the switches as authored. A crossing must be asked for again.
+	bStartPending = false;
+	bHoldUntilDown = false;
+	bHandBackWarned = false;
+	bCentreOnHandBack = false;
+	bAssistStarted = false;
+	bRetryable = false;
+	PendingEnd = EEnd::None;
+	Phase = ERammsRammpGen1CurbPhase::Idle;
+	Status.Reset();
+	StartRefusal.Reset();
+	WaitWhy.Reset();
+	StickInput = FVector::ZeroVector;
+	if (Base)
+	{
+		for (FLift& L : Lifts)
+		{
+			float Command = 0.0f;
+			if (!L.Motor.IsNone() && Base->GetMotorCommand(L.Motor, Command))
+			{
+				L.Cmd = L.Goal = Command;
+			}
+		}
+	}
+	if (AssistWatch.IsValid())
+	{
+		AssistWatch->Reset();
+	}
+	if (Meter.IsValid())
+	{
+		Meter.Reset();
+	}
+	Assist = AuthoredAssist;
+	Style = AuthoredStyle;
+	LastSimTime = -1.0;
 }

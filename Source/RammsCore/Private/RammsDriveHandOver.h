@@ -513,18 +513,20 @@ namespace RammsDrive
 	/** The share of a motor's torque the target's braking may take at most
 	 *  (TorqueHoldGains): the rest is the loop's. */
 	constexpr double TorqueDecelShare = 0.8;
-	/** The development switch ramms.Drive.BrakeTorqueShare, for A/B runs: TorqueDecelShare, or what it is
-	 *  set to. */
-	double TorqueDecelShareNow();
+	/** The share in force: a robot's authored one (URammsDifferentialDriveController::BrakeMotorTorqueShare;
+	 *  kept within 0.05 and 1), or what the development switch ramms.Drive.BrakeTorqueShare is set to, for
+	 *  A/B runs on any robot. */
+	double TorqueDecelShareNow(double Authored = TorqueDecelShare);
 
 	/** Gains for a wheel carrying InertiaKgM2 of the robot (its share of the
 	 *  mass times the radius squared) with a motor of MaxTorqueNm: a loop of
 	 *  about 6 rad/s, damped 0.8, its integral over half a second; the target
 	 *  braking at DecelCmS2 over a wheel of RadiusCm -- at most what
-	 *  TorqueDecelShare of the motor's torque gives the wheel's share -- reaching
+	 *  TorqueShare of the motor's torque gives the wheel's share -- reaching
 	 *  it over RampInSeconds, eased off (if eased) from TaperSeconds of rest. */
 	FTorqueHoldGains TorqueHoldGains(
-		double InertiaKgM2, double MaxTorqueNm, double RadiusCm, double DecelCmS2, double RampInSeconds = 0.0, double TaperSeconds = 0.0);
+		double InertiaKgM2, double MaxTorqueNm, double RadiusCm, double DecelCmS2, double RampInSeconds = 0.0, double TaperSeconds = 0.0,
+		double TorqueShare = TorqueDecelShare);
 
 	/**
 	 * A torque-driven wheel held still: Begin from its angle and rate now;
@@ -813,9 +815,10 @@ namespace RammsDrive
 	/** The share of the load on the wheels the weight is thrown off that braking may take from them
 	 *  (GripBrakingDecel): the rest keeps them on the ground. */
 	constexpr double BrakingPitchShare = 0.8;
-	/** The development switch ramms.Drive.BrakePitchShare, for A/B runs: BrakingPitchShare, or what it is
-	 *  set to (0 or less: braking is not kept within it). */
-	double BrakingPitchShareNow();
+	/** The share in force: a robot's authored one (URammsDifferentialDriveController::BrakePitchShare; kept
+	 *  within 0 and 2), or what the development switch ramms.Drive.BrakePitchShare is set to, for A/B runs
+	 *  on any robot (0: braking is not kept within it). */
+	double BrakingPitchShareNow(double Authored = BrakingPitchShare);
 
 	/**
 	 * The most (cm/s^2) the two drive wheels may slow the robot at, travelling
@@ -1058,6 +1061,10 @@ namespace RammsDrive
 	public:
 		/** A mode in place without a switch (the initial one). */
 		void Reset(int32 ActiveMode);
+		/** A switch in progress given up where it stands, nothing put back: every hold it had is let go and the
+		 *  legs are left where they are (a switch frozen by the robot's stop: whoever selects a mode next plans
+		 *  anew from there). Idle: nothing. */
+		void Abandon(ISwitchHost& Host, const FString& Why, const FSwitchConfig& Config);
 
 		/** Switch to Wanted (an index). False only for no mode. */
 		bool Request(ISwitchHost& Host, int32 Wanted, const FMotionSample& Measured, const FSwitchConfig& Config);

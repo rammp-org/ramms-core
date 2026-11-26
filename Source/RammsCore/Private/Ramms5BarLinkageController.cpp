@@ -649,6 +649,11 @@ void URamms5BarLinkageController::TickComponent(float DeltaTime, ELevelTick Tick
 	{
 		return;
 	}
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		Jog = FVector2D::ZeroVector; // the robot is stopped: a stick's deflection is dropped, not saved up
+		return;
+	}
 
 	// Integrate from where we are holding, not from the live endpoint: the
 	// live pose lags the target under load, and seeding from it every frame
@@ -1006,4 +1011,25 @@ void URamms5BarLinkageController::GetClaimedMotorIds(TArray<FName>& OutIds) cons
 	{
 		OutIds.Add(Resolved.ProximalMotorB);
 	}
+}
+
+// --- IRammsStopParticipant ----------------------------------------------------
+
+void URamms5BarLinkageController::OnRobotStopped(ERammsStopCause /*Cause*/)
+{
+	Jog = FVector2D::ZeroVector;
+}
+
+void URamms5BarLinkageController::OnRobotPowerRestored()
+{
+	// What it holds is what its motors are commanded now (the base's resume commands): a target set while
+	// stopped is forgotten.
+	Jog = FVector2D::ZeroVector;
+	SyncTargetToCommands();
+}
+
+void URamms5BarLinkageController::OnRobotStopCleared()
+{
+	// From where the stop held its motors, not from a target set while it could not be followed.
+	SyncTargetToCommands();
 }

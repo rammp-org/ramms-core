@@ -147,4 +147,26 @@ struct FRammsMotorSpec : public FTableRowBase
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Motor|Brake", meta = (ClampMin = "0.0"))
 	float BrakeTorque = 0.0f;
+
+	/**
+	 * The actuator has a brake that closes when it has no power (a wheel's
+	 * spring-applied brake; a lift's, a seat actuator's or a servo's holding
+	 * brake). An emergency stop closes a wheel's; a simulated power loss
+	 * closes every actuator's (URammsRobotBaseComponent::TriggerEmergencyStop,
+	 * SimulatePowerLoss). False: at a stop the motor is switched off and its
+	 * joint is free. On a Position actuator BrakeTorque is this brake's
+	 * figure, and 0 there means it does not slip.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Motor|Brake")
+	bool bHasPowerLossBrake = true;
+
+	/**
+	 * Wheels (Torque and Velocity motors): what the brake closes with at an
+	 * emergency stop and at a power loss, N.m about the joint. No grip or
+	 * pitching bound applies to it: the wheel may lock and slide, as in a
+	 * real emergency stop. 0: BrakeTorque (and, that being 0 too, what the
+	 * motor can apply).
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Motor|Brake", meta = (ClampMin = "0.0"))
+	float EStopBrakeTorque = 0.0f;
 };

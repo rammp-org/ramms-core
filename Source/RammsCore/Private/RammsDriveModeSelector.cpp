@@ -23,6 +23,10 @@ namespace RammsDrive
 		 *  starts from while the joint is still there (its servo error is not
 		 *  a move to make). */
 		TMap<FName, float> MotorCommands;
+		/** A switch was in progress when the robot was stopped (it is frozen: not ticked, not resumed). */
+		bool bFrozenSwitch = false;
+		/** A stop left the stance pending: the active mode held, nothing moved until a mode is selected. */
+		bool bStancePending = false;
 	};
 } // namespace RammsDrive
 
@@ -602,6 +606,12 @@ void URammsDriveModeSelector::TickComponent(float DeltaTime, ELevelTick TickType
 	{
 		return;
 	}
+	const URammsRobotBaseComponent* StopBase = EnsureBase();
+	if ((StopBase && StopBase->IsStopActive()) || State->bStancePending)
+	{
+		// The robot is stopped, or was, mid-switch: the switch stands frozen, every hold it had kept.
+		return;
+	}
 	RammsDrive::FSelectorHost Host(*this);
 	State->Switcher.Tick(Host, Dt, SampleOf(State.Get()), ConfigOf(*this));
 }
@@ -876,6 +886,14 @@ bool URammsDriveModeSelector::SetActiveMode(FName ModeId)
 	{
 		return false;
 	}
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		return false; // nothing is selected while the robot is stopped
+	}
+	if (State->bStancePending)
+	{
+		return SelectAfterStop(Wanted);
+	}
 	RammsDrive::FSelectorHost Host(*this);
 	// The stance changes away from the active mode no faster than it asks: a
 	// curb crossing's end, on a slope, has the base turn from level to the
@@ -986,4 +1004,120 @@ bool URammsDriveModeSelector::ReadControl(FName Id, float& OutValue) const
 	}
 	OutValue = static_cast<float>(FMath::Max(ActiveIndex(), 0));
 	return true;
+}
+
+// --- the robot's emergency stop and power loss ----------------------------------
+
+bool URammsDriveModeSelector::IsStancePending() const
+{
+	return State && State->bStancePending;
+}
+
+bool URammsDriveModeSelector::IsInStance(int32 Mode)
+{
+	// A stance motor within 0.05 rad of its target, a linkage axis within half a centimetre.
+	constexpr double				   MotorTolerance = 0.05;
+	constexpr double				   LinkageToleranceCm = 0.5;
+	RammsDrive::FSelectorHost		   Host(*this);
+	TArray<RammsDrive::FStanceChannel> Channels;
+	if (!Host.GetStanceChannels(Mode, Channels))
+	{
+		return true; // it asks for no stance
+	}
+	for (const RammsDrive::FStanceChannel& C : Channels)
+	{
+		if (FMath::Abs(C.From - C.To) > (C.bMotor ? MotorTolerance : LinkageToleranceCm))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool URammsDriveModeSelector::SelectAfterStop(int32 Wanted)
+{
+	RammsDrive::FSelectorHost Host(*this);
+	RammsDrive::FSwitchConfig Config = ConfigOf(*this);
+	Config.MinStageSeconds = FMath::Max(Config.MinStageSeconds, static_cast<double>(StanceRampSecondsAfterStop));
+	// The hold the stop left on the active mode goes with the plan made now (which holds what it needs to itself).
+	if (IRammsDriveMode* Active = ModeAt(ActiveIndex()))
+	{
+		Active->HoldForStance(false);
+	}
+	State->Switcher.Abandon(Host, TEXT("given up: the robot was stopped in it"), Config);
+	State->bStancePending = false;
+	State->bFrozenSwitch = false;
+	UE_LOG(LogTemp, Log, TEXT("[DriveMode] '%s': %s selected after a stop: its stance taken from where the joints are, no stage faster than %.1f s"), *GetNameSafe(GetOwner()),
+		*ModeName(ModeAt(Wanted)), Config.MinStageSeconds);
+	return State->Switcher.Request(Host, Wanted, SampleOf(State.Get()), Config);
+}
+
+void URammsDriveModeSelector::OnRobotStopped(ERammsStopCause /*Cause*/)
+{
+	if (State)
+	{
+		// A switch in progress is frozen where it is (TickComponent): every hold it had stays.
+		State->bFrozenSwitch = State->bFrozenSwitch || State->Switcher.GetPhase() != RammsDrive::ESwitchPhase::Idle;
+	}
+}
+
+void URammsDriveModeSelector::OnRobotStopCleared()
+{
+	if (!State || !State->bFrozenSwitch || State->bStancePending)
+	{
+		return;
+	}
+	// Stopped in the middle of a switch: nothing moves until a drive mode is selected. The active mode is held
+	// for its stance meanwhile (its wheels braked).
+	State->bStancePending = true;
+	if (IRammsDriveMode* Active = ModeAt(ActiveIndex()))
+	{
+		Active->HoldForStance(true);
+	}
+	UE_LOG(LogTemp, Log, TEXT("[DriveMode] '%s': stopped in a mode switch: select a drive mode to take its stance"), *GetNameSafe(GetOwner()));
+}
+
+void URammsDriveModeSelector::OnRobotPowerRestored()
+{
+	if (!State || Modes.Num() == 0)
+	{
+		return;
+	}
+	// Cold: whatever switch was in progress is given up, what the stances last commanded is forgotten, and the
+	// initial mode is the one selected -- but its stance is not taken by itself (nothing moves unasked after a
+	// power loss, and a robot astride a kerb is not folded into a drive stance): where the joints already stand
+	// in it the mode is free, else it is held until a drive mode is selected.
+	{
+		RammsDrive::FSelectorHost Host(*this);
+		State->Switcher.Abandon(Host, TEXT("given up: power was lost in it"), ConfigOf(*this));
+	}
+	State->MotorCommands.Reset();
+	State->bFrozenSwitch = false;
+	State->bStancePending = false;
+	FName Wanted = InitialModeId;
+	if (Wanted.IsNone())
+	{
+		if (const IRammsDriveMode* First = AsMode(Modes[0]))
+		{
+			Wanted = First->GetDriveModeId();
+		}
+	}
+	int32 Index = IndexOf(Wanted);
+	if (Index == INDEX_NONE)
+	{
+		Index = 0;
+	}
+	ActivateMode(Index, nullptr, 0.0);
+	State->Switcher.Reset(Index);
+	LastTickTime = -1.0;
+	if (bApplyLinkageStance && !IsInStance(Index))
+	{
+		State->bStancePending = true;
+		if (IRammsDriveMode* Mode = ModeAt(Index))
+		{
+			Mode->HoldForStance(true);
+		}
+	}
+	UE_LOG(LogTemp, Log, TEXT("[DriveMode] '%s': power restored: %s selected, %s"), *GetNameSafe(GetOwner()), *ModeName(ModeAt(Index)),
+		State->bStancePending ? TEXT("the joints are not in its stance: select a drive mode to take it") : TEXT("the joints already in its stance"));
 }

@@ -6,7 +6,16 @@
 #include "Components/ActorComponent.h"
 #include "RammsMotorSpec.h"
 #include "RammsActuationBackend.h"
+#include "RammsControlTypes.h"
+#include "RammsRobotStop.h"
+#include "Templates/PimplPtr.h"
 #include "RammsRobotBaseComponent.generated.h"
+
+namespace RammsStop
+{
+	struct FBaseState;
+	struct FLeaveConditions;
+} // namespace RammsStop
 
 class USkeletalMeshComponent;
 
@@ -438,7 +447,115 @@ public:
 	 *  IRammsActuationBackend::GetTransformTime. (Plain C++.) */
 	double GetTransformTime() const;
 
+	// ========== The emergency stop and a simulated power loss ==========
+	//
+	// Two latches (RammsRobotStop.h). While either is set this component
+	// refuses every motor write, keeps the motors in their stop condition
+	// (through IRammsActuationBackend::SetMotorStops where the backend has
+	// it, every physics step; with its own calls where not), and tells the
+	// robot's controllers (IRammsStopParticipant). Remote tools fire them
+	// through the control surface's Safety group (safety.estop, safety.reset,
+	// safety.power_loss, safety.power_restore; safety.state and safety.status
+	// to read); the console has Ramms.Stop.EStop / Reset / PowerLoss /
+	// PowerRestore for every robot in the world.
+
+	/** The stops' assumptions that are not a motor's own (those are on its registry row). Not Blueprint-writable:
+	 *  authored on the robot, not set from a remote property. */
+	UPROPERTY(EditAnywhere, Category = "Robot|Stop")
+	FRammsStopSettings StopSettings;
+
+	/** The emergency stop: latched at once, from any source, never refused. Fired again it does nothing. */
+	UFUNCTION(BlueprintCallable, Category = "Robot|Stop")
+	void TriggerEmergencyStop();
+
+	/** Reset the emergency stop. False, with the reason in OutRefusal (and on the status line), while there is no
+	 *  power, a motion input is off centre, or the robot has not come to rest; nothing changes then. True: reset
+	 *  (or there was none set). The wheels' brakes stay closed until the robot is driven. */
+	UFUNCTION(BlueprintCallable, Category = "Robot|Stop")
+	bool ResetEmergencyStop(FString& OutRefusal);
+
+	/** A simulated power loss: no motor gives torque, every actuator's power-off brake closes, the controllers
+	 *  forget. Fired again it does nothing (but takes back a restore still pending). */
+	UFUNCTION(BlueprintCallable, Category = "Robot|Stop")
+	void SimulatePowerLoss();
+
+	/** Power back. Always accepted; it completes by itself on the first tick the motion inputs have been at centre
+	 *  and the robot is at rest (OutNote says what it waits for). The controllers then start cold, as at spawn,
+	 *  and move nothing; with the emergency stop also set the robot stays in it. */
+	UFUNCTION(BlueprintCallable, Category = "Robot|Stop")
+	bool RestorePower(FString& OutNote);
+
+	UFUNCTION(BlueprintPure, Category = "Robot|Stop")
+	ERammsStopState GetStopState() const;
+
+	/** Either latch is set: nothing may be commanded. */
+	UFUNCTION(BlueprintPure, Category = "Robot|Stop")
+	bool IsStopActive() const;
+
+	UFUNCTION(BlueprintPure, Category = "Robot|Stop")
+	bool IsEmergencyStopped() const;
+
+	UFUNCTION(BlueprintPure, Category = "Robot|Stop")
+	bool IsPowerLost() const;
+
+	UFUNCTION(BlueprintPure, Category = "Robot|Stop")
+	bool IsPowerRestorePending() const;
+
+	/** The wheels' stop brakes are closed: under either latch, and after a reset or a restore until a wheel is
+	 *  first driven. */
+	UFUNCTION(BlueprintPure, Category = "Robot|Stop")
+	bool AreStopBrakesClosed() const;
+
+	/** The stops' status line (what safety.status reads) and how much it needs the reader. */
+	UFUNCTION(BlueprintPure, Category = "Robot|Stop")
+	FString GetStopStatus(ERammsControlTextSeverity& OutSeverity) const;
+
+	DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FOnRammsStopStateChanged, URammsRobotBaseComponent*, Base, ERammsStopState, Now, ERammsStopState, Before);
+	/** Whenever GetStopState changes. */
+	UPROPERTY(BlueprintAssignable, Category = "Robot|Stop")
+	FOnRammsStopStateChanged OnStopStateChanged;
+
+	/** The robot base that governs Component: its own actor's, else the nearest up the actors that carry it as a
+	 *  child actor. (Plain C++.) */
+	static URammsRobotBaseComponent* FindGoverningBase(const UActorComponent* Component);
+
+	/** Why a stop cannot be left now (empty: it can): what a reset is refused for and a pending restore waits
+	 *  for. bForReset: also that there is no power. (Plain C++.) */
+	FString WhyStopCannotBeLeft(bool bForReset) const;
+
 private:
+	/** The backend for a write by a controller: null while a stop is latched, so that a mutator added later is
+	 *  gated by construction. The stop's own code uses Backend_. */
+	IRammsActuationBackend* WriteBackend() const;
+
+	/** The stops' state (the latches, the rest watch, what was last sent to the backend). */
+	TPimplPtr<RammsStop::FBaseState> StopState;
+	/** The value last told to each motor (PushCommand), the robot's sense: where an emergency stop holds a
+	 *  position actuator that has no profile. */
+	TMap<FName, float> LastPushed;
+	/** The wheel brakes controllers have engaged (SetMotorBrake): their own requests, apart from the stop's. */
+	TSet<FName> ControllerBrakes;
+
+	void ApplyEmergencyStop();
+	void ApplyPowerLoss();
+	void LeaveStopWarm();
+	void LeaveStopCold();
+	/** The tick while a latch is set: the rest watch, the stop sent again, a pending restore. */
+	void StepStop();
+	void SampleRest();
+	/** What leaving a stop waits for, as it stands now. */
+	void FillLeaveConditions(RammsStop::FLeaveConditions& Out) const;
+	/** After a reset or restore the wheels' stop brakes stay closed until a wheel is driven: this lifts them. */
+	void LiftStopBrakes();
+	/** A wheel motor is being given motor torque: the lingering stop brakes go. */
+	void NoteWheelDriven(FName MotorId);
+	void NotifyStopState(ERammsStopState Before);
+	void SetStopNote(const FString& Note, bool bRefusal);
+	/** The robot's stop participants, in their order. */
+	void GatherStopParticipants(TArray<UObject*>& Out) const;
+	/** A simulation reset seen while a stop is latched or its brakes linger (the physics clock ran backwards). */
+	void ClearStopsForSimulationReset();
+
 	/** Load MotorTable into Motors once (idempotent; safe from any accessor, so
 	 *  callers that arrive before BeginPlay still see the configured specs). */
 	void LoadMotorRegistry() const;

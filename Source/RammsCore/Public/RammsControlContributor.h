@@ -94,4 +94,13 @@ public:
 	 * SetContributionSuspended, not before.
 	 */
 	virtual bool CanSuspendContribution() const { return false; }
+
+	/**
+	 * While the robot's emergency stop or a simulated power loss is latched
+	 * (URammsRobotBaseComponent::IsStopActive) the control surface refuses
+	 * every control but its own Safety group. True: Id may be set, triggered
+	 * and released all the same: a control that moves nothing of the robot
+	 * (a camera, a debug view, the simulation's own controls).
+	 */
+	virtual bool AllowsControlWhileStopped(FName Id) const { return false; }
 };

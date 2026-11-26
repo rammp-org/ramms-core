@@ -11,6 +11,7 @@
 #include "RammsMotionProfile.h"
 #include "Templates/PimplPtr.h"
 
+#include "RammsRobotStop.h"
 #include "RammsCurbNegotiationController.generated.h"
 
 class URammsRobotBaseComponent;
@@ -323,7 +324,7 @@ namespace RammsCurb
  * lift-drive base, planned before anything moves (see the design notes above).
  */
 UCLASS(ClassGroup = (Ramms), meta = (BlueprintSpawnableComponent))
-class RAMMSCORE_API URammsCurbNegotiationController : public UActorComponent, public IRammsControlContributor, public IRammsDriveMode, public IRammsHUDPanelProvider
+class RAMMSCORE_API URammsCurbNegotiationController : public UActorComponent, public IRammsControlContributor, public IRammsDriveMode, public IRammsHUDPanelProvider, public IRammsStopParticipant
 {
 	GENERATED_BODY()
 
@@ -643,6 +644,26 @@ public:
 	virtual void  GetClaimedMotorIds(TArray<FName>& OutIds) const override;
 	virtual int32 GetControlOrder() const override { return 5; }
 
+	// --- IRammsStopParticipant: the robot's emergency stop and power loss (RammsRobotStop.h) ---
+	//
+	// A crossing under way when the robot is stopped ends there (Aborted) and
+	// is never taken up again by itself: after the reset this mode holds its
+	// wheels where they stand; after a power loss the controller is idle, as
+	// at spawn, with its switches as authored, and a crossing must be asked
+	// for again. No crossing starts while the robot is stopped.
+	virtual void  OnRobotStopped(ERammsStopCause Cause) override;
+	virtual void  OnRobotPowerRestored() override;
+	virtual void  OnRobotStopCleared() override;
+	virtual int32 GetStopOrder() const override { return -10; }
+	/** The debug view's controls move nothing of the robot: usable while it is stopped. */
+	virtual bool AllowsControlWhileStopped(FName Id) const override;
+
+private:
+	/** curb.assist and the crossing preferences as authored (copied at BeginPlay): what a power loss returns them to. */
+	FRammsCurbAssist	  AuthoredAssist;
+	FRammsCurbPreferences AuthoredPreferences;
+
+public:
 	/** Control Ids this contributes. */
 	static FName NegotiateControlId() { return FName(TEXT("curb.negotiate")); }
 	static FName AbortControlId() { return FName(TEXT("curb.abort")); }

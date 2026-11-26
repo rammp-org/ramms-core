@@ -6,6 +6,10 @@
 #include "RammsActuationBackend.h"
 #include "RammsActuationBackendRegistry.h"
 #include "RammsChaosActuationBackend.h"
+#include "RammsDriveModeSelector.h"
+#include "RammsRobotControlSurfaceComponent.h"
+#include "Stop/RammsStopLatch.h"
+#include "Components/ChildActorComponent.h"
 #include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
 #include "UObject/UObjectIterator.h"
@@ -19,7 +23,38 @@ namespace
 		ECVF_Default);
 } // namespace
 
+namespace RammsStop
+{
+	/** The robot base's stops: the latches, the rest watch, and what the backend was last told. */
+	struct FBaseState
+	{
+		FLatch		 Latch;
+		FRestWatch	 Rest;
+		FJointTravel Travel;
+		/** The backend keeps the stop itself (IRammsActuationBackend::SetMotorStops); false: the base carries it
+		 *  out with the calls it has. */
+		bool bBackendStops = false;
+		/** After a reset or restore: the wheels' stop brakes still closed, until a wheel is driven. */
+		bool bBrakesLinger = false;
+		/** Without bBackendStops: the wheel brakes the stop closed (the backend has one brake a wheel, shared
+		 *  with the controllers' own requests). */
+		TSet<FName> StopBrakes;
+		/** What the backend was last sent; sent again every tick while a latch is set. */
+		FRammsStopRequest Request;
+		double			  LastClock = -1.0;
+		/** A note for the status line (a refusal, "reset", "power restored") and until when (real time). */
+		FString Note;
+		bool	bNoteIsRefusal = false;
+		double	NoteUntil = 0.0;
+		/** What a pending restore waits for. */
+		FString Waiting;
+
+		bool NeedsStep() const { return Latch.IsActive() || bBrakesLinger; }
+	};
+} // namespace RammsStop
+
 URammsRobotBaseComponent::URammsRobotBaseComponent()
+	: StopState(MakePimpl<RammsStop::FBaseState>())
 {
 	// Ticks only to close the velocity loop; see SetMotorVelocityCommand.
 	// PrePhysics, so the torque it writes is applied in the same step as the
@@ -71,6 +106,14 @@ void URammsRobotBaseComponent::BeginPlay()
 void URammsRobotBaseComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
 	ClearAllMotorTorqueLimits();
+	if (Backend_ && StopState->bBackendStops && StopState->NeedsStep())
+	{
+		// Lifted in the model before the backend goes: a stop left standing would outlive the robot.
+		Backend_->SetMotorStops(FRammsStopRequest());
+	}
+	*StopState = RammsStop::FBaseState();
+	LastPushed.Reset();
+	ControllerBrakes.Reset();
 	delete Backend_;
 	Backend_ = nullptr;
 	bBackendResolved = false;
@@ -227,6 +270,10 @@ double URammsRobotBaseComponent::GetTransformTime() const
 
 bool URammsRobotBaseComponent::ReleaseMotor(FName MotorId)
 {
+	if (IsStopActive())
+	{
+		return false;
+	}
 	// Letting go means letting go: a loop still driving this motor would put
 	// it straight back under command on the next tick.
 	EnsureBackend();
@@ -250,6 +297,21 @@ bool URammsRobotBaseComponent::SetMotorBrake(FName MotorId, bool bEngaged)
 	{
 		// A braked wheel is not also driven at a speed.
 		DropVelocityDrive(MotorId);
+	}
+	// The controllers' own request on this brake, apart from a stop's: it passes while a stop is latched (a
+	// controller's abort keeps its books true), and neither opens what the stop closed.
+	if (bEngaged)
+	{
+		ControllerBrakes.Add(MotorId);
+	}
+	else
+	{
+		ControllerBrakes.Remove(MotorId);
+		if (StopState->StopBrakes.Contains(MotorId))
+		{
+			// (A backend with one brake a wheel: the stop's request keeps it closed.)
+			return Backend_ && Backend_->HasMotorBrake(MotorId);
+		}
 	}
 	return Backend_ && Backend_->SetMotorBrake(MotorId, bEngaged);
 }
@@ -276,6 +338,14 @@ void URammsRobotBaseComponent::SetMotorVelocityCommand(FName MotorId, float Radi
 				*GetNameSafe(GetOwner()), *MotorId.ToString());
 		}
 		return;
+	}
+	if (IsStopActive())
+	{
+		return;
+	}
+	if (RadiansPerSecond != 0.0f)
+	{
+		NoteWheelDriven(MotorId);
 	}
 	// (A caller's own loop on it ends: the base's takes the motor.)
 	VelocityServos.Remove(MotorId);
@@ -325,9 +395,13 @@ bool URammsRobotBaseComponent::SetMotorVelocityServo(FName MotorId, float Radian
 	const FRammsVelocityServoExtras& Extras)
 {
 	EnsureBackend();
-	if (!Backend_ || MotorId.IsNone() || GetMotorType(MotorId) != ERammsActuatorType::Torque)
+	if (!Backend_ || MotorId.IsNone() || GetMotorType(MotorId) != ERammsActuatorType::Torque || IsStopActive())
 	{
 		return false;
+	}
+	if (RadiansPerSecond != 0.0f || Extras.FeedForwardTorque != 0.0f || (Extras.bSetIntegral && Extras.Integral != 0.0f))
+	{
+		NoteWheelDriven(MotorId);
 	}
 	// The robot's sense to the joint's: every signed quantity turned with the
 	// motor's Direction, the range's ends trading places with it.
@@ -389,8 +463,16 @@ bool URammsRobotBaseComponent::GetGroundSupport(TConstArrayView<FName> WheelMoto
 
 void URammsRobotBaseComponent::SetMotorVelocityFeedForward(FName MotorId, float TorqueNm)
 {
+	if (IsStopActive())
+	{
+		return;
+	}
 	if (FVelocityDrive* Drive = VelocityDrives.Find(MotorId))
 	{
+		if (TorqueNm != 0.0f)
+		{
+			NoteWheelDriven(MotorId);
+		}
 		Drive->FeedForward = TorqueNm;
 	}
 }
@@ -403,6 +485,10 @@ bool URammsRobotBaseComponent::CanFollowMotorLeg(FName MotorId) const
 
 void URammsRobotBaseComponent::SetMotorVelocityLegFollow(FName MotorId, float RollRadiusCm)
 {
+	if (IsStopActive())
+	{
+		return;
+	}
 	if (FVelocityDrive* Drive = VelocityDrives.Find(MotorId))
 	{
 		Drive->bFollowLeg = true;
@@ -438,7 +524,7 @@ void URammsRobotBaseComponent::StepVelocityDrives(float DeltaTime)
 		return;
 	}
 	EnsureBackend();
-	if (!Backend_)
+	if (!WriteBackend())
 	{
 		return;
 	}
@@ -536,6 +622,15 @@ void URammsRobotBaseComponent::TickComponent(float DeltaTime, ELevelTick TickTyp
 	FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+	if (StopState->NeedsStep())
+	{
+		// A stop latched (or its brakes still closed): no loop, no profile, no offset is stepped; the stop is kept.
+		StepStop();
+		if (IsStopActive())
+		{
+			return;
+		}
+	}
 	// First: a profile stepped here below starts from this frame's command.
 	FlushCommandOffsets();
 	StepPositionProfiles(DeltaTime);
@@ -549,7 +644,7 @@ void URammsRobotBaseComponent::StepPositionProfiles(float DeltaTime)
 		return;
 	}
 	EnsureBackend();
-	if (!Backend_)
+	if (!WriteBackend())
 	{
 		return;
 	}
@@ -684,7 +779,7 @@ float URammsRobotBaseComponent::DirectionOf(FName MotorId) const
 void URammsRobotBaseComponent::SetMotorCommand(FName MotorId, float Value)
 {
 	EnsureBackend();
-	if (!Backend_)
+	if (!WriteBackend())
 	{
 		return;
 	}
@@ -710,6 +805,10 @@ void URammsRobotBaseComponent::SetMotorCommand(FName MotorId, float Value)
 	{
 		Value = FMath::Clamp(Value, static_cast<float>(Spec->ControlRange.X),
 			static_cast<float>(Spec->ControlRange.Y));
+	}
+	if (Value != 0.0f && (!Spec || Spec->Type != ERammsActuatorType::Position))
+	{
+		NoteWheelDriven(MotorId);
 	}
 	LastCommands.Add(MotorId, Value);
 	if (FCommandOffset* Layered = CommandOffsets.Find(MotorId))
@@ -745,6 +844,11 @@ bool URammsRobotBaseComponent::IsPastOwnTick() const
 
 void URammsRobotBaseComponent::PushCommand(FName MotorId, const FRammsMotorSpec* Spec, float Value)
 {
+	if (!WriteBackend())
+	{
+		return;
+	}
+	LastPushed.Add(MotorId, Value);
 	// A profiled position servo is eased to the value from where it stands;
 	// the first command to it holds the joint where it is, so nothing jumps.
 	// The backend eases it every physics step where it can, else
@@ -801,7 +905,7 @@ float URammsRobotBaseComponent::ClampToControlRange(const FRammsMotorSpec* Spec,
 
 bool URammsRobotBaseComponent::ClaimCommandOffsetLayer(const UObject* Layer, TConstArrayView<FName> MotorIds)
 {
-	if (!Layer)
+	if (!Layer || IsStopActive())
 	{
 		return false;
 	}
@@ -844,6 +948,21 @@ void URammsRobotBaseComponent::ReleaseCommandOffsetLayer(const UObject* Layer)
 {
 	if (Layer && CommandOffsetLayer.Get() == Layer)
 	{
+		if (IsStopActive())
+		{
+			// Given up while a stop is latched: no motor is told anything, so each offset becomes part of its
+			// motor's baseline (the motor stays where the stop holds it) and the layer goes.
+			for (const TPair<FName, FCommandOffset>& Pair : CommandOffsets)
+			{
+				if (float* Baseline = LastCommands.Find(Pair.Key))
+				{
+					*Baseline = Pair.Value.Effective;
+				}
+			}
+			CommandOffsets.Reset();
+			CommandOffsetLayer.Reset();
+			return;
+		}
 		DropCommandOffsetLayer();
 	}
 }
@@ -878,7 +997,7 @@ void URammsRobotBaseComponent::DropCommandOffsetLayer()
 bool URammsRobotBaseComponent::SetMotorCommandOffset(FName MotorId, float Offset, const UObject* Layer)
 {
 	FCommandOffset* Layered = (Layer && CommandOffsetLayer.Get() == Layer) ? CommandOffsets.Find(MotorId) : nullptr;
-	if (!Layered || !FMath::IsFinite(Offset))
+	if (!Layered || !FMath::IsFinite(Offset) || IsStopActive())
 	{
 		return false;
 	}
@@ -895,7 +1014,7 @@ bool URammsRobotBaseComponent::RebaseMotorCommand(FName MotorId, float NewBaseli
 {
 	FCommandOffset* Layered = (Layer && CommandOffsetLayer.Get() == Layer) ? CommandOffsets.Find(MotorId) : nullptr;
 	float*			Baseline = LastCommands.Find(MotorId);
-	if (!Layered || !Baseline || !FMath::IsFinite(NewBaseline))
+	if (!Layered || !Baseline || !FMath::IsFinite(NewBaseline) || IsStopActive())
 	{
 		return false;
 	}
@@ -1020,6 +1139,10 @@ bool URammsRobotBaseComponent::SetMotorTorqueLimit(FName MotorId, float MinNm, f
 	{
 		ClearMotorTorqueLimit(MotorId);
 		return true;
+	}
+	if (IsStopActive())
+	{
+		return false;
 	}
 	// The robot's sense to the joint's: a reversed motor's range is mirrored.
 	const bool	Reversed = DirectionOf(MotorId) < 0.0f;
@@ -1196,5 +1319,888 @@ namespace
 			{
 				UE_LOG(LogTemp, Display, TEXT("Ramms.Motor.Effort: no robot playing in this world"));
 			}
+		}));
+} // namespace
+
+// --- the emergency stop and a simulated power loss ------------------------------------------
+
+namespace
+{
+	bool IsWheelMotor(const FRammsMotorSpec& Spec)
+	{
+		return Spec.Type != ERammsActuatorType::Position;
+	}
+
+	float JointSign(const FRammsMotorSpec& Spec)
+	{
+		return Spec.Direction < 0.0f ? -1.0f : 1.0f;
+	}
+
+	enum class EStopRequestKind : uint8
+	{
+		/** Wheels off and braked; position actuators held; the rest of the robot held. */
+		EmergencyStop,
+		/** Everything off and braked. */
+		PowerLoss,
+		/** Nothing stopped; the wheels' brakes left closed (and, where Commands has a motor, the command it begins with). */
+		Linger
+	};
+
+	/** A wheel's stop entry. */
+	FRammsMotorStop WheelStop(const FRammsMotorSpec& Spec, ERammsMotorStop Stop)
+	{
+		FRammsMotorStop Entry;
+		Entry.MotorId = Spec.Id;
+		Entry.Stop = Stop;
+		Entry.bBrake = Spec.bHasPowerLossBrake;
+		Entry.BrakeTorque = Spec.EStopBrakeTorque > 0.0f ? Spec.EStopBrakeTorque : 0.0f;
+		return Entry;
+	}
+
+	/** The robot's stop of a kind. Commands: per position motor, in the joint's sense, where an emergency stop
+	 *  pins it or what it begins with as the stop lifts. */
+	FRammsStopRequest MakeStopRequest(EStopRequestKind Kind, const TArray<FRammsMotorSpec>& Specs, const FRammsStopSettings& Settings, const TMap<FName, float>* Commands)
+	{
+		FRammsStopRequest Request;
+		for (const FRammsMotorSpec& Spec : Specs)
+		{
+			if (IsWheelMotor(Spec))
+			{
+				if (Kind != EStopRequestKind::Linger || Spec.bHasPowerLossBrake)
+				{
+					Request.Motors.Add(WheelStop(Spec, Kind == EStopRequestKind::Linger ? ERammsMotorStop::None : ERammsMotorStop::Off));
+				}
+				continue;
+			}
+			const float*	Command = Commands ? Commands->Find(Spec.Id) : nullptr;
+			FRammsMotorStop Entry;
+			Entry.MotorId = Spec.Id;
+			Entry.Command = Command ? *Command : NAN;
+			switch (Kind)
+			{
+				case EStopRequestKind::EmergencyStop:
+					Entry.Stop = ERammsMotorStop::Hold;
+					break;
+				case EStopRequestKind::PowerLoss:
+					Entry.Stop = ERammsMotorStop::Off;
+					Entry.bBrake = Spec.bHasPowerLossBrake;
+					Entry.BrakeTorque = Spec.BrakeTorque > 0.0f ? Spec.BrakeTorque
+																: (Settings.UnratedActuatorBrakeTorque > 0.0f ? Settings.UnratedActuatorBrakeTorque : FRammsMotorStop::NoSlip);
+					Entry.Command = NAN;
+					break;
+				default:
+					if (!Command)
+					{
+						continue;
+					}
+					break;
+			}
+			Request.Motors.Add(Entry);
+		}
+		if (Kind == EStopRequestKind::EmergencyStop)
+		{
+			Request.Others.Stop = ERammsMotorStop::Hold;
+		}
+		else if (Kind == EStopRequestKind::PowerLoss)
+		{
+			Request.Others.Stop = ERammsMotorStop::Off;
+			Request.Others.bBrake = true;
+			Request.Others.BrakeTorque = FRammsMotorStop::NoSlip;
+			Request.OthersWithoutBrake = Settings.ActuatorsWithoutPowerLossBrake;
+		}
+		return Request;
+	}
+} // namespace
+
+IRammsActuationBackend* URammsRobotBaseComponent::WriteBackend() const
+{
+	return StopState->Latch.IsActive() ? nullptr : Backend_;
+}
+
+ERammsStopState URammsRobotBaseComponent::GetStopState() const
+{
+	return StopState->Latch.State();
+}
+
+bool URammsRobotBaseComponent::IsStopActive() const
+{
+	return StopState->Latch.IsActive();
+}
+
+bool URammsRobotBaseComponent::IsEmergencyStopped() const
+{
+	return StopState->Latch.bEStop;
+}
+
+bool URammsRobotBaseComponent::IsPowerLost() const
+{
+	return StopState->Latch.bPowerLost;
+}
+
+bool URammsRobotBaseComponent::IsPowerRestorePending() const
+{
+	return StopState->Latch.bPowerLost && StopState->Latch.bRestoreAsked;
+}
+
+bool URammsRobotBaseComponent::AreStopBrakesClosed() const
+{
+	return StopState->Latch.IsActive() || StopState->bBrakesLinger;
+}
+
+URammsRobotBaseComponent* URammsRobotBaseComponent::FindGoverningBase(const UActorComponent* Component)
+{
+	const AActor* Actor = Component ? Component->GetOwner() : nullptr;
+	for (int32 Depth = 0; Actor != nullptr && Depth <= URammsRobotControlSurfaceComponent::MaxChildActorGatherDepth; ++Depth)
+	{
+		if (URammsRobotBaseComponent* Base = Actor->FindComponentByClass<URammsRobotBaseComponent>())
+		{
+			return Base;
+		}
+		Actor = Actor->GetParentActor();
+	}
+	return nullptr;
+}
+
+void URammsRobotBaseComponent::GatherStopParticipants(TArray<UObject*>& Out) const
+{
+	Out.Reset();
+	TSet<const AActor*> Visited;
+	const auto			Gather = [&Out, &Visited](const auto& Self, const AActor* Actor, int32 Depth) -> void {
+		 if (!Actor || Visited.Contains(Actor))
+		 {
+			 return;
+		 }
+		 Visited.Add(Actor);
+		 TArray<UActorComponent*> Own;
+		 Actor->GetComponents(Own);
+		 for (UActorComponent* Component : Own)
+		 {
+			 if (Component && Component->GetClass()->ImplementsInterface(URammsStopParticipant::StaticClass()))
+			 {
+				 Out.Add(Component);
+			 }
+		 }
+		 if (Depth >= URammsRobotControlSurfaceComponent::MaxChildActorGatherDepth)
+		 {
+			 return;
+		 }
+		 // The actors it carries: as child actors, and attached under it (a robot's articulation is an actor of
+		 // its own, with the arm's controller on it). One with its own robot base is its own robot, with its own
+		 // stops.
+		 TArray<AActor*> Carried;
+		 Actor->GetAttachedActors(Carried, /*bResetArray=*/true, /*bRecursivelyIncludeAttachedActors=*/false);
+		 for (UActorComponent* Component : Own)
+		 {
+			 const UChildActorComponent* AsChild = Cast<UChildActorComponent>(Component);
+			 if (AActor* Child = AsChild ? AsChild->GetChildActor() : nullptr)
+			 {
+				 Carried.AddUnique(Child);
+			 }
+		 }
+		 for (const AActor* Child : Carried)
+		 {
+			 if (Child && !Child->FindComponentByClass<URammsRobotBaseComponent>())
+			 {
+				 Self(Self, Child, Depth + 1);
+			 }
+		 }
+	};
+	Gather(Gather, GetOwner(), 0);
+	Out.StableSort([](const UObject& A, const UObject& B) {
+		return Cast<IRammsStopParticipant>(&A)->GetStopOrder() < Cast<IRammsStopParticipant>(&B)->GetStopOrder();
+	});
+}
+
+void URammsRobotBaseComponent::SetStopNote(const FString& Note, bool bRefusal)
+{
+	StopState->Note = Note;
+	StopState->bNoteIsRefusal = bRefusal;
+	StopState->NoteUntil = FPlatformTime::Seconds() + StopSettings.StatusNoteSeconds;
+}
+
+void URammsRobotBaseComponent::NotifyStopState(ERammsStopState Before)
+{
+	const ERammsStopState Now = StopState->Latch.State();
+	if (Now != Before)
+	{
+		UE_LOG(LogTemp, Log, TEXT("RammsRobotBaseComponent on '%s': stop state %s -> %s"), *GetNameSafe(GetOwner()), *UEnum::GetValueAsString(Before), *UEnum::GetValueAsString(Now));
+		OnStopStateChanged.Broadcast(this, Now, Before);
+	}
+}
+
+void URammsRobotBaseComponent::TriggerEmergencyStop()
+{
+	const ERammsStopState	 Before = StopState->Latch.State();
+	const bool				 bWasSet = StopState->Latch.bEStop;
+	const RammsStop::EAction Action = StopState->Latch.TriggerEStop();
+	if (bWasSet)
+	{
+		return; // fired twice: once
+	}
+	if (Action == RammsStop::EAction::ApplyEStop)
+	{
+		ApplyEmergencyStop();
+	}
+	else
+	{
+		// With no power the motors are already off and braked: the controllers are told of the new latch only.
+		TArray<UObject*> Participants;
+		GatherStopParticipants(Participants);
+		for (UObject* Participant : Participants)
+		{
+			Cast<IRammsStopParticipant>(Participant)->OnRobotStopped(ERammsStopCause::EmergencyStop);
+		}
+	}
+	NotifyStopState(Before);
+}
+
+void URammsRobotBaseComponent::SimulatePowerLoss()
+{
+	const ERammsStopState	 Before = StopState->Latch.State();
+	const RammsStop::EAction Action = StopState->Latch.LosePower();
+	if (Action == RammsStop::EAction::ApplyPowerLoss)
+	{
+		ApplyPowerLoss();
+	}
+	NotifyStopState(Before);
+}
+
+void URammsRobotBaseComponent::FillLeaveConditions(RammsStop::FLeaveConditions& Conditions) const
+{
+	if (const URammsRobotControlSurfaceComponent* Surface = URammsRobotControlSurfaceComponent::FindGoverningSurface(this))
+	{
+		Conditions.bInputsCentred = Surface->AreMotionInputsQuiet(StopSettings.ResetQuietSeconds, &Conditions.InputHeld);
+	}
+	if (Conditions.bInputsCentred)
+	{
+		TArray<UObject*> Participants;
+		GatherStopParticipants(Participants);
+		for (UObject* Participant : Participants)
+		{
+			FString Why;
+			if (Cast<IRammsStopParticipant>(Participant)->IsStopClearBlocked(Why))
+			{
+				Conditions.bInputsCentred = false;
+				Conditions.InputHeld = Why;
+				break;
+			}
+		}
+	}
+	const RammsStop::FRestWatch& Rest = StopState->Rest;
+	Conditions.bAtRest = Rest.IsAtRest(StopSettings);
+	Conditions.bSlipWaived = Rest.IsSlipping(StopSettings);
+	if (Rest.SpeedCmS > StopSettings.ResetRestSpeedCmS)
+	{
+		Conditions.Moving = FString::Printf(TEXT("%.0f cm/s"), Rest.SpeedCmS);
+	}
+	else if (Rest.YawRateDegS > StopSettings.ResetRestYawDegS)
+	{
+		Conditions.Moving = FString::Printf(TEXT("turning %.0f deg/s"), Rest.YawRateDegS);
+	}
+	else if (Rest.JointRate > StopSettings.ResetRestJointRate)
+	{
+		Conditions.Moving = TEXT("an actuator is still moving");
+	}
+	else
+	{
+		Conditions.Moving = TEXT("coming to rest");
+	}
+}
+
+FString URammsRobotBaseComponent::WhyStopCannotBeLeft(bool bForReset) const
+{
+	RammsStop::FLeaveConditions Conditions;
+	FillLeaveConditions(Conditions);
+	return RammsStop::WhyNotLeave(StopState->Latch, Conditions, bForReset);
+}
+
+bool URammsRobotBaseComponent::ResetEmergencyStop(FString& OutRefusal)
+{
+	OutRefusal.Reset();
+	if (!StopState->Latch.IsActive())
+	{
+		return true; // none set
+	}
+	RammsStop::FLeaveConditions Conditions;
+	FillLeaveConditions(Conditions);
+	const ERammsStopState Before = StopState->Latch.State();
+	FString				  Why;
+	if (StopState->Latch.Reset(Conditions, Why) != RammsStop::EAction::LeaveWarm)
+	{
+		OutRefusal = FString::Printf(TEXT("Not reset: %s"), *Why);
+		SetStopNote(OutRefusal, /*bRefusal=*/true);
+		return false;
+	}
+	LeaveStopWarm();
+	SetStopNote(TEXT("Emergency stop reset. Brakes stay closed until you drive."), /*bRefusal=*/false);
+	NotifyStopState(Before);
+	return true;
+}
+
+bool URammsRobotBaseComponent::RestorePower(FString& OutNote)
+{
+	OutNote.Reset();
+	if (!StopState->Latch.bPowerLost)
+	{
+		return true; // power is on
+	}
+	StopState->Latch.AskRestore();
+	// (It completes in this component's tick: the rest watch and the inputs are judged there.)
+	const FString Why = WhyStopCannotBeLeft(/*bForReset=*/false);
+	OutNote = Why.IsEmpty() ? FString(TEXT("Power is coming back.")) : FString::Printf(TEXT("Power comes back once it can: %s"), *Why);
+	StopState->Waiting = Why;
+	return true;
+}
+
+void URammsRobotBaseComponent::ApplyEmergencyStop()
+{
+	EnsureBackend();
+	LoadMotorRegistry();
+	RammsStop::FBaseState& S = *StopState;
+	S.Rest.Reset(0.0);
+	S.Travel.Reset();
+	S.Note.Reset();
+	// The loops and the load caps go; no motor is told anything by this component from here.
+	VelocityDrives.Reset();
+	VelocityServos.Reset();
+	ClearAllMotorTorqueLimits();
+	if (Backend_)
+	{
+		const TArray<FRammsMotorSpec> Specs = GetMotorSpecs();
+		// Where each position actuator is held: a profile this component eases, at its setpoint (no lead); one the
+		// backend eases, where the backend freezes it; an unprofiled one at the value it was last told.
+		TMap<FName, float> Pins;
+		for (const FRammsMotorSpec& Spec : Specs)
+		{
+			if (IsWheelMotor(Spec))
+			{
+				continue;
+			}
+			if (const FPositionProfile* Profile = PositionProfiles.Find(Spec.Id))
+			{
+				if (!Profile->bInBackend)
+				{
+					Pins.Add(Spec.Id, static_cast<float>(Profile->Setpoint) * JointSign(Spec));
+				}
+			}
+			else if (const float* Pushed = LastPushed.Find(Spec.Id))
+			{
+				Pins.Add(Spec.Id, *Pushed * JointSign(Spec));
+			}
+		}
+		S.Request = MakeStopRequest(EStopRequestKind::EmergencyStop, Specs, StopSettings, &Pins);
+		TArray<float> HeldAt;
+		S.bBackendStops = Backend_->SetMotorStops(S.Request, &HeldAt);
+		// The books: every position actuator's command is what it is held at, so that whoever commands it next
+		// begins there. A motor under the offset layer keeps its offset's plane: frozen, not dropped.
+		for (int32 i = 0; i < S.Request.Motors.Num(); ++i)
+		{
+			const FRammsMotorStop& Entry = S.Request.Motors[i];
+			const FRammsMotorSpec* Spec = Motors.Find(Entry.MotorId);
+			if (!Spec || Entry.Stop != ERammsMotorStop::Hold)
+			{
+				continue;
+			}
+			float Held = 0.0f;
+			if (HeldAt.IsValidIndex(i) && FMath::IsFinite(HeldAt[i]))
+			{
+				Held = HeldAt[i] * JointSign(*Spec);
+			}
+			else if (FMath::IsFinite(Entry.Command))
+			{
+				Held = Entry.Command * JointSign(*Spec);
+			}
+			else
+			{
+				continue; // never commanded: it stays where its actuator holds it
+			}
+			if (FPositionProfile* Profile = PositionProfiles.Find(Entry.MotorId))
+			{
+				Profile->Target = Profile->Setpoint = Held;
+				Profile->Rate = 0.0;
+			}
+			LastPushed.Add(Entry.MotorId, Held);
+			float* Baseline = LastCommands.Find(Entry.MotorId);
+			if (FCommandOffset* Layered = CommandOffsets.Find(Entry.MotorId))
+			{
+				if (Baseline)
+				{
+					Layered->Effective = Held;
+					*Baseline = ClampToControlRange(Spec, Held - Layered->Offset);
+					Layered->Offset = Held - *Baseline;
+				}
+				Layered->bDirty = false;
+				Layered->bToldLate = false;
+			}
+			else if (Baseline)
+			{
+				*Baseline = Held;
+			}
+		}
+		if (!S.bBackendStops)
+		{
+			// A backend without stops of its own: the wheels' loops ended, their motors at nothing and their brakes
+			// closed; a servo eased here told its setpoint once more. The rest keep the commands they have.
+			for (const FRammsMotorSpec& Spec : Specs)
+			{
+				if (IsWheelMotor(Spec))
+				{
+					Backend_->ClearVelocityDrive(Spec.Id);
+					Backend_->SetCommand(Spec.Id, 0.0f);
+					if (Spec.bHasPowerLossBrake && Backend_->SetMotorBrake(Spec.Id, true))
+					{
+						S.StopBrakes.Add(Spec.Id);
+					}
+				}
+				else if (const FPositionProfile* Profile = PositionProfiles.Find(Spec.Id))
+				{
+					if (!Profile->bInBackend)
+					{
+						Backend_->SetCommand(Spec.Id, static_cast<float>(Profile->Setpoint) * JointSign(Spec));
+					}
+				}
+			}
+		}
+	}
+	TArray<UObject*> Participants;
+	GatherStopParticipants(Participants);
+	for (UObject* Participant : Participants)
+	{
+		Cast<IRammsStopParticipant>(Participant)->OnRobotStopped(ERammsStopCause::EmergencyStop);
+	}
+}
+
+void URammsRobotBaseComponent::ApplyPowerLoss()
+{
+	EnsureBackend();
+	LoadMotorRegistry();
+	RammsStop::FBaseState& S = *StopState;
+	if (!S.Latch.bEStop)
+	{
+		S.Rest.Reset(0.0);
+		S.Travel.Reset();
+	}
+	S.Note.Reset();
+	VelocityDrives.Reset();
+	VelocityServos.Reset();
+	ClearAllMotorTorqueLimits();
+	if (Backend_)
+	{
+		const TArray<FRammsMotorSpec> Specs = GetMotorSpecs();
+		S.Request = MakeStopRequest(EStopRequestKind::PowerLoss, Specs, StopSettings, nullptr);
+		S.bBackendStops = Backend_->SetMotorStops(S.Request);
+		if (!S.bBackendStops)
+		{
+			// A backend without stops of its own: a wheel as at an emergency stop; a braked servo commanded where
+			// it reads (its drive is its brake there); one without a brake let go.
+			for (const FRammsMotorSpec& Spec : Specs)
+			{
+				if (IsWheelMotor(Spec))
+				{
+					Backend_->ClearVelocityDrive(Spec.Id);
+					Backend_->SetCommand(Spec.Id, 0.0f);
+					if (Spec.bHasPowerLossBrake && Backend_->SetMotorBrake(Spec.Id, true))
+					{
+						S.StopBrakes.Add(Spec.Id);
+					}
+				}
+				else if (Spec.bHasPowerLossBrake)
+				{
+					Backend_->ClearPositionProfile(Spec.Id);
+					Backend_->SetCommand(Spec.Id, Backend_->GetValue(Spec.Id));
+				}
+				else
+				{
+					Backend_->ClearPositionProfile(Spec.Id);
+					Backend_->ReleaseMotor(Spec.Id);
+				}
+			}
+		}
+		// The controllers are about to forget the brakes they closed: their requests go (the stop's stay).
+		for (const FName& MotorId : ControllerBrakes)
+		{
+			if (!S.StopBrakes.Contains(MotorId))
+			{
+				Backend_->SetMotorBrake(MotorId, false);
+			}
+		}
+		for (const TPair<FName, FPositionProfile>& Pair : PositionProfiles)
+		{
+			if (Pair.Value.bInBackend)
+			{
+				Backend_->ClearPositionProfile(Pair.Key);
+			}
+		}
+	}
+	// ...and this component forgets every command, without telling a motor.
+	ControllerBrakes.Reset();
+	PositionProfiles.Reset();
+	LastCommands.Reset();
+	LastPushed.Reset();
+	CommandOffsets.Reset();
+	CommandOffsetLayer.Reset();
+	TArray<UObject*> Participants;
+	GatherStopParticipants(Participants);
+	for (UObject* Participant : Participants)
+	{
+		Cast<IRammsStopParticipant>(Participant)->OnRobotStopped(ERammsStopCause::PowerLoss);
+	}
+}
+
+void URammsRobotBaseComponent::LeaveStopWarm()
+{
+	RammsStop::FBaseState& S = *StopState;
+	if (Backend_ && S.bBackendStops)
+	{
+		// Every servo un-pinned on the command it was pinned at (nothing steps); the wheels' brakes left closed.
+		S.Request = MakeStopRequest(EStopRequestKind::Linger, GetMotorSpecs(), StopSettings, nullptr);
+		Backend_->SetMotorStops(S.Request);
+	}
+	S.bBrakesLinger = true;
+	TArray<UObject*> Participants;
+	GatherStopParticipants(Participants);
+	for (UObject* Participant : Participants)
+	{
+		Cast<IRammsStopParticipant>(Participant)->OnRobotStopCleared();
+	}
+}
+
+void URammsRobotBaseComponent::LeaveStopCold()
+{
+	RammsStop::FBaseState&		  S = *StopState;
+	const bool					  bStillEmergencyStopped = S.Latch.bEStop;
+	const TArray<FRammsMotorSpec> Specs = GetMotorSpecs();
+	// What each position actuator begins with: the command under which its servo carries what its brake carries
+	// now, so that nothing sags as the brakes hand over; where the backend cannot say, where the joint reads.
+	TMap<FName, float> Resume;		// the robot's sense
+	TMap<FName, float> ResumeJoint; // the joint's
+	if (Backend_)
+	{
+		for (const FRammsMotorSpec& Spec : Specs)
+		{
+			if (IsWheelMotor(Spec))
+			{
+				continue;
+			}
+			FRammsMotorStopState State;
+			const float			 Joint = Backend_->GetMotorStopState(Spec.Id, State) && State.bInForce ? State.ResumeCommand : Backend_->GetValue(Spec.Id);
+			const float			 Robot = ClampToControlRange(&Spec, Joint * JointSign(Spec));
+			Resume.Add(Spec.Id, Robot);
+			ResumeJoint.Add(Spec.Id, Robot * JointSign(Spec));
+		}
+	}
+	// The books first (no motor is told yet): each position actuator commanded where it resumes, a profiled one's
+	// profile standing there, so that a controller starting cold reads the commands it will take over from.
+	for (const FRammsMotorSpec& Spec : Specs)
+	{
+		if (const float* Value = Resume.Find(Spec.Id))
+		{
+			LastCommands.Add(Spec.Id, *Value);
+			LastPushed.Add(Spec.Id, *Value);
+			if (Spec.MaxVelocity > 0.0f || Spec.MaxAcceleration > 0.0f)
+			{
+				FPositionProfile& Profile = PositionProfiles.FindOrAdd(Spec.Id);
+				Profile.Target = Profile.Setpoint = *Value;
+				Profile.Rate = 0.0;
+				Profile.bInBackend = false;
+			}
+		}
+	}
+	// The controllers go cold before the motors come back; every write of theirs is still refused.
+	TArray<UObject*> Participants;
+	GatherStopParticipants(Participants);
+	for (UObject* Participant : Participants)
+	{
+		Cast<IRammsStopParticipant>(Participant)->OnRobotPowerRestored();
+	}
+	// Only now is power back.
+	{
+		RammsStop::FLeaveConditions Met;
+		FString						Unused;
+		S.Latch.StepRestore(Met, Unused);
+	}
+	if (Backend_)
+	{
+		if (S.bBackendStops)
+		{
+			// The motors back in the step that stages each its resume command; under an emergency stop, from
+			// switched off to held there.
+			S.Request = MakeStopRequest(bStillEmergencyStopped ? EStopRequestKind::EmergencyStop : EStopRequestKind::Linger, Specs, StopSettings, &ResumeJoint);
+			Backend_->SetMotorStops(S.Request);
+		}
+		else if (!bStillEmergencyStopped)
+		{
+			// (A backend whose drives were the brakes: a servo let go for want of a brake is commanded where it reads.)
+			for (const FRammsMotorSpec& Spec : Specs)
+			{
+				if (!IsWheelMotor(Spec) && !Spec.bHasPowerLossBrake)
+				{
+					Backend_->SetCommand(Spec.Id, ResumeJoint.FindRef(Spec.Id));
+				}
+			}
+		}
+	}
+	if (bStillEmergencyStopped)
+	{
+		return;
+	}
+	if (Backend_ && S.bBackendStops)
+	{
+		// A profiled actuator's profile into the backend, from the resume command: not from the joint, which
+		// reads short of it by what the brake carried.
+		for (const FRammsMotorSpec& Spec : Specs)
+		{
+			const float* Value = Resume.Find(Spec.Id);
+			if (Value && PositionProfiles.Contains(Spec.Id))
+			{
+				PushCommand(Spec.Id, &Spec, *Value);
+			}
+		}
+	}
+	S.bBrakesLinger = true;
+	for (UObject* Participant : Participants)
+	{
+		if (IsValid(Participant))
+		{
+			Cast<IRammsStopParticipant>(Participant)->OnRobotStopCleared();
+		}
+	}
+}
+
+void URammsRobotBaseComponent::LiftStopBrakes()
+{
+	RammsStop::FBaseState& S = *StopState;
+	S.bBrakesLinger = false;
+	if (Backend_)
+	{
+		if (S.bBackendStops)
+		{
+			S.Request = FRammsStopRequest();
+			Backend_->SetMotorStops(S.Request);
+		}
+		else
+		{
+			for (const FName& MotorId : S.StopBrakes)
+			{
+				if (!ControllerBrakes.Contains(MotorId))
+				{
+					Backend_->SetMotorBrake(MotorId, false);
+				}
+			}
+		}
+	}
+	S.StopBrakes.Reset();
+}
+
+void URammsRobotBaseComponent::NoteWheelDriven(FName MotorId)
+{
+	if (StopState->bBrakesLinger && !StopState->Latch.IsActive())
+	{
+		LiftStopBrakes();
+	}
+}
+
+void URammsRobotBaseComponent::SampleRest()
+{
+	// The chassis from the first two wheel motors' poses (a robot sliding on locked wheels is not at rest), on the
+	// clock those poses are of; the position actuator that travelled furthest over the rest time (not the fastest
+	// at this instant: a held joint that trembles under a rocking load is at rest).
+	double Time = Backend_ ? Backend_->GetTransformTime() : -1.0;
+	if (Time < 0.0)
+	{
+		Time = Backend_ ? Backend_->GetSimulationTime() : -1.0;
+	}
+	if (Time < 0.0)
+	{
+		Time = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0;
+	}
+	TArray<FVector, TInlineAllocator<2>> Hubs;
+	TArray<float, TInlineAllocator<16>>	 Joints;
+	for (const FName& MotorId : MotorOrder)
+	{
+		const FRammsMotorSpec* Spec = Motors.Find(MotorId);
+		if (!Spec)
+		{
+			continue;
+		}
+		if (!IsWheelMotor(*Spec))
+		{
+			Joints.Add(GetMotorValue(MotorId));
+		}
+		else if (Hubs.Num() < 2)
+		{
+			FTransform World;
+			if (GetMotorTransform(MotorId, World))
+			{
+				Hubs.Add(World.GetLocation());
+			}
+		}
+	}
+	FVector Place = GetOwner() ? GetOwner()->GetActorLocation() : FVector::ZeroVector;
+	double	Yaw = GetOwner() ? GetOwner()->GetActorRotation().Yaw : 0.0;
+	if (Hubs.Num() == 2)
+	{
+		Place = 0.5 * (Hubs[0] + Hubs[1]);
+		const FVector Across = Hubs[1] - Hubs[0];
+		if (Across.SizeSquared2D() > 1.0)
+		{
+			Yaw = FMath::RadiansToDegrees(FMath::Atan2(Across.Y, Across.X));
+		}
+	}
+	else if (Hubs.Num() == 1)
+	{
+		Place = Hubs[0];
+	}
+	const double JointRate = StopState->Travel.Sample(Time, Joints, StopSettings.ResetRestSeconds);
+	StopState->Rest.Sample(Time, Place, Yaw, JointRate, StopSettings);
+}
+
+void URammsRobotBaseComponent::StepStop()
+{
+	EnsureBackend();
+	RammsStop::FBaseState& S = *StopState;
+	// A simulation reset (the physics clock ran backwards): the robot is back at its start.
+	const double Clock = Backend_ ? Backend_->GetSimulationTime() : -1.0;
+	const bool	 bWentBack = Clock >= 0.0 && S.LastClock >= 0.0 && Clock < S.LastClock - 1e-9;
+	S.LastClock = Clock;
+	if (bWentBack && StopSettings.bClearOnSimulationReset)
+	{
+		ClearStopsForSimulationReset();
+		return;
+	}
+	if (!S.Latch.IsActive())
+	{
+		return; // only the wheels' brakes linger
+	}
+	SampleRest();
+	if (Backend_ && S.bBackendStops)
+	{
+		// Sent again: a model compiled since, or late, is stopped all the same.
+		Backend_->SetMotorStops(S.Request);
+	}
+	if (S.Latch.bPowerLost && S.Latch.bRestoreAsked)
+	{
+		S.Waiting = WhyStopCannotBeLeft(/*bForReset=*/false);
+		if (S.Waiting.IsEmpty())
+		{
+			const ERammsStopState Before = S.Latch.State();
+			LeaveStopCold();
+			SetStopNote(S.Latch.bEStop ? TEXT("Power restored: the emergency stop is still set.") : TEXT("Power restored. Brakes stay closed until you drive."), /*bRefusal=*/false);
+			NotifyStopState(Before);
+		}
+	}
+}
+
+void URammsRobotBaseComponent::ClearStopsForSimulationReset()
+{
+	RammsStop::FBaseState& S = *StopState;
+	const ERammsStopState  Before = S.Latch.State();
+	const bool			   bWasLatched = S.Latch.Clear();
+	S.bBrakesLinger = false;
+	if (Backend_)
+	{
+		if (S.bBackendStops)
+		{
+			S.Request = FRammsStopRequest();
+			Backend_->SetMotorStops(S.Request);
+		}
+		else
+		{
+			for (const FName& MotorId : S.StopBrakes)
+			{
+				if (!ControllerBrakes.Contains(MotorId))
+				{
+					Backend_->SetMotorBrake(MotorId, false);
+				}
+			}
+		}
+	}
+	S.StopBrakes.Reset();
+	S.Note.Reset();
+	if (bWasLatched)
+	{
+		// Every controller starts over on that event by itself; told here too, so that none waits on a latch.
+		TArray<UObject*> Participants;
+		GatherStopParticipants(Participants);
+		for (UObject* Participant : Participants)
+		{
+			Cast<IRammsStopParticipant>(Participant)->OnRobotPowerRestored();
+		}
+		for (UObject* Participant : Participants)
+		{
+			if (IsValid(Participant))
+			{
+				Cast<IRammsStopParticipant>(Participant)->OnRobotStopCleared();
+			}
+		}
+	}
+	NotifyStopState(Before);
+}
+
+FString URammsRobotBaseComponent::GetStopStatus(ERammsControlTextSeverity& OutSeverity) const
+{
+	const RammsStop::FBaseState& S = *StopState;
+	RammsStop::FStatus			 Status;
+	Status.State = S.Latch.State();
+	Status.bRestoreAsked = S.Latch.bPowerLost && S.Latch.bRestoreAsked;
+	Status.bStill = S.Rest.IsStill();
+	Status.bSlipping = Status.bSlipWaived = S.Rest.IsSlipping(StopSettings);
+	Status.SpeedCmS = S.Rest.SpeedCmS;
+	if (FPlatformTime::Seconds() < S.NoteUntil)
+	{
+		Status.Note = S.Note;
+		Status.bNoteIsRefusal = S.bNoteIsRefusal;
+	}
+	Status.Waiting = S.Waiting;
+	Status.bBrakesLinger = S.bBrakesLinger;
+	if (!S.Latch.IsActive())
+	{
+		// Left out of a drive stance (stopped in a mode switch, or the power back with the joints elsewhere): the
+		// robot does not drive until a drive mode is selected, and says so for as long.
+		const AActor*				   Owner = GetOwner();
+		const URammsDriveModeSelector* Selector = Owner ? Owner->FindComponentByClass<URammsDriveModeSelector>() : nullptr;
+		if (Selector && Selector->IsStancePending())
+		{
+			OutSeverity = ERammsControlTextSeverity::Attention;
+			return FString(TEXT("Select a drive mode to go on: the robot was stopped out of its stance."));
+		}
+	}
+	else
+	{
+		if (const URammsRobotControlSurfaceComponent* Surface = URammsRobotControlSurfaceComponent::FindGoverningSurface(this))
+		{
+			Status.bInputHeld = !Surface->AreMotionInputsQuiet(StopSettings.ResetQuietSeconds, &Status.InputHeld);
+		}
+	}
+	return RammsStop::StatusLine(Status, OutSeverity);
+}
+
+namespace
+{
+	FAutoConsoleCommandWithWorldAndArgs CmdStopEStop(TEXT("Ramms.Stop.EStop"), TEXT("The emergency stop, on every robot playing in this world (reset with Ramms.Stop.Reset)."),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>&, UWorld* World) {
+			ForEachRobotBase(World, [](URammsRobotBaseComponent& Base) { Base.TriggerEmergencyStop(); });
+		}));
+	FAutoConsoleCommandWithWorldAndArgs CmdStopReset(TEXT("Ramms.Stop.Reset"),
+		TEXT("Reset the emergency stop on every robot playing in this world; refused while a motion input is off centre or the robot still moves."),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>&, UWorld* World) {
+			ForEachRobotBase(World, [](URammsRobotBaseComponent& Base) {
+				FString	   Why;
+				const bool bReset = Base.ResetEmergencyStop(Why);
+				UE_LOG(LogTemp, Display, TEXT("Ramms.Stop.Reset: %s %s"), *GetNameSafe(Base.GetOwner()), bReset ? TEXT("reset") : *Why);
+			});
+		}));
+	FAutoConsoleCommandWithWorldAndArgs CmdStopPowerLoss(TEXT("Ramms.Stop.PowerLoss"), TEXT("A simulated power loss on every robot playing in this world (Ramms.Stop.PowerRestore brings it back)."),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>&, UWorld* World) {
+			ForEachRobotBase(World, [](URammsRobotBaseComponent& Base) { Base.SimulatePowerLoss(); });
+		}));
+	FAutoConsoleCommandWithWorldAndArgs CmdStopPowerRestore(TEXT("Ramms.Stop.PowerRestore"),
+		TEXT("Power back on every robot playing in this world; it completes once the motion inputs are at centre and the robot is at rest."),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>&, UWorld* World) {
+			ForEachRobotBase(World, [](URammsRobotBaseComponent& Base) {
+				FString Note;
+				Base.RestorePower(Note);
+				UE_LOG(LogTemp, Display, TEXT("Ramms.Stop.PowerRestore: %s %s"), *GetNameSafe(Base.GetOwner()), *Note);
+			});
 		}));
 } // namespace

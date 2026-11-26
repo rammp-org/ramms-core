@@ -8,6 +8,7 @@
 #include "RammsControlTypes.h"
 #include "RammsControlSurfaceProvider.h"
 #include "RammsControlSink.h"
+#include "RammsRobotStop.h"
 #include "RammsRobotControlSurfaceComponent.generated.h"
 
 class URammsRobotBaseComponent;
@@ -36,7 +37,7 @@ class IRammsControlContributor;
  * SetControl...) mirror the interface for Python / Remote Control callers.
  */
 UCLASS(ClassGroup = (Ramms), meta = (BlueprintSpawnableComponent))
-class RAMMSCORE_API URammsRobotControlSurfaceComponent : public UActorComponent, public IRammsControlSurfaceProvider, public IRammsControlSink
+class RAMMSCORE_API URammsRobotControlSurfaceComponent : public UActorComponent, public IRammsControlSurfaceProvider, public IRammsControlSink, public IRammsStopParticipant
 {
 	GENERATED_BODY()
 
@@ -219,6 +220,26 @@ public:
 	 *  that saw fewer while held waits for centre. */
 	int32 GetCentreRequests(FName Id) const;
 
+	// --- the robot's stops (RammsRobotStop.h) -------------------------------------
+	//
+	// A robot with a robot base carries the Safety group: safety.estop,
+	// safety.reset, safety.power_loss, safety.power_restore (actions) and
+	// safety.state, safety.status (to read). While a stop is latched every
+	// other control is refused, unless its contributor allows it
+	// (IRammsControlContributor::AllowsControlWhileStopped).
+
+	/** No Continuous or Velocity control has been commanded off its centre (and refused, a stop being latched)
+	 *  for Seconds of this surface's clock, nor in the last three frames. OutWhich: the control and its source
+	 *  ("drive.forward (Gamepad)"). What a reset of the emergency stop waits for: a stick let go just stops
+	 *  asking. */
+	bool AreMotionInputsQuiet(double Seconds, FString* OutWhich = nullptr) const;
+
+	// IRammsStopParticipant: first of all (the commands in hand go before the controllers end what they do).
+	virtual void  OnRobotStopped(ERammsStopCause Cause) override;
+	virtual void  OnRobotPowerRestored() override;
+	virtual void  OnRobotStopCleared() override;
+	virtual int32 GetStopOrder() const override { return -100; }
+
 	// --- the drive deadman ------------------------------------------------------
 
 	/** The sources whose motion commands last only while they are heard from:
@@ -361,7 +382,23 @@ private:
 	{
 		TWeakObjectPtr<UObject> Contributor; // implements IRammsControlContributor
 		FName					MotorId;	 // raw motor when Contributor is null
+		bool					bSafety = false; // the surface's own Safety group: the robot base's stops
 	};
+
+	/** A stop is latched and Id is not one of the controls that may be used meanwhile. */
+	bool IsRefusedByStop(FName Id) const;
+	/** One of the Safety group's actions. */
+	bool TriggerSafety(FName Id, ERammsControlSource Source);
+	/** The last off-centre motion command a latched stop refused (AreMotionInputsQuiet). */
+	struct FRefusedMotion
+	{
+		bool				bAny = false;
+		FName				Id;
+		ERammsControlSource Source = ERammsControlSource::Script;
+		double				Time = 0.0;
+		uint64				Frame = 0;
+	};
+	FRefusedMotion RefusedMotion;
 
 	/** Who last drove a control and when (for source arbitration). */
 	struct FHold

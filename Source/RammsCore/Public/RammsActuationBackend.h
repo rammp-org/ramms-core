@@ -166,6 +166,63 @@ struct FRammsGroundSupport
  * resolves the Id to its engine handle (and honours the per-backend name
  * override) via the base component passed to Initialize.
  */
+/** What a stop does to an actuator's motor (IRammsActuationBackend::SetMotorStops). */
+enum class ERammsMotorStop : uint8
+{
+	/** Not stopped: commanded as ever. */
+	None,
+	/** Held under power where it is: a position actuator pinned at a command, deaf to every other. */
+	Hold,
+	/** Switched off: no torque, whatever it is commanded. */
+	Off
+};
+
+/** One actuator's stop. */
+struct FRammsMotorStop
+{
+	/** The motor (unused in FRammsStopRequest::Others). */
+	FName			MotorId;
+	ERammsMotorStop Stop = ERammsMotorStop::None;
+	/** Its brake closed. With None: a brake left closed after the stop (a wheel's, until the robot is driven). */
+	bool bBrake = false;
+	/** What the brake holds against, N.m about the joint (N on a slide). 0: as SetMotorBrake rates the motor
+	 *  (its row's BrakeTorque, else what the motor can apply). NoSlip: it does not slip. */
+	float BrakeTorque = 0.0f;
+	/** The joint's sense, its units. Hold: pin here (NaN: where it is commanded now). None, after an Off or a
+	 *  Hold: the command to begin with as the stop lifts (NaN: what it was pinned at, else left alone). */
+	float Command = NAN;
+
+	static constexpr float NoSlip = -1.0f;
+};
+
+/** A robot's whole stop: every motor of its registry that is stopped, and what to do with every other actuator
+ *  the robot has (an arm's joints, a gripper: they have no registry row). */
+struct FRammsStopRequest
+{
+	TArray<FRammsMotorStop> Motors;
+	/** Every other actuator of the robot (MotorId unused; Command unused). */
+	FRammsMotorStop Others;
+	/** Of those, the ones a power loss leaves free: switched off and not braked (by the backend's own name for
+	 *  the actuator). */
+	TArray<FName> OthersWithoutBrake;
+
+	bool IsEmpty() const { return Motors.Num() == 0 && Others.Stop == ERammsMotorStop::None && !Others.bBrake; }
+};
+
+/** What a stop is doing on a motor (IRammsActuationBackend::GetMotorStopState). */
+struct FRammsMotorStopState
+{
+	/** The motor is held or switched off by a stop, or its stop brake is closed. */
+	bool bInForce = false;
+	/** What its stop brake is carrying, N.m about the joint (N on a slide), the joint's sense; 0 where it has
+	 *  none or nothing has been read yet. */
+	float BrakeLoad = 0.0f;
+	/** Position actuators: the command under which the actuator's own servo would carry what the brake carries
+	 *  now, the joint's sense and units: the joint where it stands, led by the brake's load over the servo's
+	 *  stiffness. Given that command as its power comes back, the joint does not sag. */
+	float ResumeCommand = 0.0f;
+};
+
 class RAMMSCORE_API IRammsActuationBackend
 {
 public:
@@ -365,4 +422,22 @@ public:
 	 * resolves contact inside the engine, or has no robot yet).
 	 */
 	virtual bool GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const { return false; }
+
+	/**
+	 * Replace the robot's whole stop (FRammsStopRequest), in one physics step,
+	 * and keep it in force every step after, whatever else is written to the
+	 * actuators meanwhile: a stopped actuator cannot be moved by any writer on
+	 * any thread. Idempotent: the same request again changes nothing (the
+	 * robot base sends it every tick while a stop is latched, so a model
+	 * compiled late is still stopped). An empty request lifts everything.
+	 * OutHeldAt: per Request.Motors entry, where a Hold froze a profile this
+	 * backend was easing (the joint's sense, its units); NaN otherwise.
+	 * False (the default): this backend cannot, and the robot base carries the
+	 * stop out with the calls it has (SetCommand, SetMotorBrake, ReleaseMotor).
+	 */
+	virtual bool SetMotorStops(const FRammsStopRequest& Request, TArray<float>* OutHeldAt = nullptr) { return false; }
+
+	/** What a stop is doing on one of the robot's motors (FRammsMotorStopState). False: not stopped, or this
+	 *  backend cannot say. */
+	virtual bool GetMotorStopState(FName MotorId, FRammsMotorStopState& Out) const { return false; }
 };

@@ -9,6 +9,7 @@
 #include "RammsDriveMode.h"
 #include "RammsHUDPanelProvider.h"
 #include "Templates/PimplPtr.h"
+#include "RammsRobotStop.h"
 #include "RammsRammpGen1CurbController.generated.h"
 
 class URammsRobotBaseComponent;
@@ -378,7 +379,7 @@ struct RAMMSCORE_API FRammsRammpGen1CurbStats
  * (IRammsHUDPanelProvider) or over the viewport.
  */
 UCLASS(ClassGroup = (Ramms), meta = (BlueprintSpawnableComponent))
-class RAMMSCORE_API URammsRammpGen1CurbController : public UActorComponent, public IRammsControlContributor, public IRammsDriveMode, public IRammsHUDPanelProvider
+class RAMMSCORE_API URammsRammpGen1CurbController : public UActorComponent, public IRammsControlContributor, public IRammsDriveMode, public IRammsHUDPanelProvider, public IRammsStopParticipant
 {
 	GENERATED_BODY()
 
@@ -458,6 +459,27 @@ public:
 	virtual bool ReadControl(FName Id, float& OutValue) const override;
 	virtual bool ReadTarget(FName Id, float& OutTarget) const override;
 	virtual bool ReadControlText(FName Id, FText& OutText) const override;
+
+	// --- IRammsStopParticipant: the robot's emergency stop and power loss (RammsRobotStop.h) ---
+	//
+	// A crossing under way when the robot is stopped ends there (Aborted) and
+	// is never taken up again by itself: after the reset this mode holds its
+	// wheels where they stand; after a power loss the controller is idle, as
+	// at spawn, with its switches as authored, and a crossing must be asked
+	// for again. No crossing starts while the robot is stopped.
+	virtual void  OnRobotStopped(ERammsStopCause Cause) override;
+	virtual void  OnRobotPowerRestored() override;
+	virtual void  OnRobotStopCleared() override;
+	virtual int32 GetStopOrder() const override { return -10; }
+	/** The debug view's controls move nothing of the robot: usable while it is stopped. */
+	virtual bool AllowsControlWhileStopped(FName Id) const override;
+
+private:
+	/** curb.assist and the crossing preferences as authored (copied at BeginPlay): what a power loss returns them to. */
+	FRammsCurbAssist		 AuthoredAssist;
+	ERammsRammpGen1CurbStyle AuthoredStyle = ERammsRammpGen1CurbStyle::Blended;
+
+public:
 	virtual void GetClaimedMotorIds(TArray<FName>& OutIds) const override;
 
 	// --- IRammsDriveMode

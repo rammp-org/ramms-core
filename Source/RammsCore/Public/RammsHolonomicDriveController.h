@@ -8,6 +8,7 @@
 #include "RammsDriveMode.h"
 #include "RammsControlIds.h"
 #include "RammsHolonomicDriveTypes.h"
+#include "RammsRobotStop.h"
 #include "Templates/PimplPtr.h"
 
 #include "RammsHolonomicDriveController.generated.h"
@@ -35,7 +36,7 @@ namespace RammsDrive
  * same controls.
  */
 UCLASS(ClassGroup = (Ramms), meta = (BlueprintSpawnableComponent))
-class RAMMSCORE_API URammsHolonomicDriveController : public UActorComponent, public IRammsControlContributor, public IRammsDriveMode
+class RAMMSCORE_API URammsHolonomicDriveController : public UActorComponent, public IRammsControlContributor, public IRammsDriveMode, public IRammsStopParticipant
 {
 	GENERATED_BODY()
 
@@ -125,6 +126,19 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Holonomic|Holding")
 	bool bHoldWhenIdle = true;
 
+	/**
+	 * The normal stop (the command let go) in this mode: how fast (cm/s^2) the body velocity is
+	 * ramped to rest. 0: at HandOverAcceleration, as before. Never harder than
+	 * HandOverAcceleration (a larger value is taken as that): this mode has no reading of the
+	 * ground to keep a harder stop within what its wheels grip and what leaves every wheel down.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Holonomic|Holding", meta = (ClampMin = "0.0"))
+	float StopDeceleration = 0.0f;
+
+	/** The same for the yaw rate, deg/s^2 (0: HandOverYawAcceleration; never above it). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Holonomic|Holding", meta = (ClampMin = "0.0"))
+	float StopYawDeceleration = 0.0f;
+
 	// --- IRammsDriveMode ------------------------------------------------------
 	virtual FName GetDriveModeId() const override { return FName("holonomic"); }
 	virtual FText GetDriveModeDisplayName() const override
@@ -181,6 +195,16 @@ public:
 	virtual bool  ReadControl(FName Id, float& OutValue) const override;
 	virtual void  GetClaimedMotorIds(TArray<FName>& OutIds) const override;
 	virtual int32 GetControlOrder() const override { return 0; }
+
+	// --- IRammsStopParticipant: the robot's emergency stop and power loss (RammsRobotStop.h) ---
+	/** Its command and what it drives go to nothing, its hold and its own brake requests end. */
+	virtual void OnRobotStopped(ERammsStopCause Cause) override;
+	/** Cold, as at BeginPlay. */
+	virtual void OnRobotPowerRestored() override;
+	/** Its wheels held where they are again; its next tick closes its brakes on them. */
+	virtual void  OnRobotStopCleared() override;
+	virtual bool  IsStopClearBlocked(FString& OutWhy) const override;
+	virtual int32 GetStopOrder() const override { return 10; }
 
 private:
 	URammsRobotBaseComponent* EnsureBase() const;

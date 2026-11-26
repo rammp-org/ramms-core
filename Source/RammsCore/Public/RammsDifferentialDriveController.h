@@ -7,6 +7,7 @@
 #include "RammsDifferentialDriveTypes.h"
 #include "RammsControlContributor.h"
 #include "RammsDriveMode.h"
+#include "RammsRobotStop.h"
 #include "Templates/PimplPtr.h"
 #include "RammsDifferentialDriveController.generated.h"
 
@@ -23,12 +24,28 @@ namespace RammsDrive
 	struct FWheelAngle;
 } // namespace RammsDrive
 
+/** Which of its bounds set how hard the differential drive's last stop braked (GetLastStopBound). */
+UENUM(BlueprintType)
+enum class ERammsStopBound : uint8
+{
+	/** Nothing has been braked to rest by the hold yet. */
+	None,
+	/** The programmed deceleration (BrakeDeceleration). */
+	Programmed,
+	/** The share of the drive motors' torque a stop may ask for (BrakeMotorTorqueShare). */
+	MotorTorque,
+	/** What the drive wheels grip. */
+	Grip,
+	/** What keeps the robot's other wheels on the ground (BrakePitchShare). */
+	Pitch
+};
+
 /**
  * Differential drive controller component for powered wheelchair simulation
  * Manages motor control, applies forces to wheels, tracks odometry
  */
 UCLASS(ClassGroup = (Ramms), meta = (BlueprintSpawnableComponent))
-class RAMMSCORE_API URammsDifferentialDriveController : public UActorComponent, public IRammsControlContributor, public IRammsDriveMode
+class RAMMSCORE_API URammsDifferentialDriveController : public UActorComponent, public IRammsControlContributor, public IRammsDriveMode, public IRammsStopParticipant
 {
 	GENERATED_BODY()
 
@@ -176,6 +193,42 @@ public:
 	 *  stick does not jerk the robot (0: at once). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drive|Braking", meta = (ClampMin = "0.0"))
 	float BrakeRampInSeconds = 0.1f;
+
+	/**
+	 * The normal stop (the stick let go), per robot: the most of the drive motors' torque its
+	 * deceleration may ask for; the rest is left to the loop that keeps the wheels on the
+	 * braking target. With BrakeDeceleration (the programmed deceleration, as a power chair's
+	 * controller has one) and BrakeRampInSeconds (its soft start) this is what a robot's stop is
+	 * authored with; BrakeDeceleration at its default asks for more than any of these robots'
+	 * motors give, so this share and the two bounds below decide. Always within what the drive
+	 * wheels grip. The console variable ramms.Drive.BrakeTorqueShare, set over 0, takes its
+	 * place on every robot (A/B runs). Only the torque hold reads it (bHoldWhenIdle on a backend
+	 * that simulates the wheels' joints): on the Chaos backend a stop is the brake ramp at
+	 * BrakeDeceleration and this does nothing. (A double, so that the default is the same number
+	 * the drive braked with before it could be authored.)
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drive|Braking", meta = (ClampMin = "0.05", ClampMax = "1.0"))
+	double BrakeMotorTorqueShare = 0.8;
+
+	/**
+	 * The normal stop: braking the way that throws the weight onto the drive wheels, the share
+	 * of the load on the robot's other supports that it may take off them. Under 1 every wheel
+	 * stays on the ground (the default leaves a fifth of their load on them); 0: the stop is not
+	 * kept within it, and the other wheels may lift. The console variable
+	 * ramms.Drive.BrakePitchShare, set to 0 or more, takes its place on every robot. Needs the
+	 * backend to say what the robot stands on (MuJoCo): on the Chaos backend it does nothing.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drive|Braking", meta = (ClampMin = "0.0", ClampMax = "2.0"))
+	double BrakePitchShare = 0.8;
+
+	/** How hard (cm/s^2) the torque hold's last stop braked at most: the least of the programmed
+	 *  deceleration, the motor torque share, the wheels' grip and the pitch share. 0 before any. */
+	UFUNCTION(BlueprintPure, Category = "Drive|Braking")
+	float GetLastStopDecelerationCmS2() const { return static_cast<float>(LastStopDecel); }
+
+	/** Which of them it was. */
+	UFUNCTION(BlueprintPure, Category = "Drive|Braking")
+	ERammsStopBound GetLastStopBound() const { return LastStopBound; }
 
 	/**
 	 * With the input at centre, bring the robot to rest -- both drive wheels
@@ -594,6 +647,19 @@ public:
 	 *  with what its own hold held the moment it was stood down, rather than
 	 *  finding a slope's pull again as the robot sags. */
 	virtual void HoldWheelsWhileInactive(bool bHold) override;
+
+	// --- IRammsStopParticipant: the robot's emergency stop and power loss (RammsRobotStop.h) ---
+	/** Its holds end and its own brake request goes (the stop's holds the wheels); both inputs are zeroed. While
+	 *  the stop is latched its tick measures and drives nothing. */
+	virtual void OnRobotStopped(ERammsStopCause Cause) override;
+	/** Cold, as at BeginPlay: its first second is the spawn's (brakes closed, no torque), then the hold. */
+	virtual void OnRobotPowerRestored() override;
+	/** The active mode closes its own brakes at once; its next tick begins the hold on them, the motors taking
+	 *  a slope's pull beneath. */
+	virtual void OnRobotStopCleared() override;
+	/** The input written straight to this component (SetDriveInput: a pawn's tick) is off centre. */
+	virtual bool  IsStopClearBlocked(FString& OutWhy) const override;
+	virtual int32 GetStopOrder() const override { return 10; }
 	/** The hold it begins within SeedValidSeconds starts with each drive
 	 *  wheel's share of the slope's pull (RammsDrive::GroundHoldTorque, from
 	 *  RobotMassKg if given, else VehicleMass), and eases its braking to rest
@@ -835,6 +901,11 @@ private:
 	double HoldTravelSign = 0.0;
 	bool   bHoldGripRead = false;
 	void   ReadHoldGrip();
+	/** The read-outs of the last stop (GetLastStopDecelerationCmS2, GetLastStopBound); bHoldGripByPitch: the
+	 *  bound read for the hold was the pitching one, not the tyres'. They command nothing. */
+	double			LastStopDecel = 0.0;
+	ERammsStopBound LastStopBound = ERammsStopBound::None;
+	bool			bHoldGripByPitch = false;
 
 public:
 private:

@@ -203,6 +203,11 @@ void URammsHolonomicDriveController::TickComponent(float DeltaTime, ELevelTick T
 			LatchHold(*Base);
 		}
 	}
+	if (Base && Base->IsStopActive())
+	{
+		// The robot is stopped (its emergency stop, a power loss): nothing driven; its wheels are the stop's.
+		return;
+	}
 	// Nothing held while the robot is put down as it spawns.
 	const bool bMayHold = bHoldWhenIdle && RammsDrive::HoldWhenIdleEnabled() && T - FirstTickTime >= RammsDrive::SpawnSettleSeconds;
 	if (Base && bHoldInactive && !bDriveModeActive)
@@ -249,7 +254,11 @@ void URammsHolonomicDriveController::TickComponent(float DeltaTime, ELevelTick T
 	}
 	if (bOutputRamping || Bound || bHeldForStance)
 	{
-		Output = RammsDrive::RampMotion(Output, Target, HandOverAcceleration, HandOverYawAcceleration, Dt);
+		// (A command let go, outside a switch: this mode's own stop, where one is authored.)
+		const bool	bOwnStop = bNothingAsked && !Bound && !bHeldForStance;
+		const float Linear = bOwnStop && StopDeceleration > 0.0f ? FMath::Min(StopDeceleration, HandOverAcceleration) : HandOverAcceleration;
+		const float Yaw = bOwnStop && StopYawDeceleration > 0.0f ? FMath::Min(StopYawDeceleration, HandOverYawAcceleration) : HandOverYawAcceleration;
+		Output = RammsDrive::RampMotion(Output, Target, Linear, Yaw, Dt);
 		if (!Bound && !bHeldForStance && RammsDrive::MotionsEqual(Output, Target, 1e-2))
 		{
 			bOutputRamping = false;
@@ -614,4 +623,60 @@ void URammsHolonomicDriveController::GetClaimedMotorIds(TArray<FName>& OutIds) c
 			OutIds.Add(Wheel.MotorId);
 		}
 	}
+}
+
+// --- IRammsStopParticipant ----------------------------------------------------
+
+void URammsHolonomicDriveController::OnRobotStopped(ERammsStopCause /*Cause*/)
+{
+	Command = FVector::ZeroVector;
+	Output = FRammsDriveMotion();
+	HandOverTarget.Reset();
+	bOutputRamping = false;
+	bHoldingStill = false;
+	bDrivingMotors = false;
+	HoldAngles.Reset();
+	SpeedRequests->Reset();
+	if (URammsRobotBaseComponent* Base = EnsureBase())
+	{
+		// Its own requests on the wheels' brakes: the stop's hold them, and these open nothing.
+		RammsDrive::ReleaseBrakes(*Base, BrakedWheels);
+	}
+}
+
+void URammsHolonomicDriveController::OnRobotPowerRestored()
+{
+	Command = FVector::ZeroVector;
+	ResetSwitching();
+	bHoldInactive = false;
+	bDrivingMotors = false;
+	HoldAngles.Reset();
+	SpeedRequests->Reset();
+	if (URammsRobotBaseComponent* Base = EnsureBase())
+	{
+		RammsDrive::ReleaseBrakes(*Base, BrakedWheels);
+	}
+	FirstTickTime = LastTickTime = -1.0;
+}
+
+void URammsHolonomicDriveController::OnRobotStopCleared()
+{
+	URammsRobotBaseComponent* Base = EnsureBase();
+	if (Base && (bDriveModeActive || bHoldInactive) && bHoldWhenIdle && RammsDrive::HoldWhenIdleEnabled())
+	{
+		// Held where its wheels are now; its next tick closes its brakes on them (StepHoldBrakes), the robot being
+		// at rest.
+		LatchHold(*Base);
+		bHoldingStill = bDriveModeActive;
+	}
+}
+
+bool URammsHolonomicDriveController::IsStopClearBlocked(FString& OutWhy) const
+{
+	if (bDriveModeActive && !Command.IsNearlyZero(1e-3))
+	{
+		OutWhy = TEXT("the drive command");
+		return true;
+	}
+	return false;
 }

@@ -7,6 +7,7 @@
 #include "RammsControlContributor.h"
 #include "RammsControlIds.h"
 #include "RammsDriveMotion.h"
+#include "RammsRobotStop.h"
 #include "Templates/PimplPtr.h"
 
 #include "RammsDriveModeSelector.generated.h"
@@ -79,7 +80,7 @@ namespace RammsDrive
  * once: the robot is being put down as it spawns.
  */
 UCLASS(ClassGroup = (Ramms), meta = (BlueprintSpawnableComponent))
-class RAMMSCORE_API URammsDriveModeSelector : public UActorComponent, public IRammsControlContributor
+class RAMMSCORE_API URammsDriveModeSelector : public UActorComponent, public IRammsControlContributor, public IRammsStopParticipant
 {
 	GENERATED_BODY()
 
@@ -222,6 +223,30 @@ public:
 	/** Never: suspending this would remove the control you switch back with. */
 	virtual bool CanSuspendContribution() const override { return false; }
 
+	// --- the robot's emergency stop and power loss (RammsRobotStop.h) ---
+	//
+	// A switch in progress when the robot is stopped is frozen where it is,
+	// every hold it had kept; it is never taken up again by itself. After the
+	// reset the active mode is held for its stance and nothing moves until a
+	// drive mode is selected (the same one counts): the switch is then planned
+	// anew from where the joints are. After a power loss the initial mode is
+	// selected again and, unless the joints already stand in its stance, held
+	// the same way: the stance is not taken unasked.
+
+	/** The least a stage of the stance change takes (s) when a mode is selected after a stop left the stance
+	 *  pending: the legs then start from wherever the stop left them, every wheel braked. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drive Mode|Switching", meta = (ClampMin = "0.0"))
+	float StanceRampSecondsAfterStop = 3.0f;
+
+	/** A stop left the stance pending: the active mode is held until a drive mode is selected. */
+	UFUNCTION(BlueprintPure, Category = "Ramms|Drive Mode")
+	bool IsStancePending() const;
+
+	virtual void  OnRobotStopped(ERammsStopCause Cause) override;
+	virtual void  OnRobotPowerRestored() override;
+	virtual void  OnRobotStopCleared() override;
+	virtual int32 GetStopOrder() const override { return 100; }
+
 private:
 	friend class RammsDrive::FSelectorHost;
 
@@ -255,6 +280,11 @@ private:
 	 *  with Seed, carry the operator's held drive commands across and hand
 	 *  it the motion (held for HoldSeconds). A line on what it carried. */
 	FString ActivateMode(int32 Index, const FRammsDriveMotion* Seed, double HoldSeconds);
+	/** A mode selected while a stop's stance is pending: the frozen switch given up, the stance planned anew from
+	 *  where the joints are, no stage faster than StanceRampSecondsAfterStop. */
+	bool SelectAfterStop(int32 Wanted);
+	/** Whether Mode's stance is where the robot's joints and linkages already are. */
+	bool IsInStance(int32 Mode);
 
 	/** The chassis' centre and forward direction (world), from the stances'
 	 *  motors; false when it cannot be located. */

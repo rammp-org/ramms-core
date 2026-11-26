@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
 #include "RammsControlContributor.h"
+#include "RammsRobotStop.h"
 #include "RammpGen1ControllerComponent.generated.h"
 
 class USkeletalMeshComponent;
@@ -194,7 +195,7 @@ class URammsRobotBaseComponent;
  * drives the constraints directly, as it always has.
  */
 UCLASS(ClassGroup = (Custom), meta = (BlueprintSpawnableComponent))
-class RAMMSCORE_API URammpGen1ControllerComponent : public UActorComponent, public IRammsControlContributor
+class RAMMSCORE_API URammpGen1ControllerComponent : public UActorComponent, public IRammsControlContributor, public IRammsStopParticipant
 {
 	GENERATED_BODY()
 
@@ -362,6 +363,12 @@ private:
 	virtual bool  ReadTarget(FName Id, float& OutTarget) const override;
 	virtual void  GetClaimedMotorIds(TArray<FName>& OutIds) const override;
 	virtual int32 GetControlOrder() const override { return 20; }
+
+	// --- IRammsStopParticipant: the robot's emergency stop and power loss (RammsRobotStop.h) ---
+	virtual void  OnRobotStopped(ERammsStopCause Cause) override;
+	virtual void  OnRobotPowerRestored() override;
+	virtual void  OnRobotStopCleared() override;
+	virtual int32 GetStopOrder() const override { return 0; }
 
 private:
 	static FName ControlIdFor(FName ConstraintName);

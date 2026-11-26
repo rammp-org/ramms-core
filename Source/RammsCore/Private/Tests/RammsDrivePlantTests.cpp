@@ -42,7 +42,7 @@
 
 namespace RammsDrivePlantTests
 {
-	constexpr double Gravity = 9.81;
+	constexpr double PlantGravity = 9.81;
 
 	/** The made-up robot and the ground it stands on (SI units; angles rad). Wheel 0 is the left one. */
 	struct FSlopeRobot
@@ -72,6 +72,16 @@ namespace RammsDrivePlantTests
 		bool bSimulatesJoints = true;
 		/** It says what an engaged brake holds. */
 		bool bReportsBrakeLoad = true;
+		/** It keeps a robot's stop itself (IRammsActuationBackend::SetMotorStops); false: as a backend that cannot,
+		 *  where the robot base carries the stop out with the calls it has. */
+		bool bKeepsStops = true;
+		// --- a stop in force (SetMotorStops): a motor switched off, a stop brake closed and what it holds ---
+		bool   bStopOff[2] = { false, false };
+		bool   bStopBrake[2] = { false, false };
+		double StopBrakeTorque[2] = { 0.0, 0.0 };
+		/** Counted: SetMotorStops calls, and commands refused because a stop had the motor. */
+		int32 StopCalls = 0;
+		int32 RefusedWhileStopped = 0;
 
 		// --- the ground: a plane rising Slope along the world's X, or a profile of it along X ---
 		double					  Slope = 0.0;
@@ -174,7 +184,7 @@ namespace RammsDrivePlantTests
 		void Step(double Dt)
 		{
 			const double Theta = SlopeNow();
-			const double Weight = Mass * Gravity;
+			const double Weight = Mass * PlantGravity;
 			const double Normal = Weight * FMath::Cos(Theta);
 			// Gravity along the ground: ahead, and to the right.
 			double PullAhead = -Weight * FMath::Sin(Theta) * FMath::Cos(Heading);
@@ -207,6 +217,12 @@ namespace RammsDrivePlantTests
 			{
 				FLoop& L = Loop[i];
 				double T = Command[i];
+				if (bStopOff[i])
+				{
+					// Switched off by a stop: no loop, no command, no torque.
+					Torque[i] = 0.0;
+					continue;
+				}
 				if (L.bOn)
 				{
 					double Target = L.Target;
@@ -265,7 +281,7 @@ namespace RammsDrivePlantTests
 				YawNew = YawFree + Dt * (Force[0] - Force[1]) * 0.5 * Track / Turning;
 				for (int32 i = 0; i < 2; ++i)
 				{
-					RateNew[i] = RateFree[i] + Dt * ((bBraked[i] ? Brake[i] : 0.0) - Radius * Force[i]) / WheelInertia;
+					RateNew[i] = RateFree[i] + Dt * (((bBraked[i] || bStopBrake[i]) ? Brake[i] : 0.0) - Radius * Force[i]) / WheelInertia;
 				}
 			};
 			for (int32 Pass = 0; Pass < 40; ++Pass)
@@ -276,10 +292,12 @@ namespace RammsDrivePlantTests
 					const double Slip = Radius * RateNew[i] - (SpeedNew + Side[i] * YawNew * 0.5 * Track);
 					const double Grip = Friction * Load[i];
 					Force[i] = FMath::Clamp(Force[i] + Slip / (Dt * Compliance), -Grip, Grip);
-					if (bBraked[i])
+					if (bBraked[i] || bStopBrake[i])
 					{
+						// (A stop's brake is a request of its own: with a controller's too, the larger holds.)
+						const double Holds = bStopBrake[i] ? FMath::Max(bBraked[i] ? BrakeTorque : 0.0, StopBrakeTorque[i]) : BrakeTorque;
 						Apply();
-						Brake[i] = FMath::Clamp(Brake[i] - WheelInertia * RateNew[i] / Dt, -BrakeTorque, BrakeTorque);
+						Brake[i] = FMath::Clamp(Brake[i] - WheelInertia * RateNew[i] / Dt, -Holds, Holds);
 					}
 					else
 					{
@@ -340,11 +358,61 @@ namespace RammsDrivePlantTests
 		virtual void SetCommand(FName MotorId, float Value) override
 		{
 			const int32 i = Index(MotorId);
+			if (i != INDEX_NONE && Robot->bStopOff[i])
+			{
+				++Robot->RefusedWhileStopped;
+				return;
+			}
 			if (i != INDEX_NONE)
 			{
 				Robot->Loop[i].bOn = false;
 				Robot->Command[i] = Value;
 			}
+		}
+		virtual bool SetMotorStops(const FRammsStopRequest& Request, TArray<float>* OutHeldAt) override
+		{
+			if (OutHeldAt)
+			{
+				OutHeldAt->Init(NAN, Request.Motors.Num());
+			}
+			if (!Robot->bKeepsStops)
+			{
+				return false;
+			}
+			++Robot->StopCalls;
+			for (int32 i = 0; i < 2; ++i)
+			{
+				Robot->bStopOff[i] = Robot->bStopBrake[i] = false;
+			}
+			for (const FRammsMotorStop& Entry : Request.Motors)
+			{
+				const int32 i = Index(Entry.MotorId);
+				if (i == INDEX_NONE)
+				{
+					continue;
+				}
+				Robot->bStopOff[i] = Entry.Stop == ERammsMotorStop::Off;
+				Robot->bStopBrake[i] = Entry.bBrake;
+				// (0: as SetMotorBrake rates the motor -- here the robot's own brake figure.)
+				Robot->StopBrakeTorque[i] = Entry.BrakeTorque > 0.0f ? Entry.BrakeTorque : Robot->BrakeTorque;
+				if (Robot->bStopOff[i])
+				{
+					Robot->Loop[i] = FSlopeRobot::FLoop();
+					Robot->Command[i] = 0.0;
+				}
+			}
+			return true;
+		}
+		virtual bool GetMotorStopState(FName MotorId, FRammsMotorStopState& Out) const override
+		{
+			const int32 i = Index(MotorId);
+			if (i == INDEX_NONE || !(Robot->bStopOff[i] || Robot->bStopBrake[i]))
+			{
+				return false;
+			}
+			Out.bInForce = true;
+			Out.BrakeLoad = static_cast<float>(Robot->BrakeLoad[i]);
+			return true;
 		}
 		virtual float GetValue(FName MotorId) const override
 		{
@@ -384,6 +452,11 @@ namespace RammsDrivePlantTests
 			const FRammsVelocityServoExtras& Extras) override
 		{
 			const int32 i = Index(MotorId);
+			if (i != INDEX_NONE && Robot->bStopOff[i])
+			{
+				++Robot->RefusedWhileStopped;
+				return false;
+			}
 			if (i == INDEX_NONE || !Robot->bPhysicsRateLoops)
 			{
 				ClearVelocityDrive(MotorId);
@@ -518,6 +591,9 @@ namespace RammsDrivePlantTests
 
 	constexpr int32 AllFixes = RammsDrive::FixHoldTiming | RammsDrive::FixPhysicsRate | RammsDrive::FixGravity | RammsDrive::FixGrip;
 
+	/** The emergency-stop brake figure the next rig's motor rows are authored with (0: the rows' own brake torque). */
+	float EStopBrakeTorqueForRig = 0.0f;
+
 	/** A bare game world, an actor with a robot base over the plant and the differential drive on it. */
 	struct FSlopeDriveRig
 	{
@@ -562,6 +638,10 @@ namespace RammsDrivePlantTests
 				Spec.Type = ERammsActuatorType::Torque;
 				Spec.ControlRange = FVector2D(-Robot->TorqueLimit, Robot->TorqueLimit);
 				Spec.BrakeTorque = static_cast<float>(Robot->BrakeTorque);
+				if (EStopBrakeTorqueForRig > 0.0f)
+				{
+					Spec.EStopBrakeTorque = EStopBrakeTorqueForRig;
+				}
 				Table->AddRow(Motor, Spec);
 			}
 			Base = NewObject<URammsRobotBaseComponent>(Actor, TEXT("RobotBase"));
@@ -631,12 +711,21 @@ namespace RammsDrivePlantTests
 		/** Called in every frame between the drive's tick and the physics over it, where set: what the tick put
 		 *  on the wheels, before the physics has answered it. */
 		TFunction<void()> AfterTick;
+		/** The robot base ticked each frame too, after the drive (the stops' tests: its tick keeps a stop). */
+		bool bTickBase = false;
+		/** Called after every physics step of a frame, where set. */
+		TFunction<void()> AfterPhysicsStep;
 
 		/** One frame: the drive's tick with the stick at Stick (X turn, Y ahead), then the physics over it. */
 		void Frame(double Dt, const FVector2D& Stick)
 		{
 			Drive->SetDriveInput(Stick);
 			Drive->TickComponent(static_cast<float>(Dt), LEVELTICK_All, nullptr);
+			if (bTickBase)
+			{
+				// (After its controllers, as on a robot: the base's own tick, which keeps a stop.)
+				Base->TickComponent(static_cast<float>(Dt), LEVELTICK_All, nullptr);
+			}
 			if (AfterTick)
 			{
 				AfterTick();
@@ -646,6 +735,10 @@ namespace RammsDrivePlantTests
 			for (int32 Steps = FMath::Max(1, FMath::RoundToInt32(Dt / PhysicsStep)), k = 0; k < Steps; ++k)
 			{
 				Robot->Step(Dt / Steps);
+				if (AfterPhysicsStep)
+				{
+					AfterPhysicsStep();
+				}
 				for (int32 i = 0; i < 2; ++i)
 				{
 					MostSlip = FMath::Max(MostSlip, FMath::Abs(Robot->SlipSpeed(i)));
@@ -791,7 +884,7 @@ namespace RammsDrivePlantTests
 		S.MassKg = static_cast<float>(Robot.Mass);
 		const FVector Ahead = FVector::CrossProduct(FVector::RightVector, DriveNormal).GetSafeNormal();
 		S.CentreOfMass = 100.0 * (Robot.CentreAhead * Ahead + Robot.CentreHeight * DriveNormal);
-		const double OnDrive = Robot.Mass * Gravity * FVector::DotProduct(DriveNormal, FVector::UpVector) - RearLoad - FrontLoad;
+		const double OnDrive = Robot.Mass * PlantGravity * FVector::DotProduct(DriveNormal, FVector::UpVector) - RearLoad - FrontLoad;
 		for (int32 i = 0; i < 2; ++i)
 		{
 			FRammsWheelGround& W = S.Wheels.AddDefaulted_GetRef();
@@ -825,8 +918,8 @@ bool FRammsDriveGravityLoads::RunTest(const FString& Parameters)
 	FSlopeRobot Robot;
 	const auto	Ground = [](FSlopeRobot& R) {
 		 TSharedRef<FSlopeRobot> Shared = MakeShared<FSlopeRobot>(R);
-		 Shared->Load[0] = Shared->Load[1] = 0.5 * (Shared->CentreAhead + Shared->SupportBehind) / Shared->SupportBehind * Shared->Mass * Gravity * FMath::Cos(Shared->Slope);
-		 Shared->RearLoad = Shared->Mass * Gravity * FMath::Cos(Shared->Slope) - Shared->Load[0] - Shared->Load[1];
+		 Shared->Load[0] = Shared->Load[1] = 0.5 * (Shared->CentreAhead + Shared->SupportBehind) / Shared->SupportBehind * Shared->Mass * PlantGravity * FMath::Cos(Shared->Slope);
+		 Shared->RearLoad = Shared->Mass * PlantGravity * FMath::Cos(Shared->Slope) - Shared->Load[0] - Shared->Load[1];
 		 FSlopeRobotBackend	 Reader(Shared);
 		 FRammsGroundSupport Support;
 		 const FName		 Wheels[] = { LeftMotor, RightMotor };
@@ -834,7 +927,7 @@ bool FRammsDriveGravityLoads::RunTest(const FString& Parameters)
 		 return RammsDrive::ReduceGround(Support);
 	};
 	const double Radius = 100.0 * Robot.Radius;
-	const double Weight = Robot.Mass * Gravity;
+	const double Weight = Robot.Mass * PlantGravity;
 
 	// Level ground: nothing, whatever the heading.
 	for (const double Heading : { 0.0, 0.7, 2.0 })
@@ -1088,7 +1181,7 @@ bool FRammsDriveGripBraking::RunTest(const FString& Parameters)
 	RammsDrive::FDriveGround G;
 	G.bValid = true;
 	G.MassKg = 180.0;
-	G.NormalWeightN = 180.0 * Gravity;
+	G.NormalWeightN = 180.0 * PlantGravity;
 	G.CentreAheadM = -0.10;
 	G.CentreHeightM = 0.50;
 	G.SupportBehindM = 0.45;
@@ -1102,11 +1195,11 @@ bool FRammsDriveGripBraking::RunTest(const FString& Parameters)
 	const double Mu = 0.8 * 0.9;
 	const double ByHand = Mu * (0.35 / 0.45) * G.NormalWeightN / (1.0 + Mu * 0.5 / 0.45) / 180.0 * 100.0;
 	TestTrue(*FString::Printf(TEXT("from reverse the tyres hold %.0f cm/s^2 (by hand %.0f)"), Back, ByHand), FMath::IsNearlyEqual(Back, ByHand, 0.5));
-	TestTrue(TEXT("under a g of grip either way is no surprise"), Back < Mu * Gravity * 100.0);
+	TestTrue(TEXT("under a g of grip either way is no surprise"), Back < Mu * PlantGravity * 100.0);
 	// From ahead the weight comes onto the drive wheels, off the support behind: that support bears nothing once
 	// the braking force's moment at the centre of mass's height is the weight's about the drive wheels' line
 	// (0.5 F = 0.10 W), and the braking is kept to a share of that. The tyres would hold far more.
-	const double PitchByHand = RammsDrive::BrakingPitchShare * 0.10 / 0.50 * Gravity * 100.0;
+	const double PitchByHand = RammsDrive::BrakingPitchShare * 0.10 / 0.50 * PlantGravity * 100.0;
 	TestTrue(*FString::Printf(TEXT("from ahead the braking leaves the rest of the robot on the ground: %.0f cm/s^2 (by hand %.0f)"), Ahead, PitchByHand),
 		FMath::IsNearlyEqual(Ahead, PitchByHand, 0.5));
 	const double TyresAlone = RammsDrive::GripBrakingDecel(G, 1.0, RammsDrive::BrakingGripShare, 0.0);
@@ -1170,12 +1263,12 @@ bool FRammsDriveGripBraking::RunTest(const FString& Parameters)
 	// Facing down a slope and backing up it... rolling back down a slope (travelling back, facing up): gravity pulls
 	// the robot on, and the braking has that to hold too.
 	RammsDrive::FDriveGround Slope = G;
-	Slope.AlongForceN = -180.0 * Gravity * FMath::Sin(FMath::DegreesToRadians(6.0));
+	Slope.AlongForceN = -180.0 * PlantGravity * FMath::Sin(FMath::DegreesToRadians(6.0));
 	TestTrue(TEXT("rolling back down a slope there is less to brake with"), RammsDrive::GripBrakingDecel(Slope, -1.0) < Back - 50.0);
 	TestTrue(TEXT("driving up it the slope helps"), RammsDrive::GripBrakingDecel(Slope, 1.0) > Ahead);
 	// Heading down a slope the pull is braked too, and the rest of the robot leaves the ground sooner.
 	RammsDrive::FDriveGround Down = G;
-	Down.AlongForceN = 180.0 * Gravity * FMath::Sin(FMath::DegreesToRadians(6.0));
+	Down.AlongForceN = 180.0 * PlantGravity * FMath::Sin(FMath::DegreesToRadians(6.0));
 	TestTrue(TEXT("heading down a slope there is less braking before the robot pitches"), RammsDrive::GripBrakingDecel(Down, 1.0) < Ahead - 50.0);
 	// Not known: no limit.
 	RammsDrive::FDriveGround Unknown;
@@ -1504,7 +1597,7 @@ bool FRammsDrivePlantNoGroundReading::RunTest(const FString& Parameters)
 			}
 			return From - Least;
 		};
-		const double Pull = 0.5 * 180.0 * Gravity * FMath::Sin(FMath::DegreesToRadians(6.0)) * 0.15;
+		const double Pull = 0.5 * 180.0 * PlantGravity * FMath::Sin(FMath::DegreesToRadians(6.0)) * 0.15;
 		double		 Begins = 0.0, BeginsKnown = 0.0, BeginsWas = 0.0, BeginsNoKi = 0.0, BeginsStill = 0.0;
 		const double Unknown = RollBack(AllFixes, false, 24.0f, Begins);
 		const double Known = RollBack(AllFixes, true, 24.0f, BeginsKnown);
@@ -2016,7 +2109,7 @@ bool FRammsDrivePlantGrade::RunTest(const FString& Parameters)
 			  FSlopeDriveRig	Rig;
 			  Rig.Robot->Slope = FMath::DegreesToRadians(8.0);
 			Rig.Run(4.0, 0.0625, FVector2D::ZeroVector); // stood on the slope, held
-			Pull = 0.5 * Rig.Robot->Mass * Gravity * FMath::Sin(Rig.Robot->Slope) * Rig.Robot->Radius;
+			Pull = 0.5 * Rig.Robot->Mass * PlantGravity * FMath::Sin(Rig.Robot->Slope) * Rig.Robot->Radius;
 			Rig.Run(2.0, 0.0625, FVector2D(0.0, 0.3));
 			  // The first ticks of the hold: what it puts on the wheels while it brakes them (the slope's pull
 			  // less the braking, which is still on two ticks in).
@@ -2036,6 +2129,716 @@ bool FRammsDrivePlantGrade::RunTest(const FString& Parameters)
 		TestTrue(*FString::Printf(TEXT("without the loads it turned while the hold found them (%.2f deg): the fault is there to fix"), TurnedWithout), TurnedWithout > Turned + 0.2);
 		TestTrue(*FString::Printf(TEXT("let go heading up a slope the hold pushes against it from the start (%.1f N.m of %.1f, the braking still on)"), FirstTorque, Pull), FirstTorque > 0.2 * Pull);
 		TestTrue(*FString::Printf(TEXT("without the loads it begins with the braking alone (%.1f N.m): the fault is there to fix"), FirstWithout), FirstWithout < FirstTorque - 0.5 * Pull);
+	}
+	return true;
+}
+
+// --- the normal stop, authored per robot ---------------------------------------------------------------------
+namespace RammsDrivePlantTests
+{
+	struct FStopCase
+	{
+		const TCHAR* Name;
+		double		 Stick;
+		double		 FrameDt;
+		double		 SlopeDeg;
+		/** 0: heading up the slope; pi: down it; pi / 2: across it. */
+		double Heading;
+		double Jitter;
+	};
+
+	/** The five stops the drive's braking is pinned by: on the level from ahead and from reverse, at another
+	 *  frame rate, heading down a ramp, and across a slope with unequal frames. */
+	const FStopCase StopCases[] = {
+		{ TEXT("level, full stick ahead, 62.5 ms"), 1.0, 0.0625, 0.0, 0.0, 0.0 },
+		{ TEXT("level, full stick reverse, 62.5 ms"), -1.0, 0.0625, 0.0, 0.0, 0.0 },
+		{ TEXT("level, half stick ahead, 33 ms"), 0.5, 1.0 / 30.0, 0.0, 0.0, 0.0 },
+		{ TEXT("heading down 8 deg, full stick, 62.5 ms"), 1.0, 0.0625, 8.0, UE_PI, 0.0 },
+		{ TEXT("across 6 deg, full stick, unequal frames"), 1.0, 0.045, 6.0, 0.5 * UE_PI, 0.3 },
+	};
+
+	struct FStopTrace
+	{
+		/** Every frame's place, speed, heading and wheel torques, bit for bit (FNV-1a). */
+		uint64	   Hash = 14695981039346656037ull;
+		FSlopeStop Stop;
+		bool	   bRan = false;
+		void	   Add(double Value)
+		{
+			uint64 Bits = 0;
+			FMemory::Memcpy(&Bits, &Value, sizeof(Bits));
+			for (int32 i = 0; i < 8; ++i)
+			{
+				Hash = (Hash ^ ((Bits >> (8 * i)) & 0xff)) * 1099511628211ull;
+			}
+		}
+	};
+
+	/** Stand, drive Case's way for three seconds, let go and watch three more. Setup: the rig before anything
+	 *  ticks; AfterStop: the rig at the end. */
+	FStopTrace TraceStop(const FStopCase& Case, TFunctionRef<void(FSlopeDriveRig&)> Setup, TFunctionRef<void(FSlopeDriveRig&)> AfterStop)
+	{
+		FScopedDriveFixes Scope(AllFixes);
+		FSlopeDriveRig	  Rig;
+		FStopTrace		  Out;
+		if (!Rig.IsReady())
+		{
+			return Out;
+		}
+		Out.bRan = true;
+		Rig.Robot->Slope = FMath::DegreesToRadians(Case.SlopeDeg);
+		Rig.Robot->Heading = Case.Heading;
+		Setup(Rig);
+		int32	   Frame = 0;
+		const auto Run = [&](double Seconds, const FVector2D& Stick) {
+			for (int32 Frames = FMath::RoundToInt32(Seconds / Case.FrameDt), k = 0; k < Frames; ++k, ++Frame)
+			{
+				Rig.Frame(Case.FrameDt * (1.0 + ((Frame % 2) == 0 ? Case.Jitter : -Case.Jitter)), Stick);
+				Out.Add(Rig.Robot->Up);
+				Out.Add(Rig.Robot->Across);
+				Out.Add(Rig.Robot->Speed);
+				Out.Add(Rig.Robot->Heading);
+				Out.Add(Rig.Robot->Torque[0]);
+				Out.Add(Rig.Robot->Torque[1]);
+				Out.Stop.MostTorque = FMath::Max(Out.Stop.MostTorque, FMath::Max(FMath::Abs(Rig.Robot->Torque[0]), FMath::Abs(Rig.Robot->Torque[1])));
+			}
+		};
+		Run(1.5, FVector2D::ZeroVector);
+		Run(3.0, FVector2D(0.0, Case.Stick));
+		Rig.ResetCounts();
+		Out.Stop.MostTorque = 0.0;
+		const double FromUp = Rig.Robot->Up, FromAcross = Rig.Robot->Across, Heading = Rig.HeadingDeg();
+		Run(3.0, FVector2D::ZeroVector);
+		Out.Stop.FramesAtLimit = Rig.FramesAtLimit;
+		Out.Stop.Flips = Rig.LimitFlips;
+		Out.Stop.MostSlip = Rig.MostSlip;
+		Out.Stop.Distance = FMath::Sqrt(FMath::Square(Rig.Robot->Up - FromUp) + FMath::Square(Rig.Robot->Across - FromAcross));
+		Out.Stop.Yaw = Rig.HeadingDeg() - Heading;
+		Out.Stop.RearLifted = Rig.Robot->RearLiftedSteps;
+		AfterStop(Rig);
+		return Out;
+	}
+
+	/** What the five stops hashed to on the build before a robot's stop could be authored (dumped there by this
+	 *  same code: the Dump lines of PreviousStopIsBitIdentical). */
+	const uint64 PreviousStopHashes[] = { 0x2e336385b3e6eaecull, 0xc89f1b4727c9067cull, 0x1a25cfe5e00b5593ull, 0x2b71d80872669991ull, 0xfb91aec360dc460cull };
+} // namespace RammsDrivePlantTests
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDrivePlantPreviousStop, "Ramms.Drive.Plant.PreviousStopIsBitIdentical", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsDrivePlantPreviousStop::RunTest(const FString& Parameters)
+{
+	// A robot nobody re-authors stops exactly as it did: the authored shares at their defaults are the very
+	// numbers the drive braked with when they were constants (doubles: a float 0.8 is not the double 0.8).
+	const auto Nothing = [](FSlopeDriveRig&) {};
+	for (int32 i = 0; i < UE_ARRAY_COUNT(StopCases); ++i)
+	{
+		const FStopTrace Now = TraceStop(StopCases[i], Nothing, Nothing);
+		AddInfo(FString::Printf(TEXT("Dump %d: 0x%016llxull  (%s: %.3f cm, peak %.2f N.m, %d frames at the limit, the rest off the ground %d steps)"), i, Now.Hash, StopCases[i].Name,
+			Now.Stop.Distance * 100.0, Now.Stop.MostTorque, Now.Stop.FramesAtLimit, Now.Stop.RearLifted));
+		TestTrue(*FString::Printf(TEXT("%s: it ran"), StopCases[i].Name), Now.bRan);
+		TestTrue(*FString::Printf(TEXT("%s: frame for frame as before (0x%016llx against 0x%016llx)"), StopCases[i].Name, Now.Hash, PreviousStopHashes[i]),
+			Now.Hash == PreviousStopHashes[i]);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDrivePlantStopSetting, "Ramms.Drive.Plant.StopSetting", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsDrivePlantStopSetting::RunTest(const FString& Parameters)
+{
+	const auto		  Nothing = [](FSlopeDriveRig&) {};
+	const FSlopeRobot Robot;
+	const double	  Inertia = 0.5 * Robot.Mass * FMath::Square(Robot.Radius);
+	// From reverse (the weight thrown off the drive wheels: no pitching bound), the motor torque share is what a
+	// robot's stop is authored with: half the share, half the deceleration, about twice the way.
+	float			Decel[2] = { 0.0f, 0.0f };
+	ERammsStopBound Bound[2] = { ERammsStopBound::None, ERammsStopBound::None };
+	double			Distance[2] = { 0.0, 0.0 };
+	const double	Shares[2] = { 0.2, 0.4 };
+	for (int32 i = 0; i < 2; ++i)
+	{
+		const FStopTrace T = TraceStop(
+			StopCases[1], [&](FSlopeDriveRig& Rig) { Rig.Drive->BrakeMotorTorqueShare = Shares[i]; },
+			[&](FSlopeDriveRig& Rig) {
+				Decel[i] = Rig.Drive->GetLastStopDecelerationCmS2();
+				Bound[i] = Rig.Drive->GetLastStopBound();
+			});
+		Distance[i] = T.Stop.Distance;
+		const double Expected = Shares[i] * Robot.TorqueLimit / Inertia * Robot.Radius * 100.0;
+		AddInfo(FString::Printf(TEXT("motor torque share %.2f: braked at %.1f cm/s^2 (expected %.1f), bound %d, %.1f cm, peak %.1f N.m"), Shares[i], Decel[i], Expected, static_cast<int32>(Bound[i]),
+			T.Stop.Distance * 100.0, T.Stop.MostTorque));
+		TestTrue(*FString::Printf(TEXT("share %.2f: the stop brakes at that share of the motors' torque (%.1f against %.1f cm/s^2)"), Shares[i], Decel[i], Expected),
+			FMath::IsNearlyEqual(static_cast<double>(Decel[i]), Expected, 0.5));
+		TestTrue(*FString::Printf(TEXT("share %.2f: and says the motor torque share bound it"), Shares[i]), Bound[i] == ERammsStopBound::MotorTorque);
+		TestTrue(*FString::Printf(TEXT("share %.2f: no frame at the limit, the tyres hold"), Shares[i]), T.Stop.FramesAtLimit == 0 && T.Stop.MostSlip < 0.05);
+	}
+	TestTrue(*FString::Printf(TEXT("half the share stops in about twice the way (%.1f against %.1f cm)"), Distance[0] * 100.0, Distance[1] * 100.0),
+		Distance[0] > 1.5 * Distance[1] && Distance[0] < 2.5 * Distance[1]);
+	// The programmed deceleration, set under what the motors give, is what binds, and is said to.
+	{
+		float			 D = 0.0f;
+		ERammsStopBound	 B = ERammsStopBound::None;
+		const FStopTrace T = TraceStop(
+			StopCases[1], [](FSlopeDriveRig& Rig) { Rig.Drive->BrakeDeceleration = 90.0f; },
+			[&](FSlopeDriveRig& Rig) {
+				D = Rig.Drive->GetLastStopDecelerationCmS2();
+				B = Rig.Drive->GetLastStopBound();
+			});
+		TestTrue(*FString::Printf(TEXT("a programmed deceleration of 90 cm/s^2 is what the stop brakes at (%.1f, bound %d)"), D, static_cast<int32>(B)),
+			FMath::IsNearlyEqual(D, 90.0f, 0.01f) && B == ERammsStopBound::Programmed);
+		// From 60 cm/s at 90 cm/s^2: 20 cm, and the ramp-in's share.
+		TestTrue(*FString::Printf(TEXT("and stops in the way that takes (%.1f cm)"), T.Stop.Distance * 100.0), T.Stop.Distance > 0.19 && T.Stop.Distance < 0.30);
+	}
+	// From ahead the pitching share binds, and is said to; before any stop nothing is said.
+	{
+		float			D = 0.0f;
+		ERammsStopBound B = ERammsStopBound::None, Before = ERammsStopBound::Programmed;
+		TraceStop(
+			StopCases[0], [&](FSlopeDriveRig& Rig) { Before = Rig.Drive->GetLastStopBound(); },
+			[&](FSlopeDriveRig& Rig) {
+				D = Rig.Drive->GetLastStopDecelerationCmS2();
+				B = Rig.Drive->GetLastStopBound();
+			});
+		TestTrue(TEXT("before any stop no bound is named"), Before == ERammsStopBound::None);
+		TestTrue(*FString::Printf(TEXT("from ahead the pitching share is what binds (%.1f cm/s^2, bound %d)"), D, static_cast<int32>(B)), B == ERammsStopBound::Pitch && D > 10.0f && D < 700.0f);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDrivePlantStopKeepsRearDown, "Ramms.Drive.Plant.StopKeepsRearDown", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsDrivePlantStopKeepsRearDown::RunTest(const FString& Parameters)
+{
+	const auto Nothing = [](FSlopeDriveRig&) {};
+	// On the level and heading down a ramp, from ahead: at the default every wheel stays down; a robot authored
+	// with the pitching share at 0 is not kept within it and the rest of it leaves the ground; a smaller share
+	// stops in a longer way.
+	for (const int32 Index : { 0, 3 })
+	{
+		const FStopTrace Default = TraceStop(StopCases[Index], Nothing, Nothing);
+		const FStopTrace Off = TraceStop(StopCases[Index], [](FSlopeDriveRig& Rig) { Rig.Drive->BrakePitchShare = 0.0; }, Nothing);
+		const FStopTrace Soft = TraceStop(StopCases[Index], [](FSlopeDriveRig& Rig) { Rig.Drive->BrakePitchShare = 0.4; }, Nothing);
+		AddInfo(FString::Printf(TEXT("%s: pitch share 0.8: %.1f cm, %d steps off the ground; 0.4: %.1f cm, %d; 0: %.1f cm, %d"), StopCases[Index].Name, Default.Stop.Distance * 100.0,
+			Default.Stop.RearLifted, Soft.Stop.Distance * 100.0, Soft.Stop.RearLifted, Off.Stop.Distance * 100.0, Off.Stop.RearLifted));
+		TestTrue(*FString::Printf(TEXT("%s: at the default the rest of the robot stays down (%d steps off)"), StopCases[Index].Name, Default.Stop.RearLifted), Default.Stop.RearLifted == 0);
+		TestTrue(*FString::Printf(TEXT("%s: authored at 0 it is not kept within it (%d steps off)"), StopCases[Index].Name, Off.Stop.RearLifted), Off.Stop.RearLifted > 5);
+		// (Heading down the ramp the hold's gentlest braking already binds at the default: a smaller share cannot
+		// brake more gently than that, and stops in the same way.)
+		TestTrue(*FString::Printf(TEXT("%s: a smaller share stops in no shorter a way (%.1f against %.1f cm), still down"), StopCases[Index].Name, Soft.Stop.Distance * 100.0, Default.Stop.Distance * 100.0),
+			Soft.Stop.Distance > Default.Stop.Distance + (Index == 0 ? 0.02 : -1e-9) && Soft.Stop.RearLifted == 0);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDrivePlantStopCVar, "Ramms.Drive.Plant.CVarOverridesProperty", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsDrivePlantStopCVar::RunTest(const FString& Parameters)
+{
+	const auto Nothing = [](FSlopeDriveRig&) {};
+	// The console variables take the authored values' place on any robot, for A/B runs.
+	{
+		const FStopTrace	 Authored = TraceStop(StopCases[1], [](FSlopeDriveRig& Rig) { Rig.Drive->BrakeMotorTorqueShare = 0.2; }, Nothing);
+		const FStopTrace	 Wanted = TraceStop(StopCases[1], [](FSlopeDriveRig& Rig) { Rig.Drive->BrakeMotorTorqueShare = 0.5; }, Nothing);
+		FScopedFloatVariable Share(TEXT("ramms.Drive.BrakeTorqueShare"), 0.5f);
+		const FStopTrace	 Overridden = TraceStop(StopCases[1], [](FSlopeDriveRig& Rig) { Rig.Drive->BrakeMotorTorqueShare = 0.2; }, Nothing);
+		TestTrue(*FString::Printf(TEXT("ramms.Drive.BrakeTorqueShare 0.5 over an authored 0.2 stops as an authored 0.5 does (%.2f against %.2f cm; authored alone %.2f)"),
+					 Overridden.Stop.Distance * 100.0, Wanted.Stop.Distance * 100.0, Authored.Stop.Distance * 100.0),
+			FMath::IsNearlyEqual(Overridden.Stop.Distance, Wanted.Stop.Distance, 1e-4) && Authored.Stop.Distance > Wanted.Stop.Distance + 0.05);
+	}
+	{
+		FScopedFloatVariable NoPitch(TEXT("ramms.Drive.BrakePitchShare"), 0.0f);
+		const FStopTrace	 Unbound = TraceStop(StopCases[0], Nothing, Nothing);
+		TestTrue(*FString::Printf(TEXT("ramms.Drive.BrakePitchShare 0 over the authored 0.8: the rest leaves the ground (%d steps)"), Unbound.Stop.RearLifted), Unbound.Stop.RearLifted > 5);
+	}
+	{
+		FScopedFloatVariable Pitch(TEXT("ramms.Drive.BrakePitchShare"), 0.8f);
+		const FStopTrace	 Bound = TraceStop(StopCases[0], [](FSlopeDriveRig& Rig) { Rig.Drive->BrakePitchShare = 0.0; }, Nothing);
+		TestTrue(*FString::Printf(TEXT("ramms.Drive.BrakePitchShare 0.8 over an authored 0: every wheel stays down (%d steps off)"), Bound.Stop.RearLifted), Bound.Stop.RearLifted == 0);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDrivePlantStopPerRobot, "Ramms.Drive.Plant.PerRobotSettingsDoNotLeak", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsDrivePlantStopPerRobot::RunTest(const FString& Parameters)
+{
+	// Two robots in one process, one authored with a gentler stop: each stops as its own setting says, frame for
+	// frame what it does alone.
+	FScopedDriveFixes Scope(AllFixes);
+	const auto		  Nothing = [](FSlopeDriveRig&) {};
+	const FStopTrace  AloneDefault = TraceStop(StopCases[1], Nothing, Nothing);
+	const FStopTrace  AloneGentle = TraceStop(StopCases[1], [](FSlopeDriveRig& Rig) { Rig.Drive->BrakeMotorTorqueShare = 0.25; Rig.Drive->BrakeRampInSeconds = 0.05f; }, Nothing);
+	FSlopeDriveRig	  A;
+	FSlopeDriveRig	  B;
+	if (!A.IsReady() || !B.IsReady())
+	{
+		AddError(TEXT("the rigs did not come up"));
+		return false;
+	}
+	B.Drive->BrakeMotorTorqueShare = 0.25;
+	B.Drive->BrakeRampInSeconds = 0.05f;
+	double	   FromA = 0.0, FromB = 0.0;
+	const auto Run = [&](double Seconds, const FVector2D& Stick) {
+		for (int32 Frames = FMath::RoundToInt32(Seconds / 0.0625), k = 0; k < Frames; ++k)
+		{
+			A.Frame(0.0625, Stick);
+			B.Frame(0.0625, Stick);
+		}
+	};
+	Run(1.5, FVector2D::ZeroVector);
+	Run(3.0, FVector2D(0.0, -1.0));
+	FromA = A.Robot->Up;
+	FromB = B.Robot->Up;
+	Run(3.0, FVector2D::ZeroVector);
+	const double DistanceA = FMath::Abs(A.Robot->Up - FromA), DistanceB = FMath::Abs(B.Robot->Up - FromB);
+	AddInfo(FString::Printf(TEXT("side by side: default %.3f cm (alone %.3f), gentler %.3f cm (alone %.3f)"), DistanceA * 100.0, AloneDefault.Stop.Distance * 100.0, DistanceB * 100.0,
+		AloneGentle.Stop.Distance * 100.0));
+	TestTrue(TEXT("the robot at the defaults stops exactly as it does alone"), DistanceA == AloneDefault.Stop.Distance);
+	TestTrue(TEXT("the robot authored gentler stops exactly as it does alone"), DistanceB == AloneGentle.Stop.Distance);
+	TestTrue(TEXT("and the two differ"), DistanceB > DistanceA + 0.02);
+	return true;
+}
+
+// --- the emergency stop and a simulated power loss, on the made-up robot ---------------------------------------
+//
+// The real robot base and the real differential drive over the plant, the base ticking after the drive as on a
+// robot. The plant keeps a stop itself (SetMotorStops) or, asked to be a backend that cannot, leaves it to the base.
+namespace RammsDrivePlantTests
+{
+	/** What every physics step of a stop is checked for. */
+	struct FStopWatch
+	{
+		double MostTorque = 0.0;
+		bool   bBrakeOpen = false;
+		bool   bLoopRan = false;
+		/** A step on which no brake of any kind was closed and the motors held under four fifths of Pull (N.m a wheel). */
+		bool   bFreeWithoutTorque = false;
+		double Pull = 0.0;
+		void   Watch(FSlopeDriveRig& Rig)
+		{
+			Rig.AfterPhysicsStep = [this, &Rig]() {
+				const FSlopeRobot& R = *Rig.Robot;
+				MostTorque = FMath::Max3(MostTorque, FMath::Abs(R.Torque[0]), FMath::Abs(R.Torque[1]));
+				bBrakeOpen |= !R.bStopBrake[0] || !R.bStopBrake[1];
+				bLoopRan |= R.Loop[0].bOn || R.Loop[1].bOn;
+				for (int32 i = 0; i < 2; ++i)
+				{
+					if (!R.bStopBrake[i] && !R.bBraked[i] && FMath::Abs(R.Torque[i]) < 0.8 * FMath::Abs(Pull))
+					{
+						bFreeWithoutTorque = true;
+					}
+				}
+			};
+		}
+	};
+
+	bool ResetStop(FSlopeDriveRig& Rig, FString* OutWhy = nullptr)
+	{
+		FString	   Why;
+		const bool bReset = Rig.Base->ResetEmergencyStop(Why);
+		if (OutWhy)
+		{
+			*OutWhy = Why;
+		}
+		return bReset;
+	}
+
+	FVector2D PlaceOf(const FSlopeDriveRig& Rig)
+	{
+		return FVector2D(Rig.Robot->Up, Rig.Robot->Across);
+	}
+} // namespace RammsDrivePlantTests
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopDriveFullSpeed, "Ramms.Stop.Drive.EStopFromFullSpeed", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopDriveFullSpeed::RunTest(const FString& Parameters)
+{
+	FScopedDriveFixes Scope(AllFixes);
+	const auto		  Nothing = [](FSlopeDriveRig&) {};
+	const double	  NormalStop = TraceStop(StopCases[0], Nothing, Nothing).Stop.Distance;
+	TArray<double>	  Distances;
+	for (const double FrameDt : { 0.0625, 1.0 / 30.0, 1.0 / 60.0 })
+	{
+		FSlopeDriveRig Rig;
+		if (!Rig.IsReady())
+		{
+			AddError(TEXT("the rig did not come up"));
+			return false;
+		}
+		Rig.bTickBase = true;
+		Rig.Run(1.5, FrameDt, FVector2D::ZeroVector);
+		Rig.Run(3.0, FrameDt, FVector2D(0.0, 1.0));
+		const double From = Rig.Robot->Up, Speed = Rig.Robot->Speed;
+		Rig.Base->TriggerEmergencyStop();
+		FStopWatch Watch;
+		Watch.Watch(Rig);
+		Rig.ResetCounts();
+		// The stick held on throughout: it is not obeyed.
+		Rig.Run(3.0, FrameDt, FVector2D(0.0, 1.0));
+		const double Distance = Rig.Robot->Up - From;
+		Distances.Add(Distance);
+		AddInfo(FString::Printf(TEXT("%.1f ms frames: from %.0f cm/s stopped in %.1f cm (the normal stop: %.1f), slid %.0f cm/s at most"), FrameDt * 1000.0, Speed * 100.0, Distance * 100.0,
+			NormalStop * 100.0, Rig.MostSlip * 100.0));
+		TestEqual(*FString::Printf(TEXT("%.1f ms: no motor torque on any physics step of the stop, the stick held on"), FrameDt * 1000.0), Watch.MostTorque, 0.0);
+		TestTrue(TEXT("...no loop ran, and both brakes were closed on every step"), !Watch.bLoopRan && !Watch.bBrakeOpen);
+		TestTrue(*FString::Printf(TEXT("...it came to rest (%.4f m/s)"), Rig.Robot->Speed), FMath::Abs(Rig.Robot->Speed) < 1e-3);
+		TestTrue(*FString::Printf(TEXT("...in a shorter way than the normal stop (%.1f against %.1f cm)"), Distance * 100.0, NormalStop * 100.0), Distance > 0.0 && Distance < NormalStop);
+		TestTrue(TEXT("the drive says it is braking and applies nothing"), Rig.Drive->bIsBraking && Rig.Drive->GetLeftWheelState().AppliedTorque == 0.0f);
+		// The reset is refused while the stick is held; taken once it has been let go and the robot is at rest.
+		FString Why;
+		TestFalse(TEXT("the reset is refused with the stick held"), ResetStop(Rig, &Why));
+		TestTrue(*FString::Printf(TEXT("...saying what holds it (%s)"), *Why), Why.Contains(TEXT("drive input")) && Rig.Base->IsEmergencyStopped() && !Watch.bBrakeOpen);
+		Rig.Run(1.0, FrameDt, FVector2D::ZeroVector);
+		TestTrue(TEXT("let go, at rest: reset"), ResetStop(Rig, &Why) && !Rig.Base->IsStopActive());
+	}
+	TestTrue(*FString::Printf(TEXT("the stop is alike at 16, 30 and 60 frames a second (%.1f, %.1f, %.1f cm)"), Distances[0] * 100.0, Distances[1] * 100.0, Distances[2] * 100.0),
+		FMath::Max3(Distances[0], Distances[1], Distances[2]) - FMath::Min3(Distances[0], Distances[1], Distances[2]) < 0.02);
+	// The e-stop value is the wheels' own: a brake that asks more than the tyres grip locks and slides them; one
+	// that asks less does not, and stops in a longer way.
+	double	   SlidHard = 0.0, SlidSoft = 0.0, WayHard = 0.0, WaySoft = 0.0;
+	const auto With = [&](float BrakeNm, double& OutSlid, double& OutWay) {
+		TGuardValue<float> Figure(EStopBrakeTorqueForRig, BrakeNm);
+		FSlopeDriveRig	   Rig;
+		Rig.bTickBase = true;
+		Rig.Run(1.5, 0.0625, FVector2D::ZeroVector);
+		Rig.Run(3.0, 0.0625, FVector2D(0.0, -1.0)); // from reverse: the weight is thrown off the drive wheels
+		const double From = Rig.Robot->Up;
+		Rig.Base->TriggerEmergencyStop();
+		Rig.ResetCounts();
+		Rig.Run(3.0, 0.0625, FVector2D::ZeroVector);
+		OutSlid = Rig.MostSlip;
+		OutWay = FMath::Abs(Rig.Robot->Up - From);
+	};
+	With(300.0f, SlidHard, WayHard);
+	With(30.0f, SlidSoft, WaySoft);
+	AddInfo(FString::Printf(TEXT("e-stop brake 300 N.m: slid %.0f cm/s, %.1f cm; 30 N.m: slid %.1f cm/s, %.1f cm"), SlidHard * 100.0, WayHard * 100.0, SlidSoft * 100.0, WaySoft * 100.0));
+	TestTrue(*FString::Printf(TEXT("a brake over what the tyres grip locks the wheels and slides (%.0f cm/s)"), SlidHard * 100.0), SlidHard > 0.2);
+	TestTrue(*FString::Printf(TEXT("one under it does not (%.1f cm/s), and stops in a longer way (%.1f against %.1f cm)"), SlidSoft * 100.0, WaySoft * 100.0, WayHard * 100.0),
+		SlidSoft < 0.03 && WaySoft > WayHard);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopDriveSlopes, "Ramms.Stop.Drive.NeverRollsAway", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopDriveSlopes::RunTest(const FString& Parameters)
+{
+	// Either stop, driving up, down and across 0, 6 and 12 deg: once at rest the robot stays put for a minute, and
+	// through the reset or the restore and half a minute more -- never without a brake unless its motors hold it.
+	FScopedDriveFixes Scope(AllFixes);
+	for (const bool bPowerLoss : { false, true })
+	{
+		for (const double SlopeDeg : { 0.0, 6.0, 12.0 })
+		{
+			for (const double Heading : { 0.0, UE_DOUBLE_PI, 0.5 * UE_DOUBLE_PI })
+			{
+				if (SlopeDeg == 0.0 && Heading != 0.0)
+				{
+					continue;
+				}
+				FSlopeDriveRig Rig;
+				if (!Rig.IsReady())
+				{
+					AddError(TEXT("the rig did not come up"));
+					return false;
+				}
+				Rig.bTickBase = true;
+				Rig.Robot->Slope = FMath::DegreesToRadians(SlopeDeg);
+				Rig.Robot->Heading = Heading;
+				const FString Case = FString::Printf(TEXT("%s, %.0f deg, heading %.0f deg"), bPowerLoss ? TEXT("power loss") : TEXT("e-stop"), SlopeDeg, FMath::RadiansToDegrees(Heading));
+				Rig.Run(2.0, 0.0625, FVector2D::ZeroVector);
+				Rig.Run(2.0, 0.0625, FVector2D(0.0, 1.0));
+				FStopWatch Watch;
+				if (bPowerLoss)
+				{
+					Rig.Base->SimulatePowerLoss();
+				}
+				else
+				{
+					Rig.Base->TriggerEmergencyStop();
+				}
+				Watch.Watch(Rig);
+				Rig.Run(3.0, 0.0625, FVector2D::ZeroVector);
+				const FVector2D Rest = PlaceOf(Rig);
+				const double	Yaw = Rig.HeadingDeg();
+				Rig.Run(60.0, 0.0625, FVector2D::ZeroVector);
+				const double Crept = FVector2D::Distance(PlaceOf(Rig), Rest);
+				TestTrue(*FString::Printf(TEXT("%s: at rest within 3 s (%.4f m/s then), and over the next minute it moves %.3f cm and turns %.3f deg"), *Case, Rig.Robot->Speed, Crept * 100.0,
+							 Rig.HeadingDeg() - Yaw),
+					Crept < 0.01 && FMath::Abs(Rig.HeadingDeg() - Yaw) < 0.5 && FMath::Abs(Rig.Robot->Speed) < 1e-3);
+				TestTrue(*FString::Printf(TEXT("%s: no torque and both brakes closed on every step"), *Case), Watch.MostTorque == 0.0 && !Watch.bBrakeOpen && !Watch.bLoopRan);
+				// Out of the stop: nothing rolls, and no wheel is ever without a brake unless its motor holds the slope's pull.
+				FStopWatch After;
+				After.Pull = Heading == 0.5 * UE_DOUBLE_PI ? 0.0 : 0.5 * Rig.Robot->Mass * PlantGravity * FMath::Sin(Rig.Robot->Slope) * Rig.Robot->Radius;
+				After.Watch(Rig);
+				if (bPowerLoss)
+				{
+					FString Note;
+					Rig.Base->RestorePower(Note);
+				}
+				else
+				{
+					TestTrue(*FString::Printf(TEXT("%s: the reset is taken"), *Case), ResetStop(Rig));
+				}
+				Rig.Run(30.0, 0.0625, FVector2D::ZeroVector);
+				const double Moved = FVector2D::Distance(PlaceOf(Rig), Rest);
+				TestTrue(*FString::Printf(TEXT("%s: running again"), *Case), Rig.Base->GetStopState() == ERammsStopState::Running);
+				TestTrue(*FString::Printf(TEXT("%s: through the %s and 30 s after it moved %.3f cm in all"), *Case, bPowerLoss ? TEXT("restore") : TEXT("reset"), Moved * 100.0), Moved < 0.015);
+				TestFalse(*FString::Printf(TEXT("%s: no wheel was ever without a brake and without the torque that holds the slope"), *Case), After.bFreeWithoutTorque);
+			}
+		}
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopDriveReset, "Ramms.Stop.Drive.ResetOnSlopeDoesNotRoll", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopDriveReset::RunTest(const FString& Parameters)
+{
+	// Stopped heading up 8 deg. The reset: the stop's brakes stay closed, the drive's own close with them, its hold
+	// begins on them with the slope's pull on the motors beneath, and only that torque lifts the stop's. The robot
+	// does not move; then it drives away as one that was never stopped.
+	FScopedDriveFixes Scope(AllFixes);
+	FSlopeDriveRig	  Rig;
+	if (!Rig.IsReady())
+	{
+		AddError(TEXT("the rig did not come up"));
+		return false;
+	}
+	Rig.bTickBase = true;
+	Rig.Robot->Slope = FMath::DegreesToRadians(8.0);
+	Rig.Run(2.0, 0.0625, FVector2D::ZeroVector);
+	Rig.Run(2.0, 0.0625, FVector2D(0.0, 0.6));
+	Rig.Base->TriggerEmergencyStop();
+	Rig.Run(3.0, 0.0625, FVector2D::ZeroVector);
+	const double Stood = Rig.Robot->Up;
+	FStopWatch	 Watch;
+	Watch.Pull = 0.5 * Rig.Robot->Mass * PlantGravity * FMath::Sin(Rig.Robot->Slope) * Rig.Robot->Radius;
+	Watch.Watch(Rig);
+	TestTrue(TEXT("reset"), ResetStop(Rig));
+	TestTrue(TEXT("at the reset the stop's brakes are still closed and the drive's own are closed too"), Rig.Base->AreStopBrakesClosed() && Rig.Drive->IsParkingBrakeEngaged() && Rig.Robot->bStopBrake[0] && Rig.Robot->bStopBrake[1] && Rig.Robot->bBraked[0] && Rig.Robot->bBraked[1]);
+	double Most = 0.0;
+	for (int32 k = 0; k < 48; ++k)
+	{
+		Rig.Frame(0.0625, FVector2D::ZeroVector);
+		Most = FMath::Max(Most, FMath::Abs(Rig.Robot->Up - Stood));
+	}
+	AddInfo(FString::Printf(TEXT("3 s after the reset on 8 deg: moved %.3f cm at most; the motors hold %.1f / %.1f N.m of the %.1f the slope asks; the stop's brakes %s"), Most * 100.0,
+		Rig.Robot->Torque[0], Rig.Robot->Torque[1], Watch.Pull, Rig.Base->AreStopBrakesClosed() ? TEXT("still closed") : TEXT("lifted")));
+	TestTrue(*FString::Printf(TEXT("the robot does not roll at the reset (%.3f cm)"), Most * 100.0), Most < 0.002);
+	TestFalse(TEXT("no wheel was without a brake before its motor held the slope's pull"), Watch.bFreeWithoutTorque);
+	TestTrue(TEXT("the drive's hold has the robot: its brakes closed, the slope's pull on the motors beneath"), Rig.Drive->IsParkingBrakeEngaged() && FMath::Abs(Rig.Robot->Torque[0] - Watch.Pull) < 0.3 * Watch.Pull);
+	TestFalse(TEXT("...and with that torque the stop's own brakes have gone"), Rig.Base->AreStopBrakesClosed());
+	// Away again, against one that was never stopped.
+	Rig.Run(2.0, 0.0625, FVector2D(0.0, 0.6));
+	FSlopeDriveRig Never;
+	Never.bTickBase = true;
+	Never.Robot->Slope = FMath::DegreesToRadians(8.0);
+	Never.Run(4.0, 0.0625, FVector2D::ZeroVector);
+	Never.Run(2.0, 0.0625, FVector2D(0.0, 0.6));
+	TestTrue(*FString::Printf(TEXT("driven off, it goes as one never stopped (%.1f against %.1f cm/s after 2 s)"), Rig.Robot->Speed * 100.0, Never.Robot->Speed * 100.0),
+		Rig.Robot->Speed > 0.9 * Never.Robot->Speed && !Rig.Robot->bStopBrake[0] && !Rig.Robot->bBraked[0]);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopDrivePowerLoss, "Ramms.Stop.Drive.PowerLossGivesNoTorque", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopDrivePowerLoss::RunTest(const FString& Parameters)
+{
+	// Held across a 6 deg slope the drive's motors carry gravity's turning moment beneath the brakes (what the
+	// gravity feed would show). Power lost: nothing, on any step. Power back: cold, as at spawn.
+	FScopedDriveFixes Scope(AllFixes);
+	FSlopeDriveRig	  Rig;
+	if (!Rig.IsReady())
+	{
+		AddError(TEXT("the rig did not come up"));
+		return false;
+	}
+	Rig.bTickBase = true;
+	Rig.Robot->Slope = FMath::DegreesToRadians(6.0);
+	Rig.Robot->Heading = 0.5 * UE_DOUBLE_PI;
+	Rig.Run(3.0, 0.0625, FVector2D::ZeroVector);
+	Rig.Run(1.0, 0.0625, FVector2D(0.0, 0.5)); // driving across it: the loops carry the turning moment
+	const double Before = FMath::Max(FMath::Abs(Rig.Robot->Torque[0]), FMath::Abs(Rig.Robot->Torque[1]));
+	Rig.Base->SimulatePowerLoss();
+	FStopWatch Watch;
+	Watch.Watch(Rig);
+	// (The stick held on through the power loss.)
+	Rig.Run(5.0, 0.0625, FVector2D(0.0, 0.5));
+	TestTrue(*FString::Printf(TEXT("the motors were working before (%.1f N.m)"), Before), Before > 2.0);
+	TestEqual(TEXT("no power: no torque on any step, whatever the stick asks"), Watch.MostTorque, 0.0);
+	TestTrue(TEXT("...no loop, the brakes closed"), !Watch.bLoopRan && !Watch.bBrakeOpen && Rig.Base->IsPowerLost());
+	// A restore with the stick held is accepted and waits.
+	FString Note;
+	TestTrue(TEXT("a restore is accepted with the stick held"), Rig.Base->RestorePower(Note));
+	Rig.Run(2.0, 0.0625, FVector2D(0.0, 0.5));
+	TestTrue(*FString::Printf(TEXT("...and waits for it (%s)"), *Note), Rig.Base->IsPowerLost() && Rig.Base->IsPowerRestorePending() && Watch.MostTorque == 0.0);
+	const FVector2D Rest = PlaceOf(Rig);
+	// Let go: power comes back by itself, and the drive starts cold: its first second on the brakes with no torque,
+	// as at spawn, then its hold.
+	double FirstSecondTorque = 0.0;
+	int32  Frames = 0, RestoredAt = -1;
+	for (; Frames < 64; ++Frames)
+	{
+		Rig.Frame(0.0625, FVector2D::ZeroVector);
+		if (RestoredAt < 0 && !Rig.Base->IsPowerLost())
+		{
+			RestoredAt = Frames;
+			Watch.MostTorque = 0.0;
+		}
+		if (RestoredAt >= 0 && Frames - RestoredAt < 14)
+		{
+			FirstSecondTorque = FMath::Max(FirstSecondTorque, Watch.MostTorque);
+		}
+	}
+	// (This input reaches the drive directly, not through the control surface: there is no quiet time to wait
+	// out, only the stick at centre and the robot at rest, which it has been.)
+	TestTrue(*FString::Printf(TEXT("power came back by itself %.2f s after the stick was let go"), RestoredAt * 0.0625), RestoredAt >= 0 && RestoredAt <= 2);
+	TestTrue(*FString::Printf(TEXT("the drive's first second is the spawn's: braked, no torque (%.2f N.m)"), FirstSecondTorque), FirstSecondTorque == 0.0 && Rig.Drive->IsParkingBrakeEngaged());
+	Rig.Run(30.0, 0.0625, FVector2D::ZeroVector);
+	TestTrue(*FString::Printf(TEXT("and it stays put (%.3f cm in all)"), FVector2D::Distance(PlaceOf(Rig), Rest) * 100.0), FVector2D::Distance(PlaceOf(Rig), Rest) < 0.01);
+	Rig.Run(2.0, 0.0625, FVector2D(0.0, 0.5));
+	TestTrue(*FString::Printf(TEXT("driven, it goes (%.1f cm/s)"), Rig.Robot->Speed * 100.0), Rig.Robot->Speed > 0.2 && !Rig.Base->AreStopBrakesClosed());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopDriveStates, "Ramms.Stop.Drive.EStopInEveryDriveState", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopDriveStates::RunTest(const FString& Parameters)
+{
+	FScopedDriveFixes Scope(AllFixes);
+	struct FState
+	{
+		const TCHAR*					 Name;
+		TFunction<void(FSlopeDriveRig&)> Reach;
+	};
+	const double Dt = 0.0625;
+	const FState States[] = {
+		{ TEXT("the spawn's second"), [=](FSlopeDriveRig& Rig) { Rig.Run(0.3, Dt, FVector2D::ZeroVector); } },
+		{ TEXT("held on its brakes"), [=](FSlopeDriveRig& Rig) { Rig.Run(4.0, Dt, FVector2D::ZeroVector); } },
+		{ TEXT("accelerating"), [=](FSlopeDriveRig& Rig) {
+			 Rig.Run(2.0, Dt, FVector2D::ZeroVector);
+			 Rig.Run(0.25, Dt, FVector2D(0.0, 1.0));
+		 } },
+		{ TEXT("cruising"), [=](FSlopeDriveRig& Rig) {
+			 Rig.Run(2.0, Dt, FVector2D::ZeroVector);
+			 Rig.Run(3.0, Dt, FVector2D(0.0, 1.0));
+		 } },
+		{ TEXT("reversing"), [=](FSlopeDriveRig& Rig) {
+			 Rig.Run(2.0, Dt, FVector2D::ZeroVector);
+			 Rig.Run(3.0, Dt, FVector2D(0.0, -1.0));
+		 } },
+		{ TEXT("in the normal stop's ramp-in"), [=](FSlopeDriveRig& Rig) {
+			 Rig.Run(2.0, Dt, FVector2D::ZeroVector);
+			 Rig.Run(3.0, Dt, FVector2D(0.0, 1.0));
+			 Rig.Frame(Dt, FVector2D::ZeroVector);
+		 } },
+		{ TEXT("braking to rest"), [=](FSlopeDriveRig& Rig) {
+			 Rig.Run(2.0, Dt, FVector2D::ZeroVector);
+			 Rig.Run(3.0, Dt, FVector2D(0.0, 1.0));
+			 Rig.Run(0.25, Dt, FVector2D::ZeroVector);
+		 } },
+		{ TEXT("a standing turn"), [=](FSlopeDriveRig& Rig) {
+			 Rig.Run(2.0, Dt, FVector2D::ZeroVector);
+			 Rig.Run(2.0, Dt, FVector2D(1.0, 0.0));
+		 } },
+		{ TEXT("letting go of a hold"), [=](FSlopeDriveRig& Rig) {
+			 Rig.Run(4.0, Dt, FVector2D::ZeroVector);
+			 Rig.Frame(Dt, FVector2D(0.0, 0.5));
+		 } },
+		{ TEXT("held for a stance"), [=](FSlopeDriveRig& Rig) {
+			 Rig.Run(4.0, Dt, FVector2D::ZeroVector);
+			 Rig.Drive->HoldForStance(true);
+			 Rig.Run(0.5, Dt, FVector2D::ZeroVector);
+		 } },
+	};
+	for (const double SlopeDeg : { 0.0, 6.0 })
+	{
+		for (const FState& State : States)
+		{
+			FSlopeDriveRig Rig;
+			if (!Rig.IsReady())
+			{
+				AddError(TEXT("the rig did not come up"));
+				return false;
+			}
+			Rig.bTickBase = true;
+			Rig.Robot->Slope = FMath::DegreesToRadians(SlopeDeg);
+			State.Reach(Rig);
+			Rig.Base->TriggerEmergencyStop();
+			// Fired again, and a frame the clock does not advance over: nothing changes.
+			Rig.Base->TriggerEmergencyStop();
+			FStopWatch Watch;
+			Watch.Watch(Rig);
+			Rig.Drive->TickComponent(0.0f, LEVELTICK_All, nullptr);
+			Rig.Run(3.0, Dt, FVector2D::ZeroVector);
+			const FVector2D Rest = PlaceOf(Rig);
+			Rig.Run(10.0, Dt, FVector2D::ZeroVector);
+			const FString Case = FString::Printf(TEXT("%s on %.0f deg"), State.Name, SlopeDeg);
+			TestTrue(*FString::Printf(TEXT("%s: no torque (%.2f), no loop, brakes closed on every step"), *Case, Watch.MostTorque), Watch.MostTorque == 0.0 && !Watch.bLoopRan && !Watch.bBrakeOpen);
+			TestTrue(*FString::Printf(TEXT("%s: at rest in 3 s and still there 10 s on (%.3f cm)"), *Case, FVector2D::Distance(PlaceOf(Rig), Rest) * 100.0),
+				FMath::Abs(Rig.Robot->Speed) < 1e-3 && FMath::Abs(Rig.Robot->YawRate) < 1e-3 && FVector2D::Distance(PlaceOf(Rig), Rest) < 0.005);
+			Rig.Drive->HoldForStance(false);
+			TestTrue(*FString::Printf(TEXT("%s: the reset is taken"), *Case), ResetStop(Rig));
+			Rig.Run(5.0, Dt, FVector2D::ZeroVector);
+			TestTrue(*FString::Printf(TEXT("%s: 5 s after the reset it has moved %.3f cm"), *Case, FVector2D::Distance(PlaceOf(Rig), Rest) * 100.0), FVector2D::Distance(PlaceOf(Rig), Rest) < 0.015);
+			Rig.Run(2.0, Dt, FVector2D(0.0, 1.0));
+			TestTrue(*FString::Printf(TEXT("%s: and drives away (%.1f cm/s)"), *Case, Rig.Robot->Speed * 100.0), Rig.Robot->Speed > 0.3 && !Rig.Base->AreStopBrakesClosed());
+		}
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopDriveChair, "Ramms.Stop.Drive.ChairLikeBackend", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopDriveChair::RunTest(const FString& Parameters)
+{
+	// A backend that keeps no stop and holds no wheel with torque (it parks on its brakes): the robot base carries
+	// the stop out with the calls it has -- the wheels' motors at nothing, their one brake closed -- and a
+	// controller releasing its own brake request does not open it.
+	FScopedDriveFixes Scope(AllFixes);
+	for (const bool bPowerLoss : { false, true })
+	{
+		FSlopeDriveRig Rig;
+		if (!Rig.IsReady())
+		{
+			AddError(TEXT("the rig did not come up"));
+			return false;
+		}
+		Rig.bTickBase = true;
+		Rig.Robot->bKeepsStops = false;
+		Rig.Robot->bSimulatesJoints = false;
+		Rig.Robot->bReportsGround = false;
+		Rig.Robot->Slope = FMath::DegreesToRadians(5.0);
+		Rig.Run(2.0, 0.0625, FVector2D::ZeroVector);
+		Rig.Run(3.0, 0.0625, FVector2D(0.0, 1.0));
+		if (bPowerLoss)
+		{
+			Rig.Base->SimulatePowerLoss();
+		}
+		else
+		{
+			Rig.Base->TriggerEmergencyStop();
+		}
+		double Most = 0.0;
+		bool   bOpen = false;
+		Rig.AfterPhysicsStep = [&]() {
+			Most = FMath::Max3(Most, FMath::Abs(Rig.Robot->Torque[0]), FMath::Abs(Rig.Robot->Torque[1]));
+			bOpen |= !Rig.Robot->bBraked[0] || !Rig.Robot->bBraked[1];
+		};
+		Rig.Run(3.0, 0.0625, FVector2D(0.0, 1.0)); // the stick held on
+		const FVector2D Rest = PlaceOf(Rig);
+		Rig.Run(30.0, 0.0625, FVector2D::ZeroVector);
+		const TCHAR* Kind = bPowerLoss ? TEXT("power loss") : TEXT("e-stop");
+		TestTrue(*FString::Printf(TEXT("%s: the wheels' motors at nothing (%.2f N.m), their brakes closed throughout"), Kind, Most), Most == 0.0 && !bOpen && Rig.Robot->StopCalls == 0);
+		TestTrue(*FString::Printf(TEXT("%s: it stays put on the slope (%.3f cm in 30 s)"), Kind, FVector2D::Distance(PlaceOf(Rig), Rest) * 100.0), FVector2D::Distance(PlaceOf(Rig), Rest) < 0.01);
+		if (bPowerLoss)
+		{
+			FString Note;
+			Rig.Base->RestorePower(Note);
+			Rig.Run(1.5, 0.0625, FVector2D::ZeroVector);
+		}
+		else
+		{
+			TestTrue(TEXT("reset"), ResetStop(Rig));
+		}
+		TestTrue(*FString::Printf(TEXT("%s: running again, the brakes still closed"), Kind), Rig.Base->GetStopState() == ERammsStopState::Running && Rig.Base->AreStopBrakesClosed() && !bOpen);
+		Rig.Run(10.0, 0.0625, FVector2D::ZeroVector);
+		TestTrue(*FString::Printf(TEXT("%s: 10 s on, still braked and still there (%.3f cm)"), Kind, FVector2D::Distance(PlaceOf(Rig), Rest) * 100.0),
+			!bOpen && FVector2D::Distance(PlaceOf(Rig), Rest) < 0.01);
+		Rig.AfterPhysicsStep = nullptr;
+		Rig.Run(2.0, 0.0625, FVector2D(0.0, 1.0));
+		TestTrue(*FString::Printf(TEXT("%s: driven, the brakes open and it goes (%.1f cm/s)"), Kind, Rig.Robot->Speed * 100.0),
+			Rig.Robot->Speed > 0.2 && !Rig.Robot->bBraked[0] && !Rig.Robot->bBraked[1] && !Rig.Base->AreStopBrakesClosed());
 	}
 	return true;
 }

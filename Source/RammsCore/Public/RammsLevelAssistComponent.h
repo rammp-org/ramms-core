@@ -8,6 +8,7 @@
 #include "RammsLevelTypes.h"
 #include "Templates/PimplPtr.h"
 
+#include "RammsRobotStop.h"
 #include "RammsLevelAssistComponent.generated.h"
 
 class URammsRobotBaseComponent;
@@ -159,7 +160,7 @@ namespace RammsLevel
  * design notes above). Switched by the level.assist control.
  */
 UCLASS(ClassGroup = (Ramms), meta = (BlueprintSpawnableComponent))
-class RAMMSCORE_API URammsLevelAssistComponent : public UActorComponent, public IRammsControlContributor
+class RAMMSCORE_API URammsLevelAssistComponent : public UActorComponent, public IRammsControlContributor, public IRammsStopParticipant
 {
 	GENERATED_BODY()
 
@@ -295,6 +296,12 @@ public:
 	virtual bool  ReadTarget(FName Id, float& OutTarget) const override;
 	virtual bool  ReadControlText(FName Id, FText& OutText) const override;
 	virtual int32 GetControlOrder() const override;
+
+	// --- IRammsStopParticipant: the robot's emergency stop and power loss (RammsRobotStop.h) ---
+	virtual void  OnRobotStopped(ERammsStopCause Cause) override;
+	virtual void  OnRobotPowerRestored() override;
+	virtual void  OnRobotStopCleared() override;
+	virtual int32 GetStopOrder() const override { return -20; }
 
 private:
 	URammsRobotBaseComponent* EnsureBase() const;

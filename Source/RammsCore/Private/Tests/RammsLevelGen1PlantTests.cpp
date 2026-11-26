@@ -48,6 +48,7 @@ struct FRammsRammpGen1CurbTestAccess
 	}
 	static void	 Finish(URammsRammpGen1CurbController& Curb, bool bAborted, const TCHAR* Why) { Curb.Finish(bAborted, Why); }
 	static bool	 IsCrossing(const URammsRammpGen1CurbController& Curb) { return Curb.IsCrossing(); }
+	static bool	 CanStart(const URammsRammpGen1CurbController& Curb, FString& OutWhy) { return Curb.CanStart(OutWhy); }
 	static bool	 IsStartPending(const URammsRammpGen1CurbController& Curb) { return Curb.bStartPending; }
 	static float StartCommand(const URammsRammpGen1CurbController& Curb, int32 Lift) { return Curb.StartCmd[Lift]; }
 	/** The debug view's commanded height of the drive wheels (cm, the table's). */
@@ -1562,6 +1563,167 @@ bool FRammsLevelAssistGen1Preference::RunTest(const FString& Parameters)
 	TestEqual(TEXT("... by what level.speed_scale shows, on every frame"), Differing, 0);
 	R.Frames(300);
 	TestEqual(TEXT("level again: the drive at full speed"), R.Drive->GetDriveSpeedScale(), 1.0f);
+	return true;
+}
+
+// ---- the robot's stops (RammsRobotStop.h): this robot's curb crossing and its lift controller in one ----
+
+// Catches: a crossing that runs on through a stop, or is taken up again when the stop is left; one that may be
+// started in a stop; a curb controller that tells a lift something while the robot is stopped, or does not say why
+// it stopped.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopGen1Crossing, "Ramms.Stop.Curb.ACrossingEndsWhereItStands", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopGen1Crossing::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelGen1Tests;
+	for (const bool bPowerLoss : { false, true })
+	{
+		const TCHAR* Kind = bPowerLoss ? TEXT("power loss") : TEXT("emergency stop");
+		FGen1Rig	 R(/*bWithLevel=*/false);
+		if (!TestTrue(TEXT("the made-up robot of the Gen1 kind"), R.IsReady()))
+		{
+			return false;
+		}
+		R.Log->SimTime = 100.0;
+		const auto Run = [&R](int32 Frames) {
+			for (int32 Index = 0; Index < Frames; ++Index)
+			{
+				// (The base's tick alone, not the rig's whole frame: that poses the chassis from what the lifts are
+				// told, and with no power they are told nothing.)
+				R.Log->SimTime += 1.0 / 30.0;
+				R.CurbTick();
+				R.Tick(1.0f / 30.0f);
+			}
+		};
+		{
+			// With nothing going on its status says the robot is stopped all the same (a rider who asks for a crossing
+			// then reads why there is none).
+			FGen1Rig Idle(/*bWithLevel=*/false);
+			if (Idle.IsReady())
+			{
+				Idle.Log->SimTime = 100.0;
+				Idle.CurbTick();
+				Idle.Tick(1.0f / 30.0f);
+				if (bPowerLoss)
+				{
+					Idle.Base->SimulatePowerLoss();
+				}
+				else
+				{
+					Idle.Base->TriggerEmergencyStop();
+				}
+				ERammsControlTextSeverity IdleSeverity = ERammsControlTextSeverity::Info;
+				const FString			  IdleStatus = Idle.Curb->GetStatusLine(IdleSeverity);
+				TestTrue(*FString::Printf(TEXT("%s with no crossing: the status says so (%s)"), Kind, *IdleStatus),
+					IdleStatus.Contains(bPowerLoss ? TEXT("power lost") : TEXT("emergency stop")) && IdleSeverity == ERammsControlTextSeverity::Fault);
+			}
+		}
+		FString Why;
+		if (!TestTrue(*FString::Printf(TEXT("a crossing is committed (%s)"), *Why), FRammsRammpGen1CurbTestAccess::Commit(*R.Curb, Why)))
+		{
+			return false;
+		}
+		Run(3);
+		if (!TestTrue(TEXT("the crossing has the robot"), FRammsRammpGen1CurbTestAccess::IsCrossing(*R.Curb)))
+		{
+			return false;
+		}
+		if (bPowerLoss)
+		{
+			R.Base->SimulatePowerLoss();
+		}
+		else
+		{
+			R.Base->TriggerEmergencyStop();
+		}
+		TestFalse(*FString::Printf(TEXT("%s: the crossing is over at once"), Kind), FRammsRammpGen1CurbTestAccess::IsCrossing(*R.Curb) || FRammsRammpGen1CurbTestAccess::IsStartPending(*R.Curb));
+		Run(2);
+		const int32				  Before = R.LiftPushes();
+		ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
+		const FString			  Status = R.Curb->GetStatusLine(Severity);
+		TestTrue(*FString::Printf(TEXT("%s: its status says why it stopped (%s)"), Kind, *Status), Status.Contains(bPowerLoss ? TEXT("power lost") : TEXT("emergency stop")));
+		TestTrue(*FString::Printf(TEXT("%s: no crossing may be started (%s)"), Kind, *Why), !R.Curb->StartCrossing(Why) && Why.Contains(bPowerLoss ? TEXT("no power") : TEXT("emergency stop")));
+		TestFalse(*FString::Printf(TEXT("%s: nor committed past the question"), Kind), FRammsRammpGen1CurbTestAccess::IsCrossing(*R.Curb) || FRammsRammpGen1CurbTestAccess::IsStartPending(*R.Curb));
+		Run(60);
+		TestEqual(*FString::Printf(TEXT("%s: no lift is told anything while it lasts"), Kind), R.LiftPushes(), Before);
+		if (bPowerLoss)
+		{
+			FString Note;
+			R.Base->RestorePower(Note);
+		}
+		bool bLeft = false;
+		for (int32 Index = 0; Index < 120 && !bLeft; ++Index)
+		{
+			Run(1);
+			bLeft = bPowerLoss ? !R.Base->IsStopActive() : R.Base->ResetEmergencyStop(Why);
+		}
+		if (!TestTrue(*FString::Printf(TEXT("%s: the stop is left (%s)"), Kind, *Why), bLeft))
+		{
+			return false;
+		}
+		Run(60);
+		TestFalse(*FString::Printf(TEXT("%s: left, the crossing is not taken up again"), Kind), FRammsRammpGen1CurbTestAccess::IsCrossing(*R.Curb) || FRammsRammpGen1CurbTestAccess::IsStartPending(*R.Curb));
+		Why.Reset();
+		FRammsRammpGen1CurbTestAccess::CanStart(*R.Curb, Why);
+		TestFalse(*FString::Printf(TEXT("%s: left, a crossing is not refused for the stop (%s)"), Kind, *Why), Why.Contains(TEXT("emergency stop")) || Why.Contains(TEXT("no power")));
+	}
+	return true;
+}
+
+// Catches: a lift's ramp running on beneath a stop (its place moving while no motor may be told, so that the lift
+// steps to it, or goes on to its target, the moment the stop is reset).
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopGen1Lifts, "Ramms.Stop.Lifts.ARampEndsWhereItWasHeld", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopGen1Lifts::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelGen1Tests;
+	const float Dt = 1.0f / 30.0f;
+	FGen1Rig	R(/*bWithLevel=*/false);
+	if (!TestTrue(TEXT("the made-up robot of the Gen1 kind with its lift controller"), R.IsReady() && R.AddLiftController()))
+	{
+		return false;
+	}
+	R.Log->SimTime = 100.0;
+	const auto Run = [&R, Dt](int32 Frames) {
+		for (int32 Index = 0; Index < Frames; ++Index)
+		{
+			R.Log->SimTime += Dt;
+			R.Frame(Dt);
+		}
+	};
+	Run(5);
+	const float Start = R.Baseline(ElevatorL);
+	R.LiftController->SetAngularMotorTarget(ElevatorL, FMath::RadiansToDegrees(StanceElevator) + 9.0f); // half a second at the lift's speed
+	Run(6);
+	const float Moved = R.Baseline(ElevatorL) - Start;
+	if (!TestTrue(*FString::Printf(TEXT("the lift is on its way (%.4f rad of %.4f)"), Moved, FMath::DegreesToRadians(9.0f)), Moved > 0.02f && Moved < FMath::DegreesToRadians(9.0f) - 0.02f))
+	{
+		return false;
+	}
+	R.Base->TriggerEmergencyStop();
+	Run(2);
+	const float Held = R.Baseline(ElevatorL);
+	Run(60); // (two seconds: the ramp would have ended)
+	TestEqual(TEXT("stopped: the lift is told nothing more"), R.Baseline(ElevatorL), Held, 1.0e-6f);
+	R.LiftController->SetAngularMotorTarget(ElevatorL, FMath::RadiansToDegrees(StanceElevator) + 9.0f);
+	Run(10);
+	TestEqual(TEXT("stopped: nor when it is asked to move"), R.Baseline(ElevatorL), Held, 1.0e-6f);
+	FString Why;
+	bool	bReset = false;
+	for (int32 Index = 0; Index < 120 && !bReset; ++Index)
+	{
+		Run(1);
+		bReset = R.Base->ResetEmergencyStop(Why);
+	}
+	if (!TestTrue(*FString::Printf(TEXT("the stop is reset (%s)"), *Why), bReset))
+	{
+		return false;
+	}
+	Run(60);
+	TestEqual(TEXT("reset: the lift stays where it was held, its old target forgotten"), R.Baseline(ElevatorL), Held, 1.0e-6f);
+	// Asked again it goes, from there, at its speed.
+	R.LiftController->SetAngularMotorTarget(ElevatorL, FMath::RadiansToDegrees(StanceElevator) + 9.0f);
+	R.Log->SimTime += Dt;
+	R.Frame(Dt);
+	TestEqual(TEXT("reset: asked again, its first step is one tick of its speed from there"), R.Baseline(ElevatorL) - Held, FMath::DegreesToRadians(18.0f) * Dt, 2.0e-4f);
 	return true;
 }
 

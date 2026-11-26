@@ -7,6 +7,7 @@
 #include "Ramms5BarLinkageSpec.h"
 #include "RammsControlContributor.h"
 #include "RammsControlIds.h"
+#include "RammsRobotStop.h"
 #include "Ramms5BarLinkageController.generated.h"
 
 class URammsRobotBaseComponent;
@@ -23,7 +24,7 @@ class URammsRobotBaseComponent;
  * robot actor; each names its own two motor Ids.
  */
 UCLASS(ClassGroup = (Ramms), meta = (BlueprintSpawnableComponent))
-class RAMMSCORE_API URamms5BarLinkageController : public UActorComponent, public IRammsControlContributor
+class RAMMSCORE_API URamms5BarLinkageController : public UActorComponent, public IRammsControlContributor, public IRammsStopParticipant
 {
 	GENERATED_BODY()
 
@@ -309,6 +310,12 @@ public:
 	virtual bool  ReadTarget(FName Id, float& OutTarget) const override;
 	virtual void  GetClaimedMotorIds(TArray<FName>& OutIds) const override;
 	virtual int32 GetControlOrder() const override { return 10; }
+
+	// --- IRammsStopParticipant: the robot's emergency stop and power loss (RammsRobotStop.h) ---
+	virtual void  OnRobotStopped(ERammsStopCause Cause) override;
+	virtual void  OnRobotPowerRestored() override;
+	virtual void  OnRobotStopCleared() override;
+	virtual int32 GetStopOrder() const override { return 0; }
 	virtual void  SetContributionSuspended(bool bSuspended) override;
 	virtual bool  IsContributionSuspended() const override { return bSuspended; }
 	/** Yes: SetContributionSuspended below really does let go of the hips. */

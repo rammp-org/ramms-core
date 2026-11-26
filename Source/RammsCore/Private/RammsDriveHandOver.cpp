@@ -333,16 +333,16 @@ namespace RammsDrive
 		return 2.0 * Ground.CentreRightM * NetForceN / Ground.TrackM;
 	}
 
-	double BrakingPitchShareNow()
+	double BrakingPitchShareNow(double Authored)
 	{
 		const float Set = CVarRammsDriveBrakePitchShare.GetValueOnGameThread();
-		return Set < 0.0f ? BrakingPitchShare : static_cast<double>(Set);
+		return Set < 0.0f ? FMath::Clamp(Authored, 0.0, 2.0) : static_cast<double>(Set);
 	}
 
-	double TorqueDecelShareNow()
+	double TorqueDecelShareNow(double Authored)
 	{
 		const float Set = CVarRammsDriveBrakeTorqueShare.GetValueOnGameThread();
-		return Set <= 0.0f ? TorqueDecelShare : FMath::Min(static_cast<double>(Set), 1.0);
+		return Set <= 0.0f ? FMath::Clamp(Authored, 0.05, 1.0) : FMath::Min(static_cast<double>(Set), 1.0);
 	}
 
 	double GripBrakingDecel(const FDriveGround& Ground, double TravelSign, double GripShare, double PitchShare)
@@ -917,7 +917,7 @@ namespace RammsDrive
 		return bHeld ? FMath::Clamp(-Gain * (Angle - Anchor), -MaxRate, MaxRate) : 0.0;
 	}
 
-	FTorqueHoldGains TorqueHoldGains(double InertiaKgM2, double MaxTorqueNm, double RadiusCm, double DecelCmS2, double RampInSeconds, double TaperSeconds)
+	FTorqueHoldGains TorqueHoldGains(double InertiaKgM2, double MaxTorqueNm, double RadiusCm, double DecelCmS2, double RampInSeconds, double TaperSeconds, double TorqueShare)
 	{
 		// A second-order loop on the wheel's angle: about 6 rad/s, damped 0.8, its
 		// integral (what holds a slope's pull at no error) over half a second.
@@ -940,7 +940,7 @@ namespace RammsDrive
 		// back once the target had stopped.
 		if (G.MaxTorque > 0.0)
 		{
-			G.Decel = FMath::Min(G.Decel, TorqueDecelShareNow() * G.MaxTorque / J);
+			G.Decel = FMath::Min(G.Decel, TorqueShare * G.MaxTorque / J);
 		}
 		G.Inertia = J;
 		G.RampInSeconds = FMath::Max(RampInSeconds, 0.0);
@@ -1336,6 +1336,14 @@ namespace RammsDrive
 		Paused = 0.0;
 		SinceAsked = 0.0;
 		ResetStages();
+	}
+
+	void FModeSwitcher::Abandon(ISwitchHost& Host, const FString& Why, const FSwitchConfig& Config)
+	{
+		if (Phase != ESwitchPhase::Idle)
+		{
+			Cancel(Host, Why, /*bRestore=*/false, Config);
+		}
 	}
 
 	void FModeSwitcher::ResetStages()

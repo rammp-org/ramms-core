@@ -131,6 +131,9 @@ namespace RammsLevel
 		 *  YieldTo (YieldSeatTo): the take-over is then past undoing exactly. */
 		bool bSeatYielded = false;
 
+		/** The robot's emergency stop is being latched: the one step that freezes the law (its attitude taken as
+		 *  not read, so that it holds what it has). */
+		bool bStopFreeze = false;
 		/** The physics clock at the last tick, and time as the ticks have
 		 *  counted it (for an attitude reading that does not say when it was
 		 *  taken). */
@@ -393,6 +396,13 @@ void URammsLevelAssistComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	{
 		return;
 	}
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		// The robot is stopped (its emergency stop, a power loss): the law is not stepped. Its first step after
+		// takes the frame's time, not the stop's.
+		R.LastSimTime = -1.0;
+		return;
+	}
 	// A hand-back's figures are for the mode switch made in the same call.
 	R.HandBackLeftDeg.Reset();
 	if (ThisTickFunction && !R.bGroupSaid)
@@ -465,7 +475,7 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 	// A step in the middle of a frame (a yield, a hand-back) takes no time.
 	double	  Dt = ClockDt;
 	FAttitude Attitude;
-	In.bAttitudeValid = R.Attitude && R.Attitude->Read(Attitude);
+	In.bAttitudeValid = !R.bStopFreeze && R.Attitude && R.Attitude->Read(Attitude);
 	R.TickSeconds += ClockDt;
 	if (In.bAttitudeValid)
 	{
@@ -1140,6 +1150,11 @@ FVector2D URammsLevelAssistComponent::GetPreferenceDeg() const
 FString URammsLevelAssistComponent::GetStatusLine(ERammsControlTextSeverity& OutSeverity) const
 {
 	const RammsLevel::FAssistRuntime& R = *Runtime;
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		OutSeverity = ERammsControlTextSeverity::Attention;
+		return StopBase->IsPowerLost() ? FString(TEXT("Off: no power")) : FString(TEXT("Holding: emergency stop"));
+	}
 	RammsLevel::FStatusFacts		  Facts;
 	Facts.Status = R.Last.Status;
 	Facts.OffReferenceDeg = RammsLevel::Inclination(R.Last.AttitudeDeg - R.LawTuning.LevelReferenceDeg);
@@ -1285,4 +1300,64 @@ bool URammsLevelAssistComponent::ReadControlText(FName Id, FText& OutText) const
 	ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
 	OutText = FText::FromString(GetStatusLine(Severity));
 	return true;
+}
+
+// --- IRammsStopParticipant ----------------------------------------------------
+
+void URammsLevelAssistComponent::OnRobotStopped(ERammsStopCause Cause)
+{
+	RammsLevel::FAssistRuntime& R = *Runtime;
+	if (!R.Plant)
+	{
+		return;
+	}
+	if (Cause == ERammsStopCause::EmergencyStop)
+	{
+		// Frozen where it is: one step with the attitude taken as not read, on which the law holds what it has.
+		// Its offsets stay on the motors (the robot base holds each leg where it stands, the plane in it); with
+		// the reset the law takes the attitude it then finds as its start and walks on from there.
+		R.bStopFreeze = true;
+		StepLaw(0.0, false, false);
+		R.bStopFreeze = false;
+		return;
+	}
+	// No power: the base has dropped the offset layer and every command with it. The legs stand where their
+	// brakes hold them; nothing of the law, a taker, or what was folded for one outlives it.
+	R.Law.Reset();
+	R.Last = RammsLevel::FOutputs();
+	if (R.bClaimed)
+	{
+		RemoveTickPrerequisites();
+		R.bClaimed = false;
+	}
+	R.SlowedModes.Reset();
+	R.Taker.Reset();
+	R.bTakerSeenActive = false;
+	R.TakerTicks = 0;
+	R.TakerNested = 0;
+	R.PreYieldLaw.Reset();
+	R.PreYieldLast.Reset();
+	R.PreYieldAttitudeDeg.Reset();
+	R.bFoldedMotors = false;
+	R.bSeatYielded = false;
+	R.HandBackLeftDeg.Reset();
+	R.Plant->ForgetFold();
+	R.Motion.Reset();
+	R.bColdReset = true;
+	R.LastSimTime = -1.0;
+}
+
+void URammsLevelAssistComponent::OnRobotPowerRestored()
+{
+	// As at BeginPlay: the switch as authored, no preference; the law starts cold on its next step.
+	RammsLevel::FAssistRuntime& R = *Runtime;
+	R.bSwitch = bEnabledAtStart;
+	R.PreferenceDeg = FVector2D::ZeroVector;
+	R.bColdReset = true;
+	R.LastSimTime = -1.0;
+}
+
+void URammsLevelAssistComponent::OnRobotStopCleared()
+{
+	Runtime->LastSimTime = -1.0;
 }

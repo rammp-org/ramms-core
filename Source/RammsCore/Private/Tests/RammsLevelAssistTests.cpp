@@ -4666,4 +4666,208 @@ bool FRammsLevelAssistJoggedLinkageCarriedStayCarried::RunTest(const FString& Pa
 	return true;
 }
 
+// ---- the robot's stops (RammsRobotStop.h): the level assist and the drive mode selector in one ----
+
+// Catches: a level assist that says nothing of the stop it is held by; one that comes back from a power loss
+// switched on by whoever had it on (its switch is as authored after one, and nothing of its plane is kept); one
+// that does not level again on the ground it finds after a reset.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopLevelAssist, "Ramms.Stop.Level.HoldsInAStopAndStartsColdAfterAPowerLoss", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopLevelAssist::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelAssistTests;
+	using EState = RammsLevel::EState;
+	FLevelRig R(/*bWithCurb=*/true, /*bWithLevel=*/true, /*bStartOn=*/false);
+	if (!TestTrue(TEXT("the made-up robot with a level assist"), R.IsReady() && R.Level != nullptr && R.Level->HasBegunPlay()))
+	{
+		return false;
+	}
+	R.Log->SimTime = 100.0;
+	R.GroundDeg = FVector2D(3.0, -2.0);
+	R.PoseChassis(R.GroundDeg);
+	R.Level->SetAssistEnabled(true);
+	const auto Run = [&R](int32 Frames) {
+		for (int32 Index = 0; Index < Frames; ++Index)
+		{
+			FrameOnClock(R, nullptr);
+		}
+	};
+	Run(240);
+	if (!TestTrue(TEXT("levelled on the slope"), R.State() == EState::Active && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.1))
+	{
+		return false;
+	}
+
+	// The emergency stop: the plane it had stays in the legs, whatever the ground does under it, and it says why.
+	R.Base->TriggerEmergencyStop();
+	Run(2);
+	const FVector2D Held = R.CorrectionDeg();
+	const int32		Before = R.LegPushes();
+	R.GroundDeg = FVector2D(-1.0, 2.0);
+	Run(60);
+	ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
+	TestTrue(TEXT("stopped: the plane it had is still in the legs"), (R.CorrectionDeg() - Held).Size() <= 1.0e-6 && (Held - FVector2D(3.0, -2.0)).Size() <= 0.1);
+	TestEqual(TEXT("stopped: no leg motor is told anything"), R.LegPushes(), Before);
+	TestTrue(TEXT("stopped: it says it is holding for the emergency stop"), R.Level->GetStatusLine(Severity).Contains(TEXT("emergency stop")) && Severity == ERammsControlTextSeverity::Attention);
+	FString Why;
+	bool	bReset = false;
+	for (int32 Index = 0; Index < 120 && !bReset; ++Index)
+	{
+		Run(1);
+		bReset = R.Base->ResetEmergencyStop(Why);
+	}
+	if (!TestTrue(*FString::Printf(TEXT("the stop is reset (%s)"), *Why), bReset))
+	{
+		return false;
+	}
+	TestTrue(TEXT("reset: still switched on"), R.Level->IsAssistEnabled());
+	Run(300);
+	TestTrue(*FString::Printf(TEXT("reset: level on the ground it then finds (%.3f deg off)"), (R.GroundDeg - R.CorrectionDeg()).Size()),
+		R.State() == EState::Active && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.1);
+	TestFalse(TEXT("reset: it no longer speaks of a stop"), R.Level->GetStatusLine(Severity).Contains(TEXT("stop")));
+
+	// A power loss: it says so; with the power back its switch is as authored (off) and nothing of the plane is on
+	// the legs' commands (they stand where their brakes held them).
+	R.Base->SimulatePowerLoss();
+	Run(30);
+	TestTrue(TEXT("no power: it says so"), R.Level->GetStatusLine(Severity).Contains(TEXT("no power")));
+	FString Note;
+	R.Base->RestorePower(Note);
+	for (int32 Index = 0; Index < 120 && R.Base->IsStopActive(); ++Index)
+	{
+		Run(1);
+	}
+	if (!TestFalse(TEXT("the power is back"), R.Base->IsStopActive()))
+	{
+		return false;
+	}
+	Run(30);
+	TestFalse(TEXT("power back: the switch is as authored, off, though it was on when the power went"), R.Level->IsAssistEnabled());
+	TestTrue(TEXT("power back: not levelling"), R.State() != EState::Active && !R.Level->IsLevelling());
+	return true;
+}
+
+// Catches: a mode switch that runs on beneath a stop (its ramp's clock going while no motor may be told, so that
+// it ends without its stance taken, or takes it in one step with the reset); a drive mode selected in a stop; a
+// stance taken up again by itself when the stop is left; one taken at its ordinary pace after one.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopSelectorFrozenSwitch, "Ramms.Stop.Selector.ASwitchStoppedWaitsToBeAskedAgain", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopSelectorFrozenSwitch::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelAssistTests;
+	const float Dt = 1.0f / 30.0f;
+	FLevelRig	R(/*bWithCurb=*/true, /*bWithLevel=*/true, /*bStartOn=*/false, /*bWithSeat=*/true);
+	if (!TestTrue(TEXT("the made-up robot"), R.IsReady() && R.Level != nullptr && R.Level->HasBegunPlay()))
+	{
+		return false;
+	}
+	R.Log->SimTime = 100.0;
+	R.StandSeat(0.0f, 0.0f, 0.0f);
+	const FRammsDriveStance			Stance = MotorStance(R);
+	URammsHolonomicDriveController* Holonomic = NewObject<URammsHolonomicDriveController>(R.Actor, TEXT("Holonomic"));
+	IRammsDriveMode*				HolonomicMode = Holonomic;
+	URammsDriveModeSelector*		Selector = NewObject<URammsDriveModeSelector>(R.Actor, TEXT("Selector"));
+	FRig::BeginPlayOf(*Selector);
+	Holonomic->LiftedStance = Stance;
+	const FName			HolonomicId = HolonomicMode->GetDriveModeId();
+	const TArray<FName> Cranks = { CrankFL, CrankFR, CrankRL, CrankRR };
+	TMap<FName, float>	Wanted;
+	for (const FName& Crank : Cranks)
+	{
+		Wanted.Add(Crank, R.Baseline(Crank));
+		R.Base->SetMotorCommand(Crank, R.Baseline(Crank) + 0.05f);
+	}
+	R.Tick();
+	const auto Run = [&R, Selector, Dt](int32 Frames) {
+		for (int32 Index = 0; Index < Frames; ++Index)
+		{
+			FrameOnClock(R, Selector, Dt);
+		}
+	};
+	const auto Told = [&R, &Cranks]() {
+		TArray<float> Out;
+		for (const FName& Crank : Cranks)
+		{
+			Out.Add(R.Baseline(Crank));
+		}
+		return Out;
+	};
+	const auto Same = [](const TArray<float>& A, const TArray<float>& B) {
+		for (int32 Index = 0; Index < A.Num(); ++Index)
+		{
+			if (!FMath::IsNearlyEqual(A[Index], B[Index], 1.0e-6f))
+			{
+				return false;
+			}
+		}
+		return A.Num() == B.Num();
+	};
+	const auto OffStance = [&R, &Cranks, &Wanted]() {
+		float Most = 0.0f;
+		for (const FName& Crank : Cranks)
+		{
+			Most = FMath::Max(Most, FMath::Abs(R.Baseline(Crank) - Wanted[Crank]));
+		}
+		return Most;
+	};
+	if (!TestTrue(TEXT("the drive mode is selected: its stance is on its way in"), Selector->SetActiveMode(HolonomicId)))
+	{
+		return false;
+	}
+	Run(6);
+	if (!TestTrue(*FString::Printf(TEXT("part of the way in (%.4f off its stance)"), OffStance()), Selector->IsSwitchingMode() && OffStance() > 0.005f && OffStance() < 0.05f))
+	{
+		return false;
+	}
+
+	// Stopped in the switch: frozen where it is, for as long as the stop lasts, and no mode may be selected.
+	R.Base->TriggerEmergencyStop();
+	Run(2);
+	const TArray<float> Frozen = Told();
+	Run(90); // (three seconds: the switch would have ended in one)
+	TestTrue(TEXT("stopped: the switch is frozen, not run out"), Selector->IsSwitchingMode());
+	TestTrue(*FString::Printf(TEXT("stopped: every crank is told what it was (%.4f off its stance)"), OffStance()), Same(Told(), Frozen) && OffStance() > 0.005f);
+	TestFalse(TEXT("stopped: a drive mode asked for is refused"), Selector->SetActiveMode(HolonomicId));
+	FString Why;
+	bool	bReset = false;
+	for (int32 Index = 0; Index < 120 && !bReset; ++Index)
+	{
+		Run(1);
+		bReset = R.Base->ResetEmergencyStop(Why);
+	}
+	if (!TestTrue(*FString::Printf(TEXT("the stop is reset (%s)"), *Why), bReset))
+	{
+		return false;
+	}
+
+	// Reset: nothing moves until a drive mode is asked for.
+	Run(90);
+	TestTrue(TEXT("reset: the stance waits to be asked for"), Selector->IsStancePending());
+	ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
+	TestTrue(TEXT("reset: the robot says what it waits for"), R.Base->GetStopStatus(Severity).Contains(TEXT("Select a drive mode")) && Severity == ERammsControlTextSeverity::Attention);
+	TestTrue(*FString::Printf(TEXT("reset: every crank is still told what it was (%.4f off its stance)"), OffStance()), Same(Told(), Frozen));
+
+	// Asked for: taken from where the joints are, no faster than the selector's pace after a stop.
+	if (!TestTrue(TEXT("the drive mode is selected again"), Selector->SetActiveMode(HolonomicId)))
+	{
+		return false;
+	}
+	TestFalse(TEXT("selected: no longer waiting"), Selector->IsStancePending() || R.Base->GetStopStatus(Severity).Contains(TEXT("Select a drive mode")));
+	int32 Frames = 0;
+	float LargestStep = 0.0f;
+	while (Selector->IsSwitchingMode() && Frames < 900)
+	{
+		const TArray<float> Last = Told();
+		Run(1);
+		++Frames;
+		const TArray<float> Now = Told();
+		for (int32 Index = 0; Index < Now.Num(); ++Index)
+		{
+			LargestStep = FMath::Max(LargestStep, FMath::Abs(Now[Index] - Last[Index]));
+		}
+	}
+	TestTrue(*FString::Printf(TEXT("selected: the stance is in (%.5f off) after %.2f s, no faster than %.1f s"), OffStance(), Frames * Dt, Selector->StanceRampSecondsAfterStop),
+		OffStance() <= 1.0e-4f && Frames * Dt >= 0.9f * Selector->StanceRampSecondsAfterStop && Frames < 900);
+	TestTrue(*FString::Printf(TEXT("selected: no crank is stepped (%.5f at most in a frame)"), LargestStep), LargestStep <= 0.05f / (0.5f * Selector->StanceRampSecondsAfterStop / Dt));
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

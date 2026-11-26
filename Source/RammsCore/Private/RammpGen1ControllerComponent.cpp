@@ -213,6 +213,13 @@ void URammpGen1ControllerComponent::TickComponent(float DeltaTime, ELevelTick Ti
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
 	RefreshConstraintCache();
+	if (IsUsingRobotBase() && RobotBase->IsStopActive())
+	{
+		// The robot is stopped (its emergency stop, a power loss): no ramp runs on, and none takes the stop's
+		// time when it is left.
+		LastSimTime = -1.0;
+		return;
+	}
 
 	// Ramp at the backend's clock when it keeps one: a simulator behind real time
 	// is slower than the game, and MaxSpeed is the mechanism's rate in sim time.
@@ -1204,4 +1211,24 @@ bool URammpGen1ControllerComponent::ReadTarget(FName Id, float& OutTarget) const
 		}
 	}
 	return false;
+}
+
+// --- IRammsStopParticipant ----------------------------------------------------
+
+void URammpGen1ControllerComponent::OnRobotStopped(ERammsStopCause /*Cause*/)
+{
+	// Every ramp ends where the base held its motor: targets and the ramps' own places are the commands.
+	SyncTargetsToCommands();
+}
+
+void URammpGen1ControllerComponent::OnRobotPowerRestored()
+{
+	SyncTargetsToCommands();
+	LastSimTime = -1.0;
+}
+
+void URammpGen1ControllerComponent::OnRobotStopCleared()
+{
+	SyncTargetsToCommands();
+	LastSimTime = -1.0;
 }

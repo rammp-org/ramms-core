@@ -247,6 +247,117 @@ This helps ensure that consistent code formatting is applied.
 
  ---
 
+## The normal stop, the emergency stop and a simulated power loss
+
+Three separate things stop a robot.
+
+### The normal stop (the stick let go)
+
+Each robot's drive is authored with its own stop, as a power chair's controller is
+programmed with a deceleration. On `URammsDifferentialDriveController`
+("Drive | Braking"):
+
+| property | default | what it is |
+|---|---|---|
+| `BrakeDeceleration` | 750 cm/s² | the programmed deceleration |
+| `BrakeRampInSeconds` | 0.1 s | its soft start (and taper) |
+| `BrakeMotorTorqueShare` | 0.8 | the most of the drive motors' torque the stop's deceleration may ask for; the rest is the loop's that keeps the wheels on it |
+| `BrakePitchShare` | 0.8 | the share of the load on the robot's other wheels that braking may take off them: under 1 every wheel stays on the ground; 0 switches the bound off |
+
+The stop brakes at the least of the four and of what the drive wheels grip (always).
+`GetLastStopDecelerationCmS2()` and `GetLastStopBound()` say what the last stop
+really braked at and which bound set it. The console variables
+`ramms.Drive.BrakeTorqueShare` and `ramms.Drive.BrakePitchShare` take the two
+shares' place on every robot, for A/B runs. On a backend without a torque hold or a
+reading of the ground (Chaos) the stop is the brake ramp at `BrakeDeceleration` and
+the two shares do nothing. A robot nobody re-authors stops exactly as before.
+
+The holonomic mode ramps its body velocity to rest; `StopDeceleration` and
+`StopYawDeceleration` (`URammsHolonomicDriveController`, "Holonomic | Holding";
+0: the hand-over rates, as before) set that rate, never above the hand-over rates:
+that mode has no reading of the ground to bound a harder stop.
+
+### The emergency stop and a simulated power loss
+
+Two latches on `URammsRobotBaseComponent` (`RammsRobotStop.h`), independent of each
+other:
+
+- **Emergency stop** (`TriggerEmergencyStop`, never refused): every drive command is
+  ignored; the wheels' motors are switched off and their brakes closed at the e-stop
+  value, with no bound for grip or pitching (they may lock and slide); every other
+  actuator is held under power exactly where its setpoint is; a curb crossing ends
+  where it is, the level assist freezes, a mode switch freezes. It latches until
+  `ResetEmergencyStop`, which is refused, saying why, while there is no power, a
+  motion input is off centre, or the robot has not been at rest.
+- **Simulated power loss** (`SimulatePowerLoss`): the wheels' brakes close the same
+  way, no motor gives any torque, every actuator is held by its own power-off brake,
+  and the controllers forget what they were doing. `RestorePower` is always
+  accepted and completes by itself once the motion inputs are at centre and the
+  robot is at rest. The controllers then start cold, as at spawn, and move nothing:
+  the initial drive mode is selected but its stance is taken only when a drive mode
+  is selected; the level assist returns to its authored switch with no preference;
+  a curb crossing must be asked for again. Where the joints do not already stand in
+  that stance (the power went in another mode, or with a joint the stance names
+  moved off it), the robot does not drive until a drive mode is selected, and its
+  stop status says so for as long (`Select a drive mode to go on ...`); the same
+  after a reset of an emergency stop that caught a mode switch part way.
+
+With both set the motors are in the power-loss condition; power back leaves the
+emergency stop, and the reset then leaves that. After a reset or a restore the
+wheels' stop brakes stay closed until a wheel is first given motor torque (the drive's
+own hold taking a slope's pull, or the rider driving off), so a stopped robot does
+not roll away at any point.
+
+Any input source or remote tool fires them through the control surface's **Safety**
+group, which every robot with a robot base carries:
+
+| control | kind | |
+|---|---|---|
+| `safety.estop` | action | the emergency stop; no source's hold on anything stands in its way |
+| `safety.reset` | action | reset it; false while refused |
+| `safety.power_loss` | action | the simulated power loss |
+| `safety.power_restore` | action | power back |
+| `safety.state` | read | 0 running, 1 emergency stop, 2 power lost, 3 both |
+| `safety.status` | text | what is happening and what it waits for, with its severity |
+
+While a latch is set the surface refuses every other control, unless its contributor
+says it moves nothing of the robot (`IRammsControlContributor::AllowsControlWhileStopped`:
+cameras, the simulation's own controls, a curb controller's debug view). The console
+has `Ramms.Stop.EStop`, `Ramms.Stop.Reset`, `Ramms.Stop.PowerLoss` and
+`Ramms.Stop.PowerRestore` for every robot in the world. No key or gamepad button is
+bound to them.
+
+**Brakes** are per motor, on its registry row (`FRammsMotorSpec`, "Motor | Brake"):
+`bHasPowerLossBrake` (default yes; no: at a stop the motor is switched off and its
+joint is free), `BrakeTorque` (a wheel's brake; on a position actuator its power-off
+brake's figure, 0: it does not slip) and `EStopBrakeTorque` (what a wheel's brake
+closes with at either stop; 0: `BrakeTorque`, and that being 0 too, what the motor
+can apply). The rest is the robot's `StopSettings` (`FRammsStopSettings`): the brake
+of an actuator with no figure, actuators without a row that have no brake, what a
+reset waits for (0.3 s of quiet inputs, 0.5 s at rest under 2 cm/s, 2 deg/s and
+0.2 rad/s, or cm/s on a slide; allowed all the same after 5 s of brakes slipping, so that the drive can
+hold the robot), and whether a simulation reset clears the latches (yes). Each of
+those rates is read as how far the chassis or the actuator went over the rest time,
+not from one sample to the next: a held joint that trembles where it stands, or a
+pose read with a little noise at a high tick rate, is at rest.
+
+**How it is enforced.** A backend that can keeps the whole stop in the physics every
+step (`IRammsActuationBackend::SetMotorStops`; MuJoCo: a switched-off actuator's gain
+and bias are zeroed, a held one is pinned at its command, a stop brake is the joint's
+friction raised, apart from the brakes controllers close), so that no writer on any
+thread can move a stopped actuator. The robot base refuses every motor write while a
+latch is set and tells the robot's controllers (`IRammsStopParticipant`) so that
+their own state is in order afterwards. On a backend that cannot (Chaos) the base
+carries the stop out with the calls it has: the wheels' motors at nothing and their
+brakes closed, the servos left holding. There a wheel's brake is a lock with no
+torque figure, a servo's drive is both its motor and its brake, and nothing is
+enforced at the physics rate. A robot without a robot base has no stop.
+
+Tests: `Ramms.Stop.*`, `Ramms.MuJoCo.Stop.*`, `Ramms.Drive.Plant.StopSetting` and
+its neighbours.
+
+ ---
+
 ## Sensor Components
 
 ### Time-of-Flight Sensor (`URammsToFSensorComponent`)

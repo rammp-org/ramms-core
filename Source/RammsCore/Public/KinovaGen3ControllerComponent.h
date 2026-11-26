@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
+#include "RammsRobotStop.h"
 #include "KinovaGen3ControllerComponent.generated.h"
 
 class USkeletalMesh;
@@ -211,7 +212,7 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FOnTargetActorPoseReached, AActor
  * Manages joint control, applies forces, tracks forward kinematics
  */
 UCLASS(ClassGroup = (Ramms), meta = (BlueprintSpawnableComponent))
-class RAMMSCORE_API UKinovaGen3ControllerComponent : public UActorComponent
+class RAMMSCORE_API UKinovaGen3ControllerComponent : public UActorComponent, public IRammsStopParticipant
 {
 	GENERATED_BODY()
 
@@ -757,6 +758,21 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Ramms|Kinova Gen3")
 	void SnapEndEffectorTargetToCurrentPose();
 
+	// --- IRammsStopParticipant: the robot's emergency stop and power loss (RammsRobotStop.h) ---
+	//
+	// On a robot with a robot base. Stopped, the arm stops where it is: every joint's target becomes the angle it
+	// reads, the end-effector target is not followed, and joint targets set meanwhile are ignored. Afterwards the
+	// end-effector target is taken afresh from the pose the arm is in. (This arm drives its joints' constraints
+	// itself: they hold alike under an emergency stop and a power loss; there is no separate brake to model.)
+	virtual void OnRobotStopped(ERammsStopCause Cause) override;
+	virtual void OnRobotPowerRestored() override;
+	virtual void OnRobotStopCleared() override;
+
+private:
+	/** The robot is stopped: the joints hold where they were, nothing new is followed. */
+	bool bStopHeld = false;
+
+public:
 	/**
 	 * Apply normalized teleoperation input to the end-effector target.
 	 * LinearInput is X/Y/Z in the chosen frame, AngularInput is Pitch/Yaw/Roll.

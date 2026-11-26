@@ -370,8 +370,9 @@ void UKinovaGen3ControllerComponent::TickComponent(float DeltaTime, ELevelTick T
 		return;
 	}
 
-	// Update control based on arm control mode
-	if (ArmControlMode == EArmControlMode::EndEffectorControl)
+	// Update control based on arm control mode (stopped, no end-effector target is followed: the joints hold
+	// the angles they were stopped at)
+	if (ArmControlMode == EArmControlMode::EndEffectorControl && !bStopHeld)
 	{
 		// If solver type changes, force a fresh solve
 		if (!bIKSolverTypeInitialized || IKSolverType != LastIKSolverType)
@@ -1753,6 +1754,10 @@ void UKinovaGen3ControllerComponent::DebugDraw()
 
 void UKinovaGen3ControllerComponent::SetJointTarget(int32 JointIndex, float TargetAngle)
 {
+	if (bStopHeld)
+	{
+		return; // the robot is stopped
+	}
 	if (Joints.IsValidIndex(JointIndex))
 	{
 		Joints[JointIndex].TargetAngle = TargetAngle;
@@ -1768,6 +1773,10 @@ void UKinovaGen3ControllerComponent::SetJointTarget(int32 JointIndex, float Targ
 
 void UKinovaGen3ControllerComponent::SetAllJointTargets(const TArray<double>& TargetAngles)
 {
+	if (bStopHeld)
+	{
+		return; // the robot is stopped
+	}
 	int32 NumToSet = FMath::Min(TargetAngles.Num(), Joints.Num());
 
 	if (TargetAngles.Num() != Joints.Num())
@@ -3658,4 +3667,34 @@ float UKinovaGen3ControllerComponent::ValidateFABRIKConstraints()
 	}
 
 	return MaxViolation;
+}
+
+// --- IRammsStopParticipant ----------------------------------------------------
+
+void UKinovaGen3ControllerComponent::OnRobotStopped(ERammsStopCause /*Cause*/)
+{
+	// Every joint held at the angle it reads now; nothing new is followed until the stop is left.
+	TArray<float> Angles;
+	GetCurrentJointAngles(Angles);
+	for (int32 i = 0; i < Joints.Num() && i < Angles.Num(); ++i)
+	{
+		Joints[i].TargetAngle = Angles[i];
+	}
+	bJointTargetsReached = false;
+	bStopHeld = true;
+}
+
+void UKinovaGen3ControllerComponent::OnRobotPowerRestored()
+{
+	// (Its joints' drives held it meanwhile: nothing to bring back.)
+}
+
+void UKinovaGen3ControllerComponent::OnRobotStopCleared()
+{
+	bStopHeld = false;
+	// The end-effector target from the pose the arm is in: one set while stopped is not followed.
+	if (ArmControlMode == EArmControlMode::EndEffectorControl && SkeletalMeshComponent && EndEffectorBoneName != NAME_None)
+	{
+		SnapEndEffectorTargetToCurrentPose();
+	}
 }

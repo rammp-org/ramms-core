@@ -217,6 +217,20 @@ void URammsDifferentialDriveController::TickComponent(float DeltaTime, ELevelTic
 			ReleaseElapsed = -1.0;
 		}
 	}
+	if (UsesBase() && BaseComponent->IsStopActive())
+	{
+		// The robot is stopped (its emergency stop, a power loss): measured as ever, nothing driven. Its wheels
+		// are the stop's, on their brakes.
+		bIsBraking = true;
+		LeftWheelState.AppliedTorque = RightWheelState.AppliedTorque = 0.0f;
+		LeftWheelState.TargetAngularVelocity = RightWheelState.TargetAngularVelocity = 0.0f;
+		bPendingSeed = false;
+		bSpeedLoopsLive = false;
+		bBrakeRamp = false;
+		bBrakeRampStepped = false;
+		UpdateOdometry(ControlDt);
+		return;
+	}
 	CarryWeight = 0.0f;
 	bool bCarryGrace = false;
 	bool bKeepSeed = false;
@@ -1217,9 +1231,19 @@ void URammsDifferentialDriveController::StepHold(double DeltaSeconds)
 		Decel = FMath::Min(Decel, FMath::Max(HoldGripDecel, HoldDecelerationCmS2));
 	}
 	const double RampIn = bRamp ? static_cast<double>(BrakeRampInSeconds) : 0.0;
-	RammsDrive::FTorqueHoldGains GainsL = RammsDrive::TorqueHoldGains(Inertia, HoldTorque(LeftMotorId, LeftMotorParams), Radius, Decel, RampIn, RampIn);
-	RammsDrive::FTorqueHoldGains GainsR = RammsDrive::TorqueHoldGains(Inertia, HoldTorque(RightMotorId, RightMotorParams), Radius, Decel, RampIn, RampIn);
+	// (The robot's own stop: the share of the motors' torque its deceleration may ask for.)
+	const double				 TorqueShare = RammsDrive::TorqueDecelShareNow(BrakeMotorTorqueShare);
+	RammsDrive::FTorqueHoldGains GainsL = RammsDrive::TorqueHoldGains(Inertia, HoldTorque(LeftMotorId, LeftMotorParams), Radius, Decel, RampIn, RampIn, TorqueShare);
+	RammsDrive::FTorqueHoldGains GainsR = RammsDrive::TorqueHoldGains(Inertia, HoldTorque(RightMotorId, RightMotorParams), Radius, Decel, RampIn, RampIn, TorqueShare);
 	GainsL.bLegacyTiming = GainsR.bLegacyTiming = (Fixes & RammsDrive::FixHoldTiming) == 0;
+	if (HoldLeft->TargetRate != 0.0 || HoldRight->TargetRate != 0.0)
+	{
+		// What this stop brakes at and which bound set it: read-outs only.
+		const double Programmed = bRamp ? static_cast<double>(BrakeDeceleration) : HoldDecelerationCmS2;
+		LastStopDecel = FMath::Min(GainsL.Decel, GainsR.Decel) * Radius;
+		LastStopBound = LastStopDecel < Decel - 1e-6 ? ERammsStopBound::MotorTorque
+													 : (bGrip && Decel < Programmed ? (bHoldGripByPitch ? ERammsStopBound::Pitch : ERammsStopBound::Grip) : ERammsStopBound::Programmed);
+	}
 	if (bGrip)
 	{
 		GainsL.MaxDecel = GainsR.MaxDecel = FMath::Max(HoldGripDecel, HoldDecelerationCmS2) / Radius;
@@ -1371,11 +1395,14 @@ void URammsDifferentialDriveController::ReadHoldGrip()
 		return;
 	}
 	// (Nothing to say where the robot stands this tick -- the rest of it off the ground for a moment: asked again on the next.)
-	const double Bound = RammsDrive::GripBrakingDecel(*DriveGround, HoldTravelSign, RammsDrive::BrakingGripShare, RammsDrive::BrakingPitchShareNow());
+	const double Bound = RammsDrive::GripBrakingDecel(*DriveGround, HoldTravelSign, RammsDrive::BrakingGripShare, RammsDrive::BrakingPitchShareNow(BrakePitchShare));
 	if (Bound >= 0.0)
 	{
 		bHoldGripRead = true;
 		HoldGripDecel = Bound;
+		// (For the read-out: was it the tyres or the pitching that bound it?)
+		const double Tyres = RammsDrive::GripBrakingDecel(*DriveGround, HoldTravelSign, RammsDrive::BrakingGripShare, 0.0);
+		bHoldGripByPitch = Tyres < 0.0 || Bound < Tyres - 1e-9;
 	}
 }
 
@@ -2218,4 +2245,76 @@ void URammsDifferentialDriveController::GetClaimedMotorIds(TArray<FName>& OutIds
 	}
 	OutIds.Add(LeftMotorId);
 	OutIds.Add(RightMotorId);
+}
+
+// --- IRammsStopParticipant ----------------------------------------------------
+
+void URammsDifferentialDriveController::OnRobotStopped(ERammsStopCause /*Cause*/)
+{
+	// Whatever it was doing ends where it is: a hold, a release fading, a seed waiting, the speed loops, the brake
+	// ramp, a carried motion, anyone's request to go slower. Its own request on the brakes goes: the stop's
+	// holds the wheels, and this one opens nothing (URammsRobotBaseComponent::SetMotorBrake).
+	HoldLeft->End();
+	HoldRight->End();
+	ReleaseElapsed = -1.0;
+	SeedExpires = -1.0;
+	bPendingSeed = false;
+	bSpeedLoopsLive = false;
+	bStoodDownHeld = false;
+	bBrakeRamp = false;
+	bBrakeRampStepped = false;
+	ParkFromSpeed = 0.0f;
+	ParkSlowSeconds = 0.0;
+	ParkSlowTicks = 0;
+	BrakedAlongTorque = 0.0;
+	EndCarry();
+	SpeedRequests->Reset();
+	SetParkingBrake(false);
+	ControlDriveInput = FVector2D::ZeroVector;
+	ApplyDriveInputInternal(FVector2D::ZeroVector, TEXT("the robot was stopped"));
+	bIsBraking = true;
+	LeftWheelState.AppliedTorque = RightWheelState.AppliedTorque = 0.0f;
+}
+
+void URammsDifferentialDriveController::OnRobotPowerRestored()
+{
+	// As at BeginPlay: nothing held, nothing remembered of the ground, the spawn's second before it holds.
+	ResetHoldState();
+	bHeldForStance = false;
+	bHoldInactive = false;
+	bBrakeRamp = false;
+	bBrakeRampStepped = false;
+	EndCarry();
+	SpeedRequests->Reset();
+	ControlDriveInput = FVector2D::ZeroVector;
+	ApplyDriveInputInternal(FVector2D::ZeroVector, TEXT("power restored"));
+	if (CanHoldWithTorque())
+	{
+		// Its first second is the spawn's again: on the brakes with no torque, then its hold.
+		FirstTickTime = LastTickTime = -1.0;
+	}
+	// (Where it cannot hold with torque it parks on its brakes, and does so at once (OnRobotStopCleared): the
+	// spawn's second there is a second of braking by the motors alone, which holds nothing on a slope.)
+}
+
+void URammsDifferentialDriveController::OnRobotStopCleared()
+{
+	// The stop's brakes stay closed until a wheel is driven; this mode's own close with them now, where it has
+	// the robot (or holds its wheels through a switch): its next tick begins its hold on them -- the motors
+	// taking a slope's pull beneath -- and from there it lets go as it always does.
+	BrakedAlongTorque = 0.0;
+	if (UsesBase() && ((bDriveModeActive && !bHeldForStance) || (bHoldInactive && !bDriveModeActive)))
+	{
+		SetParkingBrake(true);
+	}
+}
+
+bool URammsDifferentialDriveController::IsStopClearBlocked(FString& OutWhy) const
+{
+	if (bDriveModeActive && IsOperatorCommanding())
+	{
+		OutWhy = TEXT("the drive input");
+		return true;
+	}
+	return false;
 }

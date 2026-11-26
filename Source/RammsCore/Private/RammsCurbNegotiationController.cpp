@@ -525,6 +525,8 @@ void URammsCurbNegotiationController::BeginPlay()
 {
 	Super::BeginPlay();
 	PrimaryComponentTick.TickGroup = TG_PrePhysics;
+	AuthoredAssist = Assist;
+	AuthoredPreferences = Preferences;
 	if (URammsRobotBaseComponent* Base = EnsureBase())
 	{
 		Base->AddTickPrerequisiteComponent(this);
@@ -3550,6 +3552,11 @@ bool URammsCurbNegotiationController::CheckFeasibility(FRammsCurbProfile Profile
 	// would take the halt under way with it (its executor no longer ticked, its
 	// load caps and braking limits gone, its fault phase read as idle), and it
 	// plans on the game thread while the wheels are still turning.
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		OutReason = StopBase->IsPowerLost() ? TEXT("the robot has no power") : TEXT("the robot's emergency stop is set");
+		return false;
+	}
 	if (IsNegotiating() || bStopping)
 	{
 		OutReason = IsNegotiating() ? TEXT("a manoeuvre is already running")
@@ -3751,6 +3758,11 @@ bool URammsCurbNegotiationController::BeginNegotiation(FRammsCurbProfile Profile
 	// Refused, too, while a stopped crossing is still being braked to rest: a
 	// start that was then refused further on would already have ended the
 	// halted executor and cleared the state its braking runs on.
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		OutReason = StopBase->IsPowerLost() ? TEXT("the robot has no power") : TEXT("the robot's emergency stop is set");
+		return false;
+	}
 	if (IsNegotiating() || bStopping)
 	{
 		OutReason = IsNegotiating() ? TEXT("a manoeuvre is already running")
@@ -3962,6 +3974,11 @@ bool URammsCurbNegotiationController::NegotiateStepAhead(FString& OutReason)
 	// reason would replace the running crossing's status -- which the per-axle
 	// gait builds its fault text from -- or a fault's own reason while the
 	// robot brakes to rest.
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		OutReason = StopBase->IsPowerLost() ? TEXT("the robot has no power") : TEXT("the robot's emergency stop is set");
+		return false;
+	}
 	if (IsNegotiating() || bStopping)
 	{
 		OutReason = IsNegotiating() ? TEXT("a manoeuvre is already running")
@@ -3993,6 +4010,11 @@ bool URammsCurbNegotiationController::BeginNegotiationOnTerrain(FRammsCurbTerrai
 	// Refused before measuring: measuring resolves the legs afresh, which would
 	// reset the crossing under way (its legs' state, its load caps, its report)
 	// -- or the halt of one still being braked to rest.
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		OutReason = StopBase->IsPowerLost() ? TEXT("the robot has no power") : TEXT("the robot's emergency stop is set");
+		return false;
+	}
 	if (IsNegotiating() || bStopping)
 	{
 		OutReason = IsNegotiating() ? TEXT("a manoeuvre is already running")
@@ -7491,6 +7513,13 @@ void URammsCurbNegotiationController::TickComponent(float DeltaTime, ELevelTick 
 	};
 	TrackChassisMotion();
 	PollReplan();
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		// The robot is stopped (its emergency stop, a power loss): no hand-back, no curb assist, no retry, no
+		// hold of its own. The clocks start afresh when the stop is left.
+		LastSimTime = IdleSimTime = IdleHoldSimTime = -1.0;
+		return;
+	}
 	if (bHandBackPending)
 	{
 		bHandBackPending = false;
@@ -8547,6 +8576,11 @@ FString URammsCurbNegotiationController::GetStatusLine(ERammsControlTextSeverity
 {
 	using ESeverity = ERammsControlTextSeverity;
 	OutSeverity = ESeverity::Info;
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		OutSeverity = ESeverity::Fault;
+		return StopBase->IsPowerLost() ? TEXT("Stopped: power lost.") : TEXT("Stopped: emergency stop.");
+	}
 	if (IsNegotiating())
 	{
 		const float	  Step = ActiveTerrain.bValid ? ActiveTerrain.StepHeightCm : ActiveProfile.StepHeightCm;
@@ -9174,4 +9208,77 @@ void URammsCurbNegotiationController::LogMotorEfforts()
 		const auto At = [&Ages](double Q) { return Ages[FMath::Clamp(FMath::CeilToInt(Q * Ages.Num()) - 1, 0, Ages.Num() - 1)]; };
 		Emit(FString::Printf(TEXT("        physics readings: median %.1f ms behind the physics (p90 %.1f, max %.1f)"), At(0.5), At(0.9), Ages.Last()));
 	}
+}
+
+// --- IRammsStopParticipant ----------------------------------------------------
+
+bool URammsCurbNegotiationController::AllowsControlWhileStopped(FName Id) const
+{
+	return Id.ToString().StartsWith(TEXT("curb.view."));
+}
+
+void URammsCurbNegotiationController::OnRobotStopped(ERammsStopCause Cause)
+{
+	const FString Why = Cause == ERammsStopCause::EmergencyStop ? TEXT("emergency stop") : TEXT("power lost");
+	// Nothing is tried again by itself from here, and nothing pending is handed back.
+	CancelRetry(Why, /*bForgetHere=*/true);
+	bHandBackPending = false;
+	if (IsNegotiating())
+	{
+		// Ended where it stands, without braking to rest first (the stop has the wheels on their brakes) and
+		// without a hand-back: the legs are left where the robot base holds them, a plan still being made is
+		// dropped (Finish).
+		bHandBackOnFinish = false;
+		Finish(ERammsCurbPhase::Aborted, Why, /*bRampDown=*/false);
+	}
+	else if (bStopping)
+	{
+		EndStopping(Why, EStopEnd::Asked);
+	}
+	EndHandOverHold(TEXT("the robot was stopped"), /*bLeaveCommands=*/true);
+	// Its own requests on the wheels' brakes go (the stop's hold them); it holds nothing itself meanwhile.
+	ReleaseWheelBrakes();
+	bHoldingWheels = false;
+	StickInput = FVector::ZeroVector;
+	DriveSpeed = 0.0f;
+}
+
+void URammsCurbNegotiationController::OnRobotStopCleared()
+{
+	LastSimTime = IdleSimTime = IdleHoldSimTime = -1.0;
+	if (bDriveModeActive && !IsNegotiating())
+	{
+		// This mode has the robot: its wheels held where they stand, braked once at rest (StepWheelHold). The
+		// crossing is not taken up again.
+		HoldWheels();
+	}
+}
+
+void URammsCurbNegotiationController::OnRobotPowerRestored()
+{
+	// As at BeginPlay: nothing running, nothing planned, nothing to try again; the switches as authored.
+	EndExecutor();
+	DropPerWheelPlan();
+	++PlanGeneration;
+	bAwaitingPlan = bPlanningAtRest = bReplanning = false;
+	Phase = ERammsCurbPhase::Idle;
+	Status.Reset();
+	EndStatus.Reset();
+	StickWhy.Reset();
+	bRetryPending = bRetryable = bRetriedOnce = false;
+	bStopping = false;
+	bHoldingWheels = false;
+	bHandOverHold = bHandOverBraked = false;
+	bHandBackPending = bHandBackOnFinish = false;
+	bAssistStarted = false;
+	StickInput = FVector::ZeroVector;
+	DriveSpeed = 0.0f;
+	ReleaseWheelBrakes();
+	if (AssistWatch.IsValid())
+	{
+		AssistWatch->Reset();
+	}
+	Assist = AuthoredAssist;
+	Preferences = AuthoredPreferences;
+	LastSimTime = IdleSimTime = IdleHoldSimTime = -1.0;
 }
