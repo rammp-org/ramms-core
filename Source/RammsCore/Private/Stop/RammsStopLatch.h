@@ -159,6 +159,8 @@ namespace RammsStop
 		FString Waiting;
 		/** The wheels' stop brakes are still closed (after a reset or restore, until driven). */
 		bool bBrakesLinger = false;
+		/** Wheels the stop could not brake (their names): unpowered and free. */
+		FString Unbraked;
 	};
 	FString StatusLine(const FStatus& Status, ERammsControlTextSeverity& OutSeverity);
 } // namespace RammsStop

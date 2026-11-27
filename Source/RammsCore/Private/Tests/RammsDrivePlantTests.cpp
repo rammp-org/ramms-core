@@ -2222,6 +2222,9 @@ namespace RammsDrivePlantTests
 	/** What the five stops hashed to on the build before a robot's stop could be authored (dumped there by this
 	 *  same code: the Dump lines of PreviousStopIsBitIdentical). */
 	const uint64 PreviousStopHashes[] = { 0x2e336385b3e6eaecull, 0xc89f1b4727c9067cull, 0x1a25cfe5e00b5593ull, 0x2b71d80872669991ull, 0xfb91aec360dc460cull };
+	/** The stop in which the motors' torque share is what binds, at its default (TheMotorTorqueShareBindsAsTheDoubleItWas):
+	 *  its hash on the build that test was written on, where the share is the double 0.8 the constant was. */
+	const uint64 ShareBindsStopHash = 0xfcac06d6a0154ddbull;
 } // namespace RammsDrivePlantTests
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDrivePlantPreviousStop, "Ramms.Drive.Plant.PreviousStopIsBitIdentical", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -2239,6 +2242,43 @@ bool FRammsDrivePlantPreviousStop::RunTest(const FString& Parameters)
 		TestTrue(*FString::Printf(TEXT("%s: frame for frame as before (0x%016llx against 0x%016llx)"), StopCases[i].Name, Now.Hash, PreviousStopHashes[i]),
 			Now.Hash == PreviousStopHashes[i]);
 	}
+	return true;
+}
+
+// Catches: the share of the motors' torque a stop may ask for kept as a float (0.8f is not the double 0.8 the drive
+// braked with when it was a constant): in none of PreviousStopIsBitIdentical's five stops is that share what binds,
+// so it cannot. Here it binds, at its default; the stop is pinned bit for bit; and the same stop with the share as
+// a float would have it is shown to differ.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDrivePlantShareIsADouble, "Ramms.Drive.Plant.TheMotorTorqueShareBindsAsTheDoubleItWas", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsDrivePlantShareIsADouble::RunTest(const FString& Parameters)
+{
+	static_assert(std::is_same_v<decltype(URammsDifferentialDriveController::BrakeMotorTorqueShare), double>, "the share of the motors' torque a stop asks for is a double, as the constant it was");
+	static_assert(std::is_same_v<decltype(URammsDifferentialDriveController::BrakePitchShare), double>, "the share of the pitch limit a stop asks for is a double, as the constant it was");
+	const URammsDifferentialDriveController* Defaults = GetDefault<URammsDifferentialDriveController>();
+	TestTrue(TEXT("the two shares' defaults are the double 0.8, to the bit"), Defaults->BrakeMotorTorqueShare == 0.8 && Defaults->BrakePitchShare == 0.8);
+	// From reverse (no pitching bound), on tyres that grip more than the motors can ask and with a programmed
+	// deceleration no motor reaches: the motors' share binds.
+	ERammsStopBound Bound = ERammsStopBound::None;
+	const auto		Programmed = [](FSlopeDriveRig& Rig) {
+		 Rig.Drive->BrakeDeceleration = 5000.0f;
+		 Rig.Robot->Friction = 3.0;
+	};
+	const FStopTrace Now = TraceStop(StopCases[1], Programmed, [&](FSlopeDriveRig& Rig) { Bound = Rig.Drive->GetLastStopBound(); });
+	const FStopTrace AsFloat = TraceStop(
+		StopCases[1],
+		[&](FSlopeDriveRig& Rig) {
+			Programmed(Rig);
+			Rig.Drive->BrakeMotorTorqueShare = static_cast<double>(0.8f);
+		},
+		[](FSlopeDriveRig&) {});
+	AddInfo(FString::Printf(TEXT("Dump: 0x%016llxull  (%s, no programmed bound, tyres that grip: %.3f cm, peak %.2f N.m, bound %d); with the share a float would give: 0x%016llx"), Now.Hash, StopCases[1].Name, Now.Stop.Distance * 100.0,
+		Now.Stop.MostTorque, static_cast<int32>(Bound), AsFloat.Hash));
+	if (!TestTrue(TEXT("it ran, and the motors' torque share is what bound the stop"), Now.bRan && AsFloat.bRan && Bound == ERammsStopBound::MotorTorque))
+	{
+		return false;
+	}
+	TestTrue(FString::Printf(TEXT("the stop the share binds, frame for frame as pinned (0x%016llx against 0x%016llx)"), Now.Hash, ShareBindsStopHash), Now.Hash == ShareBindsStopHash);
+	TestTrue(TEXT("...and a share kept as a float is another stop: this would see it"), AsFloat.Hash != Now.Hash);
 	return true;
 }
 

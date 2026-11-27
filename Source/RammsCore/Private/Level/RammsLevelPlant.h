@@ -11,6 +11,7 @@ class URammsRammpGen1CurbController;
 class URammsRobotBaseComponent;
 struct FRammsDriveStance;
 struct FRammsGroundSupport;
+struct FRammsWheelGround;
 
 /**
  * The robot as the level assist's law sees it: a set of legs, each with a
@@ -49,6 +50,22 @@ namespace RammsLevel
 	 * wheel nothing bears on.
 	 */
 	void WheelLoadsByPlace(const FRammsGroundSupport& Support, TConstArrayView<FVector> Centres, TConstArrayView<double> RadiiCm, FLegValues& OutN);
+
+	/** A surface is ground a wheel can stand on when its normal is within
+	 *  this of straight up (the normal's upward part, a cosine: about 32 deg). */
+	constexpr double GroundNormalMinUp = 0.85;
+
+	/**
+	 * What of a body's bearing is the GROUND carrying it (N, 0 or more): the
+	 * upward part of its contacts' force, where the surface it bears on
+	 * (FRammsWheelGround::Normal) is one a wheel can stand on
+	 * (GroundNormalMinUp); nothing where it does not bear, or bears on a face
+	 * too steep for that -- a kerb's face, a wall, a door a raised wheel is
+	 * pushed against is not ground under it, and no ride height clears it.
+	 * Where the backend does not say what surface it is (a zero normal), all
+	 * of its force. A leg's FLegReach::LoadN is made of this.
+	 */
+	double GroundLoadN(const FRammsWheelGround& Body);
 
 	class IPlant
 	{

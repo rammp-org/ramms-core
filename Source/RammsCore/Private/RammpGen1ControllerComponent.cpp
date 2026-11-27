@@ -213,7 +213,7 @@ void URammpGen1ControllerComponent::TickComponent(float DeltaTime, ELevelTick Ti
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
 	RefreshConstraintCache();
-	if (IsUsingRobotBase() && RobotBase->IsStopActive())
+	if (IsStoppedByRobot())
 	{
 		// The robot is stopped (its emergency stop, a power loss): no ramp runs on, and none takes the stop's
 		// time when it is left.
@@ -241,6 +241,20 @@ void URammpGen1ControllerComponent::TickComponent(float DeltaTime, ELevelTick Ti
 	UpdateAngularMotors(Dt, Yielded);
 	UpdateLinearMotors(Dt, Yielded);
 	DrawDebugVisualization();
+}
+
+bool URammpGen1ControllerComponent::IsStoppedByRobot() const
+{
+	if (IsUsingRobotBase())
+	{
+		return RobotBase->IsStopActive();
+	}
+	if (!StopBase.IsValid())
+	{
+		StopBase = URammsRobotBaseComponent::FindGoverningBase(this);
+	}
+	const URammsRobotBaseComponent* Base = StopBase.Get();
+	return Base && Base->IsStopActive();
 }
 
 void URammpGen1ControllerComponent::SyncTargetsToCommands()
@@ -279,6 +293,10 @@ void URammpGen1ControllerComponent::SetAngularMotorTarget(FName MotorName, float
 	{
 		if (Motor.ConstraintName == MotorName)
 		{
+			if (!IsUsingRobotBase() && IsStoppedByRobot())
+			{
+				return; // driven directly, and the robot is stopped: it stays where it is held
+			}
 			Motor.TargetAngle = TargetAngle;
 			Motor.bPendingApply = true;
 			ApplyAngularMotorSettings(Motor);
@@ -301,6 +319,10 @@ void URammpGen1ControllerComponent::SetLinearMotorTarget(FName MotorName, float 
 	{
 		if (Motor.ConstraintName == MotorName)
 		{
+			if (!IsUsingRobotBase() && IsStoppedByRobot())
+			{
+				return; // driven directly, and the robot is stopped: it stays where it is held
+			}
 			Motor.TargetPosition = TargetPosition;
 			Motor.bPendingApply = true;
 			ApplyLinearMotorSettings(Motor);
@@ -1219,6 +1241,21 @@ void URammpGen1ControllerComponent::OnRobotStopped(ERammsStopCause /*Cause*/)
 {
 	// Every ramp ends where the base held its motor: targets and the ramps' own places are the commands.
 	SyncTargetsToCommands();
+	if (!IsUsingRobotBase())
+	{
+		// Driven directly (no robot base between this and the constraints): each ramp ends where it is, its
+		// drive left at the place it was last told.
+		for (FAngularMotorConfig& Motor : AngularMotors)
+		{
+			Motor.TargetAngle = Motor.CurrentAngle;
+			Motor.bPendingApply = false;
+		}
+		for (FLinearMotorConfig& Motor : LinearMotors)
+		{
+			Motor.TargetPosition = Motor.CurrentPosition;
+			Motor.bPendingApply = false;
+		}
+	}
 }
 
 void URammpGen1ControllerComponent::OnRobotPowerRestored()

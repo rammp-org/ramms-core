@@ -5987,4 +5987,64 @@ bool FRammsCurbPlannerShapedCentreWalk::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbPlannerShapedWalkAtPlannedStop,
+	"Ramms.Curb.Planner.TheShapedWalkLeavesAPlannedStopsReposeToTheStop",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbPlannerShapedWalkAtPlannedStop::RunTest(const FString& Parameters)
+{
+	// A plan with a planned stop (centre wheels that walk only 2 cm/s): the plan's centre fore/aft STEPS at the stop,
+	// by the re-pose it makes there at rest. A walk read ahead across that step -- by the mean about the place
+	// (Ramms.Curb.WalkSmoothSeconds), or looking for where the walk ends -- begins the re-pose while the robot still
+	// rolls. Catches that: as each stop's rest begins, the centre wheels' commands stand where the plan stops, the
+	// re-pose still to make; with the walk as before 2026-11-26 (the switches off) as with it shaped and rounded.
+	RammsCurb::FPlannerInput In = PlanOn(PlanScenario(TEXT("Square"), false));
+	In.Tuning.CenterShiftSpeed = 2.0f;
+	In.Tuning.MaxPlannedTiltDeg = 0.0f;
+	const RammsCurb::FCurbSchedule S = PlanAndLog(*this, In, TEXT("Square down, slow centre wheels"));
+	if (!TestTrue(TEXT("a plan with a planned stop"), S.IsValid() && S.PlannedStops >= 1))
+	{
+		return true;
+	}
+	// How far the plan re-poses a centre wheel at a stop (the step in its fore/aft there).
+	double Step = 0.0;
+	for (int32 k = 0; k + 1 < S.Samples.Num(); ++k)
+	{
+		if (S.Samples[k].bStop)
+		{
+			Step = FMath::Max3(Step, FMath::Abs(S.Samples[k + 1].X[0] - S.Samples[k].X[0]), FMath::Abs(S.Samples[k + 1].X[1] - S.Samples[k].X[1]));
+		}
+	}
+	if (!TestTrue(FString::Printf(TEXT("the plan re-poses a centre wheel at a stop by a step worth the name (%.2f cm)"), Step), Step >= 2.0))
+	{
+		return true;
+	}
+	RammsCurb::FExecDryRunOptions Hips;
+	Hips.CentreHipTurnPerCmX = FVector2D(0.2, -0.05);
+	Hips.CentreHipMaxAccel = FVector2D(20.0, 20.0);
+	RammsCurb::FExecDryRunResult Plain, Rounded;
+	{
+		FScopedCVarFloat Share(TEXT("Ramms.Curb.HipAccelWalk"), 0.0f);
+		FScopedCVarFloat Smooth(TEXT("Ramms.Curb.WalkSmoothSeconds"), 0.0f);
+		if (!TestTrue(TEXT("the switches are set by code (run in a fresh editor: a console set outranks the test's)"), Share.bSet && Smooth.bSet))
+		{
+			return false;
+		}
+		Plain = ExecRunOf(*this, TEXT("a planned stop, the walk as before"), In, S, Hips, /*bExpectFluid=*/false);
+	}
+	{
+		FScopedCVarFloat Share(TEXT("Ramms.Curb.HipAccelWalk"), 1.0f);
+		FScopedCVarFloat Smooth(TEXT("Ramms.Curb.WalkSmoothSeconds"), 0.1f);
+		Rounded = ExecRunOf(*this, TEXT("a planned stop, the walk shaped and rounded"), In, S, Hips, /*bExpectFluid=*/false);
+	}
+	AddInfo(FString::Printf(TEXT("the plan re-poses %.2f cm at a stop; as the rest began the centre commands stood %.3f cm from the pose the plan stops in as before, %.3f shaped and rounded; %d and %d stops made"),
+		Step, Plain.Counts.ReposeBeforeStopCm, Rounded.Counts.ReposeBeforeStopCm, Plain.Counts.PlannedStops, Rounded.Counts.PlannedStops));
+	TestTrue(FString::Printf(TEXT("both runs make the plan's stops (%d and %d of %d) and finish"), Plain.Counts.PlannedStops, Rounded.Counts.PlannedStops, S.PlannedStops),
+		Plain.bDone && Rounded.bDone && Plain.Counts.PlannedStops >= S.PlannedStops && Rounded.Counts.PlannedStops >= S.PlannedStops);
+	TestTrue(FString::Printf(TEXT("shaped and rounded: none of the re-pose is walked before the robot rests (%.3f cm of %.2f)"), Rounded.Counts.ReposeBeforeStopCm, Step),
+		Rounded.Counts.ReposeBeforeStopCm <= 0.25);
+	TestTrue(FString::Printf(TEXT("...no more of it than as before (%.3f cm then)"), Plain.Counts.ReposeBeforeStopCm), Rounded.Counts.ReposeBeforeStopCm <= Plain.Counts.ReposeBeforeStopCm + 0.1);
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

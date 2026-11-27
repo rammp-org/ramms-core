@@ -715,6 +715,17 @@ namespace RammsLevel
 		 *  turn per cm of a robot all but standing is a quotient of two
 		 *  noises. What was read stands meanwhile. */
 		double AheadMinSpeedCmS = 3.0;
+		/** ... and believed only once the plane through the standing legs has
+		 *  really turned its way, since the reading first reached AheadStartDeg,
+		 *  by this much rise over their span (cm): a lip, a seam or a paving
+		 *  joint under one pair of wheels turns the plane as sharply as the
+		 *  first centimetres of a ramp do, but by no more than its own height,
+		 *  and what it reads as lies behind the robot a wheel's width on. Until
+		 *  then nothing is taken. What that costs at a real foot: the break is
+		 *  read this much rise later (at 12 deg under 3 cm of travel), with all
+		 *  that has turned meanwhile counted as passed. 0: a break from the
+		 *  first tick it reads as one, as it was (kept to be measured against). */
+		double AheadMinRiseCm = 0.6;
 		/** A CARRIED WHEEL THAT BEARS. Whatever the model says, a carried
 		 *  wheel the ground bears on (FLegReach::LoadN) is on the ground: the
 		 *  ground is higher there than anything above made it. From this share
@@ -731,6 +742,19 @@ namespace RammsLevel
 		 *  every cm travelled: the ground under the wheel is other ground. */
 		double BearRiseCmPerSec = 4.0;
 		double BearForgetCmPerCm = 0.02;
+		/** ... or, where that is sooner, over the travel that puts the legs
+		 *  the robot stands on onto that ground and past it: how far the wheel
+		 *  is carried beyond them, and this many of their spans. By then the
+		 *  plane through them says where that ground is, and a clearance
+		 *  written off for longer is levelling given up over ground that is
+		 *  no longer there. 0: by BearForgetCmPerCm alone, as it was. */
+		double BearForgetSpans = 1.0;
+		/** ... and a carried wheel bears only while the attitude is believed to
+		 *  be the ground's at least this far (FGroundGate's trust, 0..1): a
+		 *  base braked hard pitches onto the wheels it carries ahead of it by
+		 *  its own inertia, and that is the body, not ground found. 0: whenever
+		 *  its load says so, as it was. */
+		double BearMinTrust = 0.5;
 	};
 
 	/** A point of the robot's underside that must stay clear of the ground. */

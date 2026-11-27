@@ -23,6 +23,15 @@
 #include "RammsRobotBaseComponent.h"
 #include "RammsRobotControlSurfaceComponent.h"
 #include "RammsRobotStop.h"
+#include "Components/ChildActorComponent.h"
+#include "Engine/TargetPoint.h"
+#include "GripperControllerComponent.h"
+#include "RammpGen1ControllerComponent.h"
+#include "RammsControlContributor.h"
+#include "RammsCurbNegotiationController.h"
+#include "RammsDifferentialDriveController.h"
+#include "RammsRammpGen1CurbController.h"
+#include "RammsRobotCameraComponent.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -56,6 +65,14 @@ namespace RammsStopBaseTests
 		int32				   StopCalls = 0;
 		FRammsStopRequest	   LastStop;
 		TMap<FName, float>	   HeldAt; // what a Hold on a profile it runs reports
+		TMap<FName, float>	   Parked; // a motor let go: where the backend parked it (its reading then), until it is commanded again
+		TMap<FName, FVector2D> Limit;  // the torque limits in force
+		int32				   LimitClears = 0;
+		TSet<FName>			   LimitedAtStop; // motors a stop was asked to hold within their torque limit, and still had one then
+		/** The clock stands at this for the stop's GetMotorStopState: a held motor's resume is known. */
+		bool bResumeKnown = true;
+		/** The right wheel has no brake the backend can close (its row still says it has one). */
+		bool				   bNoBrakeOnRight = false;
 		const FRammsMotorStop* Find(FName MotorId) const
 		{
 			return LastStop.Motors.FindByPredicate([MotorId](const FRammsMotorStop& E) { return E.MotorId == MotorId; });
@@ -74,6 +91,7 @@ namespace RammsStopBaseTests
 		{
 			++R->Writes;
 			R->Command.Add(MotorId, Value);
+			R->Parked.Remove(MotorId);
 		}
 		virtual float GetValue(FName MotorId) const override { return R->Value.FindRef(MotorId); }
 		virtual float GetVelocity(FName MotorId) const override { return R->Rate.FindRef(MotorId); }
@@ -81,6 +99,7 @@ namespace RammsStopBaseTests
 		{
 			++R->Writes;
 			R->Released.Add(MotorId);
+			R->Parked.Add(MotorId, R->Value.FindRef(MotorId));
 			return true;
 		}
 		virtual bool GetMotorTransform(FName MotorId, FTransform& OutWorld) const override
@@ -117,7 +136,7 @@ namespace RammsStopBaseTests
 			}
 			return true;
 		}
-		virtual bool HasMotorBrake(FName MotorId) const override { return MotorId == WheelL || MotorId == WheelR; }
+		virtual bool HasMotorBrake(FName MotorId) const override { return MotorId == WheelL || (MotorId == WheelR && !R->bNoBrakeOnRight); }
 		virtual bool SetMotorBrake(FName MotorId, bool bEngaged) override
 		{
 			if (!HasMotorBrake(MotorId))
@@ -132,6 +151,11 @@ namespace RammsStopBaseTests
 			if (MinTorque < MaxTorque)
 			{
 				++R->Writes;
+				R->Limit.Add(MotorId, FVector2D(MinTorque, MaxTorque));
+			}
+			else
+			{
+				R->LimitClears += R->Limit.Remove(MotorId);
 			}
 			return true;
 		}
@@ -147,14 +171,33 @@ namespace RammsStopBaseTests
 			}
 			++R->StopCalls;
 			R->LastStop = Request;
+			for (const FRammsMotorStop& Entry : Request.Motors)
+			{
+				if (Entry.bWithinTorqueLimit && R->Limit.Contains(Entry.MotorId))
+				{
+					R->LimitedAtStop.Add(Entry.MotorId);
+				}
+			}
 			for (int32 i = 0; OutHeldAt && i < Request.Motors.Num(); ++i)
 			{
-				if (const float* Held = R->HeldAt.Find(Request.Motors[i].MotorId))
+				const FName MotorId = Request.Motors[i].MotorId;
+				if (Request.Motors[i].Stop != ERammsMotorStop::Hold || FMath::IsFinite(Request.Motors[i].Command))
 				{
-					if (Request.Motors[i].Stop == ERammsMotorStop::Hold && !FMath::IsFinite(Request.Motors[i].Command))
-					{
-						(*OutHeldAt)[i] = *Held;
-					}
+					continue;
+				}
+				// Held with no place given: where a profile it runs froze; else where it is commanded now -- parked
+				// where it was let go, or the last command it was given (none: it cannot say).
+				if (const float* Held = R->HeldAt.Find(MotorId))
+				{
+					(*OutHeldAt)[i] = *Held;
+				}
+				else if (const float* Parked = R->Parked.Find(MotorId))
+				{
+					(*OutHeldAt)[i] = *Parked;
+				}
+				else if (const float* Told = R->Command.Find(MotorId))
+				{
+					(*OutHeldAt)[i] = *Told;
 				}
 			}
 			return true;
@@ -167,6 +210,8 @@ namespace RammsStopBaseTests
 				return false;
 			}
 			Out.bInForce = true;
+			Out.bHeld = Entry->Stop == ERammsMotorStop::Hold || (Entry->Stop == ERammsMotorStop::Off && Entry->bBrake && Entry->BrakeTorque == FRammsMotorStop::NoSlip);
+			Out.bResumeKnown = R->bResumeKnown && R->Resume.Contains(MotorId);
 			Out.ResumeCommand = R->Resume.Contains(MotorId) ? R->Resume[MotorId] : R->Value.FindRef(MotorId);
 			return true;
 		}
@@ -329,8 +374,13 @@ bool FRammsStopBaseReachesEveryMotor::RunTest(const FString& Parameters)
 			const FRammsMotorStop* E = R.Find(Servo);
 			TestTrue(TEXT("a position actuator: held under power, no brake"), E && E->Stop == ERammsMotorStop::Hold && !E->bBrake);
 		}
-		TestTrue(TEXT("an unprofiled actuator is held at the value it was last told"), R.Find(Hinge) && R.Find(Hinge)->Command == 0.7f);
+		TestTrue(TEXT("an unprofiled actuator: no place given, the backend holds it where it is commanded now"), R.Find(Hinge) && !FMath::IsFinite(R.Find(Hinge)->Command));
 		TestTrue(TEXT("one never commanded: where it is commanded now (no place given)"), R.Find(Loose) && !FMath::IsFinite(R.Find(Loose)->Command));
+		// What the backend said it holds each at is the stop's from the next sending on: it does not follow
+		// whatever is staged meanwhile.
+		Rig.Run(0.1);
+		TestTrue(TEXT("...and sent again, the stop names the place the backend held it at: the value it was last told"), R.Find(Hinge) && R.Find(Hinge)->Command == 0.7f);
+		TestTrue(TEXT("...one never commanded still has none"), R.Find(Loose) && !FMath::IsFinite(R.Find(Loose)->Command));
 		TestTrue(TEXT("the rest of the robot is held too"), R.LastStop.Others.Stop == ERammsMotorStop::Hold);
 		TestTrue(TEXT("the state says so"), Rig.Base->GetStopState() == ERammsStopState::EmergencyStop && Rig.Base->IsStopActive() && Rig.Base->AreStopBrakesClosed());
 	}
@@ -516,10 +566,10 @@ bool FRammsStopBaseOffsetLayer::RunTest(const FString& Parameters)
 	const int32 Writes = Rig.R->Writes;
 	Rig.Base->TriggerEmergencyStop();
 	float Effective = 0.0f;
-	TestTrue(TEXT("held at the sum it was told"), Rig.R->Find(Hinge) && FMath::IsNearlyEqual(Rig.R->Find(Hinge)->Command, 0.4f, 1e-6f));
 	TestTrue(TEXT("what it is told has not changed"), Rig.Base->GetMotorEffectiveCommand(Hinge, Effective) && FMath::IsNearlyEqual(Effective, 0.4f, 1e-6f));
 	TestTrue(TEXT("the layer's offset is kept: frozen, not dropped"), FMath::IsNearlyEqual(Rig.Base->GetMotorCommandOffset(Hinge), 0.1f, 1e-6f));
 	Rig.Run(0.7);
+	TestTrue(TEXT("held at the sum it was told"), Rig.R->Find(Hinge) && FMath::IsNearlyEqual(Rig.R->Find(Hinge)->Command, 0.4f, 1e-6f));
 	TestTrue(TEXT("reset"), Rig.Reset());
 	Rig.Run(0.3);
 	TestEqual(TEXT("nothing is told at the stop, while it lasts, or at the reset"), Rig.R->Writes, Writes);
@@ -860,7 +910,7 @@ bool FRammsStopSurface::RunTest(const FString& Parameters)
 	FString Which;
 	TestFalse(TEXT("the stick was just held off centre"), S.AreMotionInputsQuiet(0.3, &Which));
 	TestTrue(*FString::Printf(TEXT("...and which is known (%s)"), *Which), Which.Contains(WheelAxis.ToString()) && Which.Contains(TEXT("Gamepad")));
-	TestFalse(TEXT("the reset is refused while it is"), S.TriggerControl(FName("safety.reset"), ERammsControlSource::Script));
+	TestFalse(TEXT("the reset is refused while it is"), S.TriggerControl(FName("safety.reset"), ERammsControlSource::Touch));
 	TestTrue(TEXT("...the state unchanged, the status naming the control"), Rig.Base->GetStopState() == ERammsStopState::EmergencyStop && S.GetControlText(FName("safety.status")).Contains(WheelAxis.ToString()));
 	// The stick held on: every tick it asks again, and the reset goes on waiting.
 	for (int32 k = 0; k < 5; ++k)
@@ -868,14 +918,20 @@ bool FRammsStopSurface::RunTest(const FString& Parameters)
 		Rig.Run(0.1);
 		S.SetControl(WheelAxis, 10.0f, ERammsControlSource::Gamepad);
 	}
-	TestFalse(TEXT("held for half a second more: still refused"), S.TriggerControl(FName("safety.reset"), ERammsControlSource::Script));
+	TestFalse(TEXT("held for half a second more: still refused"), S.TriggerControl(FName("safety.reset"), ERammsControlSource::Touch));
 	// A command AT centre is not the stick held.
 	Rig.Run(0.2);
 	S.SetControl(WheelAxis, 0.0f, ERammsControlSource::Gamepad);
 	TestFalse(TEXT("0.2 s after letting go: not yet quiet"), S.AreMotionInputsQuiet(0.3));
 	Rig.Run(0.2);
 	TestTrue(TEXT("0.4 s after letting go: quiet (a command at centre does not count)"), S.AreMotionInputsQuiet(0.3));
-	TestTrue(TEXT("the reset is taken"), S.TriggerControl(FName("safety.reset"), ERammsControlSource::Script) && Rig.Base->GetStopState() == ERammsStopState::Running);
+	// Set by a person (the keyboard): a script, a remote tool or autonomy does not undo it, whatever its priority.
+	for (const ERammsControlSource Source : { ERammsControlSource::Script, ERammsControlSource::Remote, ERammsControlSource::Autonomy })
+	{
+		TestFalse(TEXT("a person's emergency stop is not reset by anything but a person"), S.TriggerControl(FName("safety.reset"), Source));
+	}
+	TestTrue(TEXT("...the state unchanged, the status saying where to reset it"), Rig.Base->GetStopState() == ERammsStopState::EmergencyStop && S.GetControlText(FName("safety.status")).Contains(TEXT("robot's own controls")));
+	TestTrue(TEXT("the reset is taken from a person"), S.TriggerControl(FName("safety.reset"), ERammsControlSource::Touch) && Rig.Base->GetStopState() == ERammsStopState::Running);
 	TestTrue(TEXT("the status notes it"), S.GetControlText(FName("safety.status")).Contains(TEXT("reset")));
 	TestTrue(TEXT("a binding still held waits for its centre"), S.GetCentreRequests(WheelAxis) >= 1);
 	TestTrue(TEXT("commands pass again"), S.SetControl(HingeAxis, 0.5f, ERammsControlSource::Script) && Rig.R->Command.FindRef(Hinge) == 0.5f);
@@ -891,6 +947,525 @@ bool FRammsStopSurface::RunTest(const FString& Parameters)
 	Rig.Run(1.0);
 	TestTrue(TEXT("...and completes once it has been at centre: the emergency stop still set"), S.GetControlValue(FName("safety.state")) == 1.0f);
 	TestTrue(TEXT("then the reset"), S.TriggerControl(FName("safety.reset"), ERammsControlSource::Remote) && S.GetControlValue(FName("safety.state")) == 0.0f);
+	return true;
+}
+
+// Catches: a stop fired after the physics clock has run back while no stop was being watched (a simulation reset
+// between two stops) being taken for a reset DURING the stop and cleared a tick later, with no reset asked.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopBaseAfterSimReset, "Ramms.Stop.Base.AStopAfterASimulationResetStays", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopBaseAfterSimReset::RunTest(const FString& Parameters)
+{
+	using namespace RammsStopBaseTests;
+	for (const bool bPowerLoss : { false, true })
+	{
+		for (const bool bSameFrame : { false, true })
+		{
+			const FString What = FString::Printf(TEXT("%s%s"), bPowerLoss ? TEXT("power loss") : TEXT("e-stop"), bSameFrame ? TEXT(", the clock back in the frame the brakes lift") : TEXT(""));
+			FStopRig Rig;
+			if (!Rig.IsReady())
+			{
+				AddError(TEXT("the rig did not come up"));
+				return false;
+			}
+			// A first stop late on the clock, reset, and driven off: nothing of a stop is stepped any more.
+			Rig.R->Time = 50.0;
+			Rig.Run(0.5);
+			Rig.Base->TriggerEmergencyStop();
+			Rig.Run(1.0);
+			if (!TestTrue(*FString::Printf(TEXT("%s: the first stop is reset"), *What), Rig.Reset()))
+			{
+				return false;
+			}
+			Rig.Base->SetMotorVelocityCommand(WheelL, 2.0f);
+			TestFalse(*FString::Printf(TEXT("%s: driven, the stop brakes are lifted"), *What), Rig.Base->AreStopBrakesClosed());
+			if (!bSameFrame)
+			{
+				Rig.Run(0.5);
+			}
+			// The simulation is reset: its clock back to nothing. Unseen, as no stop is stepped.
+			Rig.R->Time = 0.0;
+			if (!bSameFrame)
+			{
+				Rig.Run(0.5);
+			}
+			// A second stop, early on the new clock.
+			if (bPowerLoss)
+			{
+				Rig.Base->SimulatePowerLoss();
+			}
+			else
+			{
+				Rig.Base->TriggerEmergencyStop();
+			}
+			Rig.Run(1.0);
+			TestTrue(*FString::Printf(TEXT("%s: the second stop stands a second on (state %d)"), *What, static_cast<int32>(Rig.Base->GetStopState())),
+				Rig.Base->IsStopActive() && Rig.Base->GetStopState() == (bPowerLoss ? ERammsStopState::PowerLost : ERammsStopState::EmergencyStop));
+			TestTrue(*FString::Printf(TEXT("%s: ...and the backend still has it"), *What), Rig.R->Find(WheelL) && Rig.R->Find(WheelL)->Stop == ERammsMotorStop::Off && Rig.R->Find(WheelL)->bBrake);
+			// A reset of the simulation DURING a stop still clears it (the robot is back at its start).
+			Rig.R->Time = 0.0;
+			Rig.Run(0.2);
+			TestFalse(*FString::Printf(TEXT("%s: the clock run back while it is latched does clear it"), *What), Rig.Base->IsStopActive());
+			// ...and a stop cleared that way leaves no clock behind it either: late on the clock again, a stop, the
+			// simulation reset during it (cleared), run on, reset once more unseen: the stop after that stays.
+			Rig.R->Time = 80.0;
+			Rig.Run(0.5);
+			Rig.Base->TriggerEmergencyStop();
+			Rig.Run(0.5);
+			Rig.R->Time = 40.0;
+			Rig.Run(0.2);
+			TestFalse(*FString::Printf(TEXT("%s: (cleared by the reset during it)"), *What), Rig.Base->IsStopActive());
+			Rig.Run(0.5);
+			Rig.R->Time = 0.0;
+			Rig.Base->TriggerEmergencyStop();
+			Rig.Run(1.0);
+			TestTrue(*FString::Printf(TEXT("%s: a stop after a reset that cleared one, and another reset unseen, stands"), *What), Rig.Base->IsStopActive());
+		}
+	}
+	return true;
+}
+
+// Catches: an emergency stop pinning a motor that was let go (parked where it stood) back at the command it had
+// before -- driven there with all it has, unprofiled, in the step the stop latches.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopBaseReleased, "Ramms.Stop.Base.AMotorLetGoIsHeldWhereItWasParked", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopBaseReleased::RunTest(const FString& Parameters)
+{
+	using namespace RammsStopBaseTests;
+	FStopRig Rig;
+	if (!Rig.IsReady())
+	{
+		AddError(TEXT("the rig did not come up"));
+		return false;
+	}
+	Rig.Base->SetMotorCommand(Hinge, 0.7f);
+	Rig.Run(0.2);
+	Rig.R->Value.Add(Hinge, 0.31f); // it has moved since, under its load
+	TestTrue(TEXT("let go"), Rig.Base->ReleaseMotor(Hinge));
+	Rig.Run(0.2);
+	Rig.Base->TriggerEmergencyStop();
+	TestTrue(TEXT("no place is given for it: the backend holds it where it is commanded now"), Rig.R->Find(Hinge) && Rig.R->Find(Hinge)->Stop == ERammsMotorStop::Hold && !FMath::IsFinite(Rig.R->Find(Hinge)->Command));
+	Rig.Run(0.2);
+	const FRammsMotorStop* E = Rig.R->Find(Hinge);
+	TestTrue(*FString::Printf(TEXT("held where it was parked, not where it was last commanded (%.3f; parked 0.31, commanded 0.70)"), E ? E->Command : -1.0f), E && FMath::IsNearlyEqual(E->Command, 0.31f, 1e-6f));
+	float Command = 0.0f;
+	TestFalse(TEXT("it is still not commanded by anyone"), Rig.Base->GetMotorCommand(Hinge, Command));
+	TestEqual(TEXT("the backend was told no new command for it"), Rig.R->Command.FindRef(Hinge), 0.7f);
+	// One commanded again after being let go is held at that command.
+	Rig.Run(0.7);
+	TestTrue(TEXT("reset"), Rig.Reset());
+	Rig.Base->SetMotorCommand(Hinge, 0.2f);
+	Rig.Run(0.2);
+	Rig.Base->TriggerEmergencyStop();
+	Rig.Run(0.2);
+	E = Rig.R->Find(Hinge);
+	TestTrue(*FString::Printf(TEXT("commanded again, it is held at that command (%.3f)"), E ? E->Command : -1.0f), E && FMath::IsNearlyEqual(E->Command, 0.2f, 1e-6f));
+	return true;
+}
+
+// Catches: an emergency stop that lifts a motor's torque limit and holds the motor at its setpoint (a crossing's
+// landing leg, held short of its setpoint by its load cap, then presses for it with all it has in the step the stop
+// latches); the place such a motor is held at never reaching the books (its next command would step); and a motor
+// held short of its pin at its own rating un-pinned on that pin.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopBaseTorqueLimits, "Ramms.Stop.Base.ATorqueLimitedMotorIsHeldWithinItsLimit", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopBaseTorqueLimits::RunTest(const FString& Parameters)
+{
+	using namespace RammsStopBaseTests;
+	const float Unbounded = TNumericLimits<float>::Max();
+	{
+		FStopRig Rig;
+		if (!Rig.IsReady())
+		{
+			AddError(TEXT("the rig did not come up"));
+			return false;
+		}
+		// The lift on its way to 1.0 under a limit that keeps it short of its setpoint; the hinge with no limit.
+		Rig.Base->SetMotorCommand(Lift, 1.0f);
+		Rig.Base->SetMotorCommand(Hinge, 0.8f);
+		Rig.Run(1.0);
+		Rig.R->Value.Add(Lift, 0.30f);
+		TestTrue(TEXT("limited"), Rig.Base->SetMotorTorqueLimit(Lift, -Unbounded, 40.0f) && Rig.R->Limit.Contains(Lift));
+		Rig.Base->TriggerEmergencyStop();
+		TestTrue(TEXT("the emergency stop lifts the limit"), !Rig.R->Limit.Contains(Lift) && Rig.R->LimitClears == 1);
+		const FRammsMotorStop* E = Rig.R->Find(Lift);
+		TestTrue(*FString::Printf(TEXT("...and holds the limited motor within it: at its setpoint (%.3f) only as far as the limit lets it press, and said so"), E ? E->Command : -1.0f),
+			E && E->Stop == ERammsMotorStop::Hold && E->bWithinTorqueLimit && FMath::IsNearlyEqual(E->Command, 0.5f, 1e-3f));
+		TestTrue(TEXT("...the limit still in force as the backend was told (it takes the limit with the hold)"), Rig.R->LimitedAtStop.Contains(Lift));
+		TestTrue(TEXT("a motor with no limit is held as ever"), Rig.R->Find(Hinge) && !Rig.R->Find(Hinge)->bWithinTorqueLimit);
+		float Command = 0.0f;
+		TestTrue(*FString::Printf(TEXT("until the backend says where it is pinned, its command is the setpoint it was held at (%.3f)"), Command),
+			Rig.Base->GetMotorCommand(Lift, Command) && FMath::IsNearlyEqual(Command, 0.5f, 1e-3f));
+		// A physics step on: the limit bound, and the backend has it pinned at 0.32, where it carries its load.
+		Rig.R->Resume.Add(Lift, 0.32f);
+		Rig.Run(0.2);
+		TestTrue(*FString::Printf(TEXT("the backend having said, its command is where it is pinned (%.3f), not the setpoint it was short of"), Command),
+			Rig.Base->GetMotorCommand(Lift, Command) && FMath::IsNearlyEqual(Command, 0.32f, 1e-6f));
+		E = Rig.R->Find(Lift);
+		TestTrue(*FString::Printf(TEXT("...and the stop, sent again, names that place (%.3f) and no limit"), E ? E->Command : -1.0f), E && E->Stop == ERammsMotorStop::Hold && !E->bWithinTorqueLimit && FMath::IsNearlyEqual(E->Command, 0.32f, 1e-6f));
+		Rig.Run(0.7);
+		const float Told = Rig.R->Command.FindRef(Lift);
+		if (!TestTrue(TEXT("reset"), Rig.Reset()))
+		{
+			return false;
+		}
+		E = Rig.R->Find(Lift);
+		TestTrue(*FString::Printf(TEXT("left: the request that lets it go names the place it begins at (%.3f): its profile starts there"), E ? E->Command : -1.0f),
+			E && E->Stop == ERammsMotorStop::None && FMath::IsNearlyEqual(E->Command, 0.32f, 1e-6f));
+		Rig.Run(0.3);
+		TestTrue(*FString::Printf(TEXT("left: it is told where it was held, nothing eased on to the old setpoint (%.3f; %.3f before the stop)"), Rig.R->Command.FindRef(Lift), Told),
+			FMath::IsNearlyEqual(Rig.R->Command.FindRef(Lift), 0.32f, 1e-6f));
+		Rig.Base->SetMotorCommand(Lift, 1.0f);
+		Rig.Run(0.2);
+		TestTrue(*FString::Printf(TEXT("the next command goes on from there (%.3f after 0.2 s at 0.5 a second)"), Rig.R->Command.FindRef(Lift)), FMath::IsNearlyEqual(Rig.R->Command.FindRef(Lift), 0.42f, 2e-2f));
+		TestTrue(TEXT("...and a limit may be set again"), Rig.Base->SetMotorTorqueLimit(Lift, -Unbounded, 40.0f) && Rig.R->Limit.Contains(Lift));
+	}
+	{
+		// The same on a backend that eases the motor's profile itself: left, the profile is started over where the
+		// motor was held (the one the stop froze stands at the old setpoint, and would be eased back to).
+		FStopRig Rig(false, true, /*bRunsProfiles=*/true);
+		Rig.Base->SetMotorCommand(Lift, 1.0f);
+		Rig.Run(0.5);
+		Rig.R->Value.Add(Lift, 0.30f);
+		Rig.Base->SetMotorTorqueLimit(Lift, -Unbounded, 40.0f);
+		Rig.Base->TriggerEmergencyStop();
+		Rig.R->Resume.Add(Lift, 0.32f);
+		Rig.Run(0.9);
+		Rig.R->ProfileStart.Reset();
+		Rig.R->ProfileTarget.Reset();
+		if (!TestTrue(TEXT("reset (a backend that eases profiles)"), Rig.Reset()))
+		{
+			return false;
+		}
+		TestTrue(*FString::Printf(TEXT("left: its profile is started over where it was held (from %.3f to %.3f)"), Rig.R->ProfileStart.FindRef(Lift), Rig.R->ProfileTarget.FindRef(Lift)),
+			Rig.R->ProfileStart.Contains(Lift) && FMath::IsNearlyEqual(Rig.R->ProfileStart.FindRef(Lift), 0.32f, 1e-6f) && FMath::IsNearlyEqual(Rig.R->ProfileTarget.FindRef(Lift), 0.32f, 1e-6f));
+	}
+	{
+		// No limit, but held short of its pin with its force cut at its own rating (blocked): as the stop is left
+		// it begins from the command under which it gives that same force where it stands.
+		FStopRig Rig;
+		Rig.Base->SetMotorCommand(Hinge, 0.8f);
+		Rig.Run(0.2);
+		Rig.R->Value.Add(Hinge, 0.55f);
+		Rig.Base->TriggerEmergencyStop();
+		Rig.Run(0.7);
+		Rig.R->Resume.Add(Hinge, 0.57f);
+		if (!TestTrue(TEXT("reset"), Rig.Reset()))
+		{
+			return false;
+		}
+		const FRammsMotorStop* E = Rig.R->Find(Hinge);
+		TestTrue(*FString::Printf(TEXT("blocked short of its pin: let go on the command it carries its load at (%.3f)"), E ? E->Command : -1.0f), E && E->Stop == ERammsMotorStop::None && FMath::IsNearlyEqual(E->Command, 0.57f, 1e-6f));
+		float Command = 0.0f;
+		TestTrue(TEXT("...which is its command from there"), Rig.Base->GetMotorCommand(Hinge, Command) && FMath::IsNearlyEqual(Command, 0.57f, 1e-6f));
+	}
+	{
+		// Held at its pin with nothing cut (the backend's resume is the pin): nothing changes at the reset.
+		FStopRig Rig;
+		Rig.Base->SetMotorCommand(Hinge, 0.8f);
+		Rig.Run(0.2);
+		Rig.Base->TriggerEmergencyStop();
+		Rig.Run(0.7);
+		Rig.R->Resume.Add(Hinge, 0.8f);
+		const int32 Writes = Rig.R->Writes;
+		TestTrue(TEXT("reset"), Rig.Reset());
+		Rig.Run(0.3);
+		float Command = 0.0f;
+		TestTrue(TEXT("held at its pin: its command as it was"), Rig.Base->GetMotorCommand(Hinge, Command) && Command == 0.8f);
+		TestEqual(TEXT("...and nothing is told"), Rig.R->Writes, Writes);
+		TestTrue(TEXT("...the request gives it no place to begin"), Rig.R->Find(Hinge) == nullptr);
+	}
+	{
+		// The backend cannot say what it carries (no step run since the stop): the command it was held at stands.
+		FStopRig Rig;
+		Rig.Base->SetMotorCommand(Hinge, 0.8f);
+		Rig.Run(0.2);
+		Rig.R->Value.Add(Hinge, 0.6f);
+		Rig.Base->TriggerEmergencyStop();
+		Rig.Run(0.7);
+		Rig.R->bResumeKnown = false;
+		Rig.R->Resume.Add(Hinge, 0.6f);
+		TestTrue(TEXT("reset"), Rig.Reset());
+		float Command = 0.0f;
+		TestTrue(TEXT("what it carries not known: its command as it was held"), Rig.Base->GetMotorCommand(Hinge, Command) && Command == 0.8f);
+	}
+	{
+		// A power loss: no motor has power to limit. Lifted at once, and nothing is held "where it stands" by the
+		// base's asking: every braked actuator is, by its brake.
+		FStopRig Rig;
+		Rig.Base->SetMotorCommand(Lift, 1.0f);
+		Rig.Run(0.5);
+		TestTrue(TEXT("limited"), Rig.Base->SetMotorTorqueLimit(Lift, -Unbounded, 40.0f));
+		Rig.Base->SimulatePowerLoss();
+		TestTrue(TEXT("a power loss lifts the limit at once"), !Rig.R->Limit.Contains(Lift) && Rig.R->LimitClears == 1);
+		TestTrue(TEXT("...the motor off behind its brake"), Rig.R->Find(Lift) && Rig.R->Find(Lift)->Stop == ERammsMotorStop::Off && Rig.R->Find(Lift)->bBrake && !Rig.R->Find(Lift)->bWithinTorqueLimit);
+	}
+	return true;
+}
+
+// Catches, on a backend that keeps no stop itself (the Chaos kind): a power loss commanding a loaded drive where it
+// reads (it gives up what it stood short of its command by at every power cycle) and a second reading at the restore
+// that the drive is not told; a drive let go for want of a brake left let go when power comes back under an emergency
+// stop; a drive nothing commanded taken up by the stop; a wheel the backend cannot brake passed over without a word.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopBaseFallbackServos, "Ramms.Stop.Base.ABackendWithoutStopsKeepsItsDrivesWhereTheyStand", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopBaseFallbackServos::RunTest(const FString& Parameters)
+{
+	using namespace RammsStopBaseTests;
+	const auto Restore = [](FStopRig& Rig) {
+		FString Note;
+		Rig.Base->RestorePower(Note);
+		for (int32 k = 0; k < 40 && Rig.Base->IsPowerLost(); ++k)
+		{
+			Rig.Run(0.1);
+		}
+		return !Rig.Base->IsPowerLost();
+	};
+	for (const bool bEStopToo : { false, true })
+	{
+		const TCHAR* What = bEStopToo ? TEXT("power loss under an emergency stop") : TEXT("power loss");
+		FStopRig	 Rig(false, /*bKeepsStops=*/false);
+		if (!Rig.IsReady())
+		{
+			AddError(TEXT("the rig did not come up"));
+			return false;
+		}
+		// The lift eased half way to its target; the loose joint commanded; the hinge never commanded at all.
+		Rig.Base->SetMotorCommand(Lift, 1.0f);
+		Rig.Base->SetMotorCommand(Loose, 0.4f);
+		Rig.Run(1.0);
+		const float LiftTold = Rig.R->Command.FindRef(Lift);
+		Rig.R->Value.Add(Lift, 0.42f); // each reads short of what it is told, under its load
+		Rig.R->Value.Add(Loose, 0.37f);
+		Rig.R->Value.Add(Hinge, 0.11f);
+		if (bEStopToo)
+		{
+			Rig.Base->TriggerEmergencyStop();
+			TestTrue(*FString::Printf(TEXT("%s: the emergency stop tells the eased lift its setpoint once more (%.3f)"), What, Rig.R->Command.FindRef(Lift)), Rig.R->Command.FindRef(Lift) == LiftTold);
+			Rig.Run(0.5);
+			TestTrue(*FString::Printf(TEXT("%s: ...and no more of its ramp"), What), Rig.R->Command.FindRef(Lift) == LiftTold);
+		}
+		Rig.Base->SimulatePowerLoss();
+		Rig.Run(0.5);
+		TestTrue(*FString::Printf(TEXT("%s: a braked drive stands at the command it had (%.3f), not where it reads (0.42)"), What, Rig.R->Command.FindRef(Lift)), Rig.R->Command.FindRef(Lift) == LiftTold);
+		TestTrue(*FString::Printf(TEXT("%s: a drive with no brake is let go"), What), Rig.R->Released.Contains(Loose));
+		TestFalse(*FString::Printf(TEXT("%s: one nothing commanded is not taken up"), What), Rig.R->Command.Contains(Hinge) || Rig.R->Released.Contains(Hinge));
+		float Command = 0.0f;
+		TestFalse(*FString::Printf(TEXT("%s: no command stands in the books"), What), Rig.Base->GetMotorCommand(Lift, Command));
+		Rig.R->Command.Remove(Loose);
+		if (!TestTrue(*FString::Printf(TEXT("%s: power comes back"), What), Restore(Rig)))
+		{
+			return false;
+		}
+		TestTrue(*FString::Printf(TEXT("%s: back, the braked drive's command is the one it stood at all along (%.3f), and it is told nothing new"), What, Command),
+			Rig.Base->GetMotorCommand(Lift, Command) && Command == LiftTold && Rig.R->Command.FindRef(Lift) == LiftTold);
+		TestTrue(*FString::Printf(TEXT("%s: the drive let go is commanded again where it reads (%.3f)"), What, Rig.R->Command.FindRef(Loose)),
+			Rig.R->Command.Contains(Loose) && FMath::IsNearlyEqual(Rig.R->Command.FindRef(Loose), 0.37f, 1e-6f) && Rig.Base->GetMotorCommand(Loose, Command) && FMath::IsNearlyEqual(Command, 0.37f, 1e-6f));
+		TestFalse(*FString::Printf(TEXT("%s: the one nothing commanded still is not"), What), Rig.R->Command.Contains(Hinge) || Rig.Base->GetMotorCommand(Hinge, Command));
+		TestEqual(*FString::Printf(TEXT("%s: the emergency stop %s"), What, bEStopToo ? TEXT("still stands") : TEXT("was never set")), Rig.Base->IsEmergencyStopped(), bEStopToo);
+		if (bEStopToo)
+		{
+			Rig.Run(0.7);
+			TestTrue(*FString::Printf(TEXT("%s: then the reset"), What), Rig.Reset());
+		}
+		// The next command goes on from where the drive stood.
+		Rig.Base->SetMotorCommand(Lift, 1.0f);
+		Rig.Run(0.2);
+		TestTrue(*FString::Printf(TEXT("%s: the lift's next move goes on from there (%.3f after 0.2 s)"), What, Rig.R->Command.FindRef(Lift)), FMath::IsNearlyEqual(Rig.R->Command.FindRef(Lift), LiftTold + 0.1f, 2e-2f));
+	}
+	AddExpectedError(TEXT("cannot brake wheel motor"), EAutomationExpectedErrorFlags::Contains, 0);
+	for (const bool bPowerLoss : { false, true })
+	{
+		// A wheel whose row says it has a brake and the backend has none for it.
+		FStopRig Rig(false, /*bKeepsStops=*/false);
+		Rig.R->bNoBrakeOnRight = true;
+		if (bPowerLoss)
+		{
+			Rig.Base->SimulatePowerLoss();
+		}
+		else
+		{
+			Rig.Base->TriggerEmergencyStop();
+		}
+		Rig.Run(0.7);
+		ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
+		const FString			  Status = Rig.Base->GetStopStatus(Severity);
+		TestTrue(*FString::Printf(TEXT("a wheel that cannot be braked: the status names it (%s)"), *Status), Status.Contains(TEXT("NO BRAKE")) && Status.Contains(WheelR.ToString()));
+		TestFalse(TEXT("...and the stop brakes do not read as closed"), Rig.Base->AreStopBrakesClosed());
+		TestTrue(TEXT("...the other wheel is braked"), Rig.R->Brake.FindRef(WheelL));
+	}
+	return true;
+}
+
+// Catches: the Safety group published where a robot is authored without it; the simulated power loss published
+// where it is left out; an action of it left reading back; a stop on the carrier not closing a carried actor's own
+// surface; the controls a stop leaves usable (a contributor's AllowsControlWhileStopped) refused, or the others let
+// through.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopSurfaceSwitches, "Ramms.Stop.Surface.WhatIsPublishedAndWhatAStopLeavesUsable", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopSurfaceSwitches::RunTest(const FString& Parameters)
+{
+	using namespace RammsStopBaseTests;
+	const TCHAR* const SafetyIds[6] = { TEXT("safety.estop"), TEXT("safety.reset"), TEXT("safety.power_loss"), TEXT("safety.power_restore"), TEXT("safety.state"), TEXT("safety.status") };
+	{
+		FStopRig Rig(/*bWithSurface=*/true);
+		if (!Rig.IsReady() || !Rig.Surface)
+		{
+			AddError(TEXT("the rig did not come up"));
+			return false;
+		}
+		URammsRobotControlSurfaceComponent& S = *Rig.Surface;
+		for (const TCHAR* Id : SafetyIds)
+		{
+			const FRammsControlAxis* Axis = S.DescribeControlSurface().Find(FName(Id));
+			TestTrue(*FString::Printf(TEXT("%s: published, an action with nothing to read back, the rest to read only"), Id),
+				Axis != nullptr && (Axis->IsAction() ? !Axis->bReadback : Axis->bReadOnly));
+		}
+		// Without the simulated power loss.
+		S.bExposeSimulatedPowerLoss = false;
+		S.RebuildControlSurface();
+		TestTrue(TEXT("the power loss left out: the emergency stop and its reset stay"), S.DescribeControlSurface().Find(FName("safety.estop")) && S.DescribeControlSurface().Find(FName("safety.reset")) && S.DescribeControlSurface().Find(FName("safety.state")) && S.DescribeControlSurface().Find(FName("safety.status")));
+		TestTrue(TEXT("...and the two power controls are gone"), !S.DescribeControlSurface().Find(FName("safety.power_loss")) && !S.DescribeControlSurface().Find(FName("safety.power_restore")));
+		TestFalse(TEXT("...and cannot be fired"), S.TriggerControl(FName("safety.power_loss"), ERammsControlSource::Remote) || Rig.Base->IsPowerLost());
+		// Without the Safety group at all.
+		S.bExposeSafetyControls = false;
+		S.RebuildControlSurface();
+		for (const TCHAR* Id : SafetyIds)
+		{
+			TestTrue(*FString::Printf(TEXT("the Safety group left out: no %s"), Id), S.DescribeControlSurface().Find(FName(Id)) == nullptr);
+		}
+		TestFalse(TEXT("...the emergency stop cannot be fired through the surface"), S.TriggerControl(FName("safety.estop"), ERammsControlSource::Keyboard) || Rig.Base->IsStopActive());
+		// ...but a stop set in code still closes it.
+		const FName HingeAxis(*FString::Printf(TEXT("motor.%s"), *Hinge.ToString()));
+		TestTrue(TEXT("(before the stop a command passes)"), S.SetControl(HingeAxis, 0.3f, ERammsControlSource::Script));
+		Rig.Base->TriggerEmergencyStop();
+		TestFalse(TEXT("a stop set in code closes a surface that publishes no stop control"), S.SetControl(HingeAxis, 0.5f, ERammsControlSource::Script));
+	}
+	{
+		// What a stop leaves usable: a camera's controls (a contributor that allows them); a motor's are refused.
+		FStopRig					Rig(/*bWithSurface=*/true);
+		URammsRobotCameraComponent* Camera = NewObject<URammsRobotCameraComponent>(Rig.Actor, TEXT("Camera"));
+		Camera->RegisterComponent();
+		URammsRobotControlSurfaceComponent& S = *Rig.Surface;
+		S.RebuildControlSurface();
+		const FName Zoom(TEXT("camera.zoom"));
+		const FName HingeAxis(*FString::Printf(TEXT("motor.%s"), *Hinge.ToString()));
+		if (!TestTrue(TEXT("the camera's zoom is on the surface"), S.DescribeControlSurface().Find(Zoom) != nullptr))
+		{
+			return false;
+		}
+		TestTrue(TEXT("(before the stop both pass)"), S.SetControl(Zoom, 0.5f, ERammsControlSource::Gamepad) && S.SetControl(HingeAxis, 0.3f, ERammsControlSource::Script));
+		S.SetControl(Zoom, 0.0f, ERammsControlSource::Gamepad);
+		Rig.Base->TriggerEmergencyStop();
+		TestTrue(TEXT("stopped: the camera's zoom still passes"), S.SetControl(Zoom, 0.5f, ERammsControlSource::Gamepad));
+		TestTrue(TEXT("...and can be let go"), S.ReleaseControl(Zoom, ERammsControlSource::Gamepad) || S.SetControl(Zoom, 0.0f, ERammsControlSource::Gamepad));
+		TestFalse(TEXT("stopped: a motor's does not"), S.SetControl(HingeAxis, 0.5f, ERammsControlSource::Script));
+		// (A camera control held off centre is no motion input the reset waits for.)
+		S.SetControl(Zoom, 0.7f, ERammsControlSource::Gamepad);
+		TestTrue(TEXT("a camera control held does not keep the reset waiting"), S.AreMotionInputsQuiet(0.3));
+	}
+	{
+		// A surface on an actor the robot carries, with no robot base of its own: the carrier's stop closes it.
+		FStopRig		 Rig(/*bWithSurface=*/false);
+		USceneComponent* CarrierRoot = NewObject<USceneComponent>(Rig.Actor, TEXT("Root"));
+		Rig.Actor->SetRootComponent(CarrierRoot);
+		CarrierRoot->RegisterComponent();
+		UChildActorComponent* Holder = NewObject<UChildActorComponent>(Rig.Actor, TEXT("Holder"));
+		Holder->SetupAttachment(CarrierRoot);
+		Holder->SetChildActorClass(ATargetPoint::StaticClass()); // (any actor class but the carrier's own)
+		Holder->RegisterComponent();
+		AActor* Child = Holder->GetChildActor();
+		if (!TestNotNull(TEXT("a carried actor"), Child))
+		{
+			return false;
+		}
+		URammsRobotCameraComponent* Camera = NewObject<URammsRobotCameraComponent>(Child, TEXT("Camera"));
+		Camera->RegisterComponent();
+		URammsDifferentialDriveController* Drive = NewObject<URammsDifferentialDriveController>(Child, TEXT("Differential"));
+		Drive->RegisterComponent();
+		URammsRobotControlSurfaceComponent* Own = NewObject<URammsRobotControlSurfaceComponent>(Child, TEXT("Surface"));
+		Own->RegisterComponent();
+		static_cast<UActorComponent*>(Own)->BeginPlay();
+		Own->RebuildControlSurface();
+		const FName Forward(TEXT("drive.forward"));
+		if (!TestTrue(TEXT("the carried actor's own surface has a drive and no Safety group"), Own->DescribeControlSurface().Find(Forward) != nullptr && Own->DescribeControlSurface().Find(FName("safety.estop")) == nullptr))
+		{
+			return false;
+		}
+		const bool bBefore = Own->SetControl(Forward, 0.5f, ERammsControlSource::Script);
+		Own->SetControl(Forward, 0.0f, ERammsControlSource::Script);
+		Rig.Base->TriggerEmergencyStop();
+		TestTrue(TEXT("(before the carrier's stop its drive control passed)"), bBefore);
+		TestFalse(TEXT("the carrier stopped: the carried surface's drive control is refused"), Own->SetControl(Forward, 0.5f, ERammsControlSource::Script));
+		TestTrue(TEXT("...its camera's still passes"), Own->SetControl(FName("camera.zoom"), 0.5f, ERammsControlSource::Script));
+	}
+	{
+		// The two curb controllers leave their debug view usable, and nothing else.
+		const IRammsControlContributor* Gen2 = NewObject<URammsCurbNegotiationController>(GetTransientPackage());
+		const IRammsControlContributor* Gen1 = NewObject<URammsRammpGen1CurbController>(GetTransientPackage());
+		for (const IRammsControlContributor* Curb : { Gen2, Gen1 })
+		{
+			TestTrue(TEXT("a curb controller's view controls are usable while stopped"), Curb->AllowsControlWhileStopped(FName("curb.view.next")));
+			TestFalse(TEXT("...its crossing is not"), Curb->AllowsControlWhileStopped(FName("curb.start")) || Curb->AllowsControlWhileStopped(FName("curb.assist")) || Curb->AllowsControlWhileStopped(FName("curb.viewer")));
+		}
+		const IRammsControlContributor* Drive = NewObject<URammsDifferentialDriveController>(GetTransientPackage());
+		TestFalse(TEXT("a drive mode leaves nothing usable"), Drive->AllowsControlWhileStopped(FName("drive.forward")));
+	}
+	return true;
+}
+
+// Catches: the Chaos gripper moved while the robot is stopped (Open / Close are Blueprint-callable, and the arm's
+// teleop keys call them straight), or a move the stop cut short taken up again when it is left; the lifts driven
+// directly (not through the robot base) ramping on through a stop.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopDirectDrives, "Ramms.Stop.Base.WhatIsDrivenPastTheBaseStopsToo", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopDirectDrives::RunTest(const FString& Parameters)
+{
+	using namespace RammsStopBaseTests;
+	FStopRig Rig;
+	if (!Rig.IsReady())
+	{
+		AddError(TEXT("the rig did not come up"));
+		return false;
+	}
+	UGripperControllerComponent* Gripper = NewObject<UGripperControllerComponent>(Rig.Actor, TEXT("Gripper"));
+	Gripper->RegisterComponent();
+	TestTrue(TEXT("(the gripper begins open)"), Gripper->GetGripperState() == EGripperState::Open);
+	Rig.Base->TriggerEmergencyStop();
+	Gripper->Close();
+	TestTrue(TEXT("stopped: Close does nothing"), Gripper->GetGripperState() == EGripperState::Open);
+	Gripper->SetGripperState(EGripperState::Closed);
+	Gripper->Toggle();
+	TestTrue(TEXT("...nor SetGripperState, nor Toggle"), Gripper->GetGripperState() == EGripperState::Open);
+	Rig.Run(0.7);
+	TestTrue(TEXT("reset"), Rig.Reset());
+	Gripper->Close();
+	TestTrue(TEXT("left: Close closes"), Gripper->GetGripperState() == EGripperState::Closing);
+
+	// The lifts driven directly: one angular motor on a constraint, not routed through the base.
+	URammpGen1ControllerComponent* Lifts = NewObject<URammpGen1ControllerComponent>(Rig.Actor, TEXT("Lifts"));
+	Lifts->bUseRobotBase = false;
+	UClass*				  Class = URammpGen1ControllerComponent::StaticClass();
+	const FArrayProperty* Angular = FindFProperty<FArrayProperty>(Class, TEXT("AngularMotors"));
+	const FBoolProperty*  FindConstraints = FindFProperty<FBoolProperty>(Class, TEXT("bAutoFindConstraints"));
+	const FBoolProperty*  FindMesh = FindFProperty<FBoolProperty>(Class, TEXT("bAutoFindSkeletalMesh"));
+	if (!TestTrue(TEXT("the lift controller's motors can be set up"), Angular != nullptr && FindConstraints != nullptr && FindMesh != nullptr))
+	{
+		return false;
+	}
+	FindConstraints->SetPropertyValue_InContainer(Lifts, false);
+	FindMesh->SetPropertyValue_InContainer(Lifts, false);
+	TArray<FAngularMotorConfig>& Motors = *Angular->ContainerPtrToValuePtr<TArray<FAngularMotorConfig>>(Lifts);
+	Motors.Reset();
+	FAngularMotorConfig& Motor = Motors.AddDefaulted_GetRef();
+	Motor.ConstraintName = FName("c_lift");
+	Motor.bEnabled = true;
+	Motor.MaxSpeed = 10.0f;
+	Lifts->RegisterComponent();
+	const FName Constraint(TEXT("c_lift"));
+	Lifts->SetAngularMotorTarget(Constraint, 12.0f);
+	TestEqual(TEXT("(running: a target is taken)"), Lifts->GetAngularMotors()[0].TargetAngle, 12.0f);
+	Rig.Base->SimulatePowerLoss();
+	const float Where = Lifts->GetAngularMotors()[0].CurrentAngle;
+	TestEqual(TEXT("stopped: its ramp ends where it is"), Lifts->GetAngularMotors()[0].TargetAngle, Where);
+	Lifts->SetAngularMotorTarget(Constraint, 20.0f);
+	TestEqual(TEXT("stopped: a target is not taken"), Lifts->GetAngularMotors()[0].TargetAngle, Where);
+	Lifts->TickComponent(0.5f, LEVELTICK_All, nullptr);
+	TestEqual(TEXT("stopped: its tick ramps nothing"), Lifts->GetAngularMotors()[0].CurrentAngle, Where);
 	return true;
 }
 

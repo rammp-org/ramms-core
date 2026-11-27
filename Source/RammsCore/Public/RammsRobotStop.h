@@ -14,10 +14,14 @@
 //    actuator is held under power where it is, every controller ends what it
 //    was doing. Nothing moves until a deliberate reset, which is refused while
 //    a motion input is off centre or the robot still moves;
-//  - a simulated POWER LOSS: the wheel brakes close as in an emergency stop,
-//    no motor gives any torque, every actuator is held by its own power-off
-//    brake, and the controllers forget what they were doing. Power restored,
-//    they start cold, as at spawn, and move nothing by themselves.
+//  - a simulated POWER LOSS: the wheel brakes close as in an emergency stop
+//    and the wheels' motors give no torque; every other actuator is held by
+//    its own power-off brake where its joint stands as the brake closes (not
+//    where it was commanded), and the controllers forget what they were
+//    doing. Power restored, they start cold, as at spawn, and move nothing by
+//    themselves. (A backend may model a brake that does not slip as the
+//    actuator's own servo pinned where the joint stands: the actuator's
+//    force then reads as the brake's holding force, not zero.)
 //
 // The two are independent: either may be set during the other; with both set
 // the motors are in the power-loss condition, and power back leaves the robot

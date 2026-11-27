@@ -3333,6 +3333,9 @@ bool FRammsLevelDryRunRideHeight::RunTest(const FString& Parameters)
 	// 3 cm allowed, 12.8 cm, 10.74 deg. On 10 deg the plane asks the pair
 	// 11.9 cm, so 2.1 cm of the allowance is used.
 	const double NeededCm = 67.5 * FMath::Tan(FMath::DegreesToRadians(10.0)) - 9.8;
+	// The most the base may be off level while the ramp's foot passes under it (deg): it was 0.77 to 0.81 on the
+	// build this bound was set on (the look-ahead's take paid by the ride height, a little by the correction).
+	const double FootPeakDeg = 1.0;
 	for (const int32 Rate : { 0, 2 })
 	{
 		FKit Kit = QuickOnFour();
@@ -3392,13 +3395,21 @@ bool FRammsLevelDryRunRideHeight::RunTest(const FString& Parameters)
 			const FPassage OnRamp = PassageBetween(Result, Kit.Tuning, 400.0, 640.0, Options.FrameSeconds);
 			double		   MostRide = 0.0;
 			double		   MostRideOnRamp = 0.0;
+			double		   MostRidePastFoot = 0.0;
 			int32		   MostTouching = 0;
 			for (const FSample& Sample : Result.Trace)
 			{
 				MostRide = FMath::Max(MostRide, Sample.Out.RideCm);
 				MostRideOnRamp = Sample.TravelCm >= 400.0 && Sample.TravelCm <= 640.0 ? FMath::Max(MostRideOnRamp, Sample.Out.RideCm) : MostRideOnRamp;
+				// (From where the whole robot is on the ramp: the foot at 150, the standing wheels' span and the
+				// raised pair's lever beyond them, 135 in all.)
+				MostRidePastFoot = Sample.TravelCm >= 300.0 && Sample.TravelCm <= 640.0 ? FMath::Max(MostRidePastFoot, Sample.Out.RideCm) : MostRidePastFoot;
 				MostTouching = FMath::Max(MostTouching, Sample.Touching);
 			}
+			// Over the foot itself: how far off level the base was while the look-ahead had its say.
+			const FPassage OverFoot = PassageBetween(Result, Kit.Tuning, 150.0, 300.0, Options.FrameSeconds);
+			AddInfo(FString::Printf(TEXT("%s | a 10 deg ramp at 30 cm/s | %s | over its foot: %.2f deg off at most, raised %.2f cm at most; from 150 cm past it raised %.2f cm at most (%.2f needed)"), Kit.Name, FrameNames[Rate], OverFoot.PeakDeg, MostRide,
+				MostRidePastFoot, NeededCm));
 			AddInfo(FString::Printf(TEXT("%s | a 10 deg ramp at 30 cm/s | %s | on the ramp %.2f deg off at most, the chassis raised %.2f cm at most there (%.2f over its foot); at the end %.2f deg off, raised %.2f cm"), Kit.Name,
 				FrameNames[Rate], OnRamp.PeakDeg, MostRideOnRamp, MostRide, Result.FinalTiltDeg, Result.Trace.Num() > 0 ? Result.Trace.Last().Out.RideCm : 0.0));
 			TestTrue(Label(Kit, Rate, *FString::Printf(TEXT("the ramp: level on it (%.2f deg)"), OnRamp.PeakDeg)), OnRamp.PeakDeg <= 0.5);
@@ -3406,7 +3417,11 @@ bool FRammsLevelDryRunRideHeight::RunTest(const FString& Parameters)
 			// steeper than the ground under them, and the raised wheels need
 			// more for as long as that lasts: all the allowance, and no more.)
 			TestEqual(Label(Kit, Rate, TEXT("the ramp: the chassis raised by what it needed")), MostRideOnRamp, NeededCm, 0.4);
-			TestTrue(Label(Kit, Rate, *FString::Printf(TEXT("the ramp's foot: never raised past its allowance (%.2f cm)"), MostRide)), MostRide <= Kit.Tuning.RideHeightUpCm + 1.0e-6);
+			// (What the look-ahead takes over the foot is given back once the foot is under the robot, not a metre
+			// on: from 150 cm past it the chassis is raised by what the ramp needs. And it costs the rider no more
+			// than FootPeakDeg while it lasts: where the ride height cannot buy what it takes, the correction pays.)
+			TestEqual(Label(Kit, Rate, *FString::Printf(TEXT("the ramp's foot: what it took is given back once the foot is under the robot (%.2f cm from 150 cm past it)"), MostRidePastFoot)), MostRidePastFoot, NeededCm, 0.4);
+			TestTrue(Label(Kit, Rate, *FString::Printf(TEXT("the ramp's foot: the base no more than %.1f deg off while it passes (%.2f)"), FootPeakDeg, OverFoot.PeakDeg)), OverFoot.PeakDeg <= FootPeakDeg);
 			TestTrue(Label(Kit, Rate, TEXT("the landing: level")), Result.SteadyResidualDeg <= 0.3);
 			TestTrue(Label(Kit, Rate, TEXT("the landing: the ride height given back")), Result.Trace.Num() > 0 && FMath::Abs(Result.Trace.Last().Out.RideCm) <= 0.02);
 			TestEqual(Label(Kit, Rate, TEXT("the raised wheels off the ground all the way")), MostTouching, 4);

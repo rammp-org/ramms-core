@@ -214,4 +214,13 @@ private:
 
 	// Fire appropriate events when state changes
 	void HandleStateChange();
+
+	// The robot's stops (RammsRobotStop.h): while the robot that carries this gripper is stopped (its emergency
+	// stop, a power loss) the fingers keep the grip they have -- no ramp runs on, and Open / Close / SetFingerAngles
+	// from any caller (a Blueprint, Remote Control, the arm's teleop keys) are ignored. Left, the fingers stay
+	// where they were held: a move the stop cut short is not taken up again.
+	bool IsStoppedByRobot() const;
+
+	mutable TWeakObjectPtr<class URammsRobotBaseComponent> StopBase;
+	bool												   bHeldByStop = false;
 };

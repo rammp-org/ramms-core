@@ -782,7 +782,8 @@ namespace RammsLevel
 					for (int32 Index = 0; Index < OutLegs.Num(); ++Index)
 					{
 						const FRammsWheelGround& Wheel = Support.Wheels[Index];
-						OutLegs[Index].LoadN = Wheel.bBearing && FMath::IsFinite(Wheel.NormalForceN) ? FMath::Max(0.0, static_cast<double>(Wheel.NormalForceN)) : 0.0;
+						// (What the ground carries of it: GroundLoadN.)
+						OutLegs[Index].LoadN = GroundLoadN(Wheel);
 					}
 				}
 			}

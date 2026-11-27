@@ -307,19 +307,33 @@ void URammsRobotControlSurfaceComponent::RebuildControlSurface()
 
 	// The robot's stops: the Safety group, the surface's own (a robot with no
 	// robot base has no stop).
-	if (Base)
+	if (Base && bExposeSafetyControls)
 	{
 		FRammsControlSurface Safety;
 		RammsStop::DescribeControls(Safety);
 		for (const FRammsControlAxis& Axis : Safety.Axes)
 		{
+			if (!bExposeSimulatedPowerLoss && (Axis.Id == RammsStop::PowerLossControlId() || Axis.Id == RammsStop::PowerRestoreControlId()))
+			{
+				continue;
+			}
 			if (Routes.Contains(Axis.Id))
 			{
 				UE_LOG(LogRammsControlSurface, Warning, TEXT("[ControlSurface] '%s': control '%s' is taken by a contributor; the robot's own is left out."), *Owner->GetName(),
 					*Axis.Id.ToString());
 				continue;
 			}
-			Surface.Add(Axis);
+			FRammsControlAxis Normalized = Axis;
+			if (Normalized.IsAction())
+			{
+				// (As a contributor's: an action has no value to read back.)
+				Normalized.bReadback = false;
+			}
+			else if (Normalized.IsText())
+			{
+				Normalized.bReadOnly = true;
+			}
+			Surface.Add(Normalized);
 			FRoute Route;
 			Route.bSafety = true;
 			Routes.Add(Axis.Id, Route);
@@ -1061,9 +1075,16 @@ FString URammsRobotControlSurfaceComponent::GetControlText(FName Id) const
 
 // --- the robot's stops ---------------------------------------------------------
 
+bool URammsRobotControlSurfaceComponent::IsPerson(ERammsControlSource Source)
+{
+	return Source == ERammsControlSource::Keyboard || Source == ERammsControlSource::Gamepad || Source == ERammsControlSource::Touch;
+}
+
 bool URammsRobotControlSurfaceComponent::IsRefusedByStop(FName Id) const
 {
-	if (!Base || !Base->IsStopActive())
+	// (A surface on an actor the robot carries, with no robot base of its own, is closed by its carrier's stop.)
+	const URammsRobotBaseComponent* Governing = Base ? Base.Get() : URammsRobotBaseComponent::FindGoverningBase(this);
+	if (!Governing || !Governing->IsStopActive())
 	{
 		return false;
 	}
@@ -1086,18 +1107,36 @@ bool URammsRobotControlSurfaceComponent::TriggerSafety(FName Id, ERammsControlSo
 	if (Id == RammsStop::EStopControlId())
 	{
 		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': emergency stop (source %d)."), *GetNameSafe(GetOwner()), static_cast<int32>(Source));
+		// (Set, or set again, by a person: a person's from here.)
+		bEStopSetByPerson = IsPerson(Source) || (bEStopSetByPerson && Base->IsEmergencyStopped());
 		Base->TriggerEmergencyStop();
 		return true;
 	}
 	if (Id == RammsStop::PowerLossControlId())
 	{
 		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': simulated power loss (source %d)."), *GetNameSafe(GetOwner()), static_cast<int32>(Source));
+		bPowerLossSetByPerson = IsPerson(Source) || (bPowerLossSetByPerson && Base->IsPowerLost());
 		Base->SimulatePowerLoss();
 		return true;
 	}
 	if (!MayDrive(Id, Source))
 	{
 		return false;
+	}
+	// A stop a person set at the robot's own controls is a person's to undo: no hold stands on these controls
+	// for MayDrive to weigh, and by priority a remote tool or autonomy outranks the person who stopped the robot.
+	{
+		const bool bReset = Id == RammsStop::ResetControlId();
+		const bool bRestore = Id == RammsStop::PowerRestoreControlId();
+		const bool bPersons = (bReset && bEStopSetByPerson && Base->IsEmergencyStopped()) || (bRestore && bPowerLossSetByPerson && Base->IsPowerLost());
+		if (bPersons && !IsPerson(Source))
+		{
+			const FString Why = bReset ? TEXT("Not reset: the emergency stop was set at the robot's own controls; reset it there.")
+									   : TEXT("Power not restored: it was cut at the robot's own controls; restore it there.");
+			Base->NoteStopRefusal(Why);
+			UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': %s (source %d)"), *GetNameSafe(GetOwner()), *Why, static_cast<int32>(Source));
+			return false;
+		}
 	}
 	FString Words;
 	if (Id == RammsStop::ResetControlId())
@@ -1190,6 +1229,7 @@ void URammsRobotControlSurfaceComponent::OnRobotStopCleared()
 {
 	EnsureBuilt();
 	RefusedMotion = FRefusedMotion();
+	bEStopSetByPerson = bPowerLossSetByPerson = false;
 	// A binding still held waits for its centre before it drives again.
 	TArray<FName> Ids;
 	for (const FRammsControlAxis& Axis : Surface.Axes)

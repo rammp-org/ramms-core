@@ -39,6 +39,20 @@ namespace RammsStop
 		/** Without bBackendStops: the wheel brakes the stop closed (the backend has one brake a wheel, shared
 		 *  with the controllers' own requests). */
 		TSet<FName> StopBrakes;
+		/** Without bBackendStops, over a power loss: what each braked position actuator's drive stands commanded
+		 *  at (the robot's sense; the drive is its brake there and is told nothing), and the ones let go for
+		 *  want of a brake, to be commanded again where they read as power comes back. */
+		TMap<FName, float> FallbackHeld;
+		TSet<FName>		   FallbackReleased;
+		/** Wheels a stop could not brake though their rows say they have a brake (the backend has none for
+		 *  them): they are free, and the status says so. */
+		TArray<FName> UnbrakedWheels;
+		/** Position motors an emergency stop holds within their torque limits (limited as it latched), until the
+		 *  backend has said where each is pinned; and those pinned short of the setpoint they were held at: as
+		 *  the stop is left each begins from that place, its profile with it (the one the stop froze stands at
+		 *  the old setpoint). */
+		TSet<FName> Standing;
+		TSet<FName> Stood;
 		/** What the backend was last sent; sent again every tick while a latch is set. */
 		FRammsStopRequest Request;
 		double			  LastClock = -1.0;
@@ -280,6 +294,8 @@ bool URammsRobotBaseComponent::ReleaseMotor(FName MotorId)
 	DropVelocityDrive(MotorId);
 	DropPositionProfile(MotorId);
 	LastCommands.Remove(MotorId);
+	// (It is no longer where it was last told: a stop holds it where the backend has parked it.)
+	LastPushed.Remove(MotorId);
 	if (FCommandOffset* Layered = CommandOffsets.Find(MotorId))
 	{
 		// Its offset goes with its command: one left standing would be added
@@ -630,6 +646,12 @@ void URammsRobotBaseComponent::TickComponent(float DeltaTime, ELevelTick TickTyp
 		{
 			return;
 		}
+	}
+	else
+	{
+		// No stop is being stepped, so the physics clock is not being watched: a clock that has run back
+		// since (a simulation reset) must not be taken for a reset DURING the next stop.
+		StopState->LastClock = -1.0;
 	}
 	// First: a profile stepped here below starts from this frame's command.
 	FlushCommandOffsets();
@@ -1444,7 +1466,7 @@ bool URammsRobotBaseComponent::IsPowerRestorePending() const
 
 bool URammsRobotBaseComponent::AreStopBrakesClosed() const
 {
-	return StopState->Latch.IsActive() || StopState->bBrakesLinger;
+	return (StopState->Latch.IsActive() || StopState->bBrakesLinger) && StopState->UnbrakedWheels.Num() == 0;
 }
 
 URammsRobotBaseComponent* URammsRobotBaseComponent::FindGoverningBase(const UActorComponent* Component)
@@ -1456,7 +1478,9 @@ URammsRobotBaseComponent* URammsRobotBaseComponent::FindGoverningBase(const UAct
 		{
 			return Base;
 		}
-		Actor = Actor->GetParentActor();
+		// Up the actors that carry it, as GatherStopParticipants goes down them: as a child actor, else attached.
+		const AActor* Carrier = Actor->GetParentActor();
+		Actor = Carrier ? Carrier : Actor->GetAttachParentActor();
 	}
 	return nullptr;
 }
@@ -1660,15 +1684,25 @@ void URammsRobotBaseComponent::ApplyEmergencyStop()
 	S.Rest.Reset(0.0);
 	S.Travel.Reset();
 	S.Note.Reset();
-	// The loops and the load caps go; no motor is told anything by this component from here.
+	// The loops and the torque limits go; no motor is told anything by this component from here. A motor whose
+	// torque was limited (a crossing's cap on how hard a landing leg presses) may stand well short of its
+	// setpoint: held at that setpoint with the limit gone it would press for it with all it has, in the step the
+	// stop latches. It is held within its limit instead: at its setpoint only as far as the limit lets it press
+	// where it stands (the backend takes the limit with the stop, before the limits are lifted below); where
+	// that is not its setpoint, its command is taken from the backend once it is known (StepStop), at the
+	// latest as the stop is left.
 	VelocityDrives.Reset();
 	VelocityServos.Reset();
-	ClearAllMotorTorqueLimits();
+	S.UnbrakedWheels.Reset();
+	S.Standing = TorqueLimited;
+	S.Stood.Reset();
 	if (Backend_)
 	{
 		const TArray<FRammsMotorSpec> Specs = GetMotorSpecs();
 		// Where each position actuator is held: a profile this component eases, at its setpoint (no lead); one the
-		// backend eases, where the backend freezes it; an unprofiled one at the value it was last told.
+		// backend eases, where the backend freezes it; an unprofiled one where it is commanded now, which the
+		// backend says (not the value this component last told it: a motor let go since is parked elsewhere, and
+		// so is one whose control something has written past this component).
 		TMap<FName, float> Pins;
 		for (const FRammsMotorSpec& Spec : Specs)
 		{
@@ -1683,14 +1717,26 @@ void URammsRobotBaseComponent::ApplyEmergencyStop()
 					Pins.Add(Spec.Id, static_cast<float>(Profile->Setpoint) * JointSign(Spec));
 				}
 			}
-			else if (const float* Pushed = LastPushed.Find(Spec.Id))
-			{
-				Pins.Add(Spec.Id, *Pushed * JointSign(Spec));
-			}
 		}
 		S.Request = MakeStopRequest(EStopRequestKind::EmergencyStop, Specs, StopSettings, &Pins);
+		for (FRammsMotorStop& Entry : S.Request.Motors)
+		{
+			Entry.bWithinTorqueLimit = Entry.Stop == ERammsMotorStop::Hold && S.Standing.Contains(Entry.MotorId);
+		}
 		TArray<float> HeldAt;
 		S.bBackendStops = Backend_->SetMotorStops(S.Request, &HeldAt);
+		// (Only now: the backend has taken each limit with its motor's hold.)
+		ClearAllMotorTorqueLimits();
+		// What the backend holds each at is the stop's from here: sent again every tick, it must not follow
+		// whatever is commanded meanwhile.
+		for (int32 i = 0; i < S.Request.Motors.Num(); ++i)
+		{
+			FRammsMotorStop& Entry = S.Request.Motors[i];
+			if (Entry.Stop == ERammsMotorStop::Hold && !FMath::IsFinite(Entry.Command) && HeldAt.IsValidIndex(i) && FMath::IsFinite(HeldAt[i]))
+			{
+				Entry.Command = HeldAt[i];
+			}
+		}
 		// The books: every position actuator's command is what it is held at, so that whoever commands it next
 		// begins there. A motor under the offset layer keeps its offset's plane: frozen, not dropped.
 		for (int32 i = 0; i < S.Request.Motors.Num(); ++i)
@@ -1701,41 +1747,11 @@ void URammsRobotBaseComponent::ApplyEmergencyStop()
 			{
 				continue;
 			}
-			float Held = 0.0f;
-			if (HeldAt.IsValidIndex(i) && FMath::IsFinite(HeldAt[i]))
+			if (!FMath::IsFinite(Entry.Command))
 			{
-				Held = HeldAt[i] * JointSign(*Spec);
+				continue; // the backend cannot say: it stays where its actuator holds it, the books as they were
 			}
-			else if (FMath::IsFinite(Entry.Command))
-			{
-				Held = Entry.Command * JointSign(*Spec);
-			}
-			else
-			{
-				continue; // never commanded: it stays where its actuator holds it
-			}
-			if (FPositionProfile* Profile = PositionProfiles.Find(Entry.MotorId))
-			{
-				Profile->Target = Profile->Setpoint = Held;
-				Profile->Rate = 0.0;
-			}
-			LastPushed.Add(Entry.MotorId, Held);
-			float* Baseline = LastCommands.Find(Entry.MotorId);
-			if (FCommandOffset* Layered = CommandOffsets.Find(Entry.MotorId))
-			{
-				if (Baseline)
-				{
-					Layered->Effective = Held;
-					*Baseline = ClampToControlRange(Spec, Held - Layered->Offset);
-					Layered->Offset = Held - *Baseline;
-				}
-				Layered->bDirty = false;
-				Layered->bToldLate = false;
-			}
-			else if (Baseline)
-			{
-				*Baseline = Held;
-			}
+			BookHeldCommand(Entry.MotorId, *Spec, Entry.Command * JointSign(*Spec));
 		}
 		if (!S.bBackendStops)
 		{
@@ -1747,10 +1763,7 @@ void URammsRobotBaseComponent::ApplyEmergencyStop()
 				{
 					Backend_->ClearVelocityDrive(Spec.Id);
 					Backend_->SetCommand(Spec.Id, 0.0f);
-					if (Spec.bHasPowerLossBrake && Backend_->SetMotorBrake(Spec.Id, true))
-					{
-						S.StopBrakes.Add(Spec.Id);
-					}
+					CloseFallbackStopBrake(Spec);
 				}
 				else if (const FPositionProfile* Profile = PositionProfiles.Find(Spec.Id))
 				{
@@ -1783,7 +1796,17 @@ void URammsRobotBaseComponent::ApplyPowerLoss()
 	S.Note.Reset();
 	VelocityDrives.Reset();
 	VelocityServos.Reset();
+	// (No motor has power to be limited. A brake that does not slip closes where its joint stands, under what
+	// the motor carried within its limit: nothing presses harder for the limit going.)
 	ClearAllMotorTorqueLimits();
+	S.FallbackHeld.Reset();
+	S.FallbackReleased.Reset();
+	S.Standing.Reset();
+	S.Stood.Reset();
+	if (!S.Latch.bEStop)
+	{
+		S.UnbrakedWheels.Reset();
+	}
 	if (Backend_)
 	{
 		const TArray<FRammsMotorSpec> Specs = GetMotorSpecs();
@@ -1791,28 +1814,50 @@ void URammsRobotBaseComponent::ApplyPowerLoss()
 		S.bBackendStops = Backend_->SetMotorStops(S.Request);
 		if (!S.bBackendStops)
 		{
-			// A backend without stops of its own: a wheel as at an emergency stop; a braked servo commanded where
-			// it reads (its drive is its brake there); one without a brake let go.
+			// A backend without stops of its own: a wheel as at an emergency stop; a braked servo's drive is its
+			// brake there, and is left standing at the command it has (told nothing: commanded where it reads,
+			// a loaded drive that reads short of its command would give up that much at every power cycle); one
+			// without a brake let go.
 			for (const FRammsMotorSpec& Spec : Specs)
 			{
 				if (IsWheelMotor(Spec))
 				{
 					Backend_->ClearVelocityDrive(Spec.Id);
 					Backend_->SetCommand(Spec.Id, 0.0f);
-					if (Spec.bHasPowerLossBrake && Backend_->SetMotorBrake(Spec.Id, true))
-					{
-						S.StopBrakes.Add(Spec.Id);
-					}
+					CloseFallbackStopBrake(Spec);
+					continue;
 				}
-				else if (Spec.bHasPowerLossBrake)
+				const FPositionProfile* Profile = PositionProfiles.Find(Spec.Id);
+				const float*			Pushed = LastPushed.Find(Spec.Id);
+				// (What its drive stands at: a profile's setpoint, which is what the drive was last told; else the
+				// last command. Neither: nothing commands it, and nothing will.)
+				const bool	bCommanded = Profile != nullptr || Pushed != nullptr;
+				const float StandsAt = Profile && !Profile->bInBackend ? static_cast<float>(Profile->Setpoint) : (Pushed ? *Pushed : 0.0f);
+				if (!bCommanded)
 				{
-					Backend_->ClearPositionProfile(Spec.Id);
-					Backend_->SetCommand(Spec.Id, Backend_->GetValue(Spec.Id));
+					continue;
+				}
+				if (Spec.bHasPowerLossBrake)
+				{
+					if (Profile && Profile->bInBackend)
+					{
+						// (A profile the backend was easing: its setpoint is the backend's to know. Where the
+						// joint reads, then.)
+						Backend_->ClearPositionProfile(Spec.Id);
+						const float Reads = Backend_->GetValue(Spec.Id);
+						Backend_->SetCommand(Spec.Id, Reads);
+						S.FallbackHeld.Add(Spec.Id, Reads * JointSign(Spec));
+					}
+					else
+					{
+						S.FallbackHeld.Add(Spec.Id, StandsAt);
+					}
 				}
 				else
 				{
 					Backend_->ClearPositionProfile(Spec.Id);
 					Backend_->ReleaseMotor(Spec.Id);
+					S.FallbackReleased.Add(Spec.Id);
 				}
 			}
 		}
@@ -1852,9 +1897,48 @@ void URammsRobotBaseComponent::LeaveStopWarm()
 	RammsStop::FBaseState& S = *StopState;
 	if (Backend_ && S.bBackendStops)
 	{
-		// Every servo un-pinned on the command it was pinned at (nothing steps); the wheels' brakes left closed.
-		S.Request = MakeStopRequest(EStopRequestKind::Linger, GetMotorSpecs(), StopSettings, nullptr);
+		const TArray<FRammsMotorSpec> Specs = GetMotorSpecs();
+		// A motor held short of its pin with its force cut at its range (a joint blocked at its rating), or one
+		// held where it stood whose place the base has not yet taken (StepStop), begins from the command under
+		// which it gives the force it gives where it stands: un-pinned on another, it would step.
+		TMap<FName, float> Begin; // the joint's sense
+		for (const FRammsMotorSpec& Spec : Specs)
+		{
+			FRammsMotorStopState State;
+			const float*		 Booked = LastPushed.Find(Spec.Id);
+			if (IsWheelMotor(Spec) || !Booked || !Backend_->GetMotorStopState(Spec.Id, State) || !State.bHeld || !State.bResumeKnown)
+			{
+				continue;
+			}
+			const float Robot = ClampToControlRange(&Spec, State.ResumeCommand * JointSign(Spec));
+			if (FMath::Abs(Robot - *Booked) > 1.0e-4f)
+			{
+				Begin.Add(Spec.Id, Robot * JointSign(Spec));
+				BookHeldCommand(Spec.Id, Spec, Robot);
+			}
+			else if (S.Stood.Contains(Spec.Id))
+			{
+				// (Held where it stood, its command already that place: it begins there all the same, so that
+				// its profile does.)
+				Begin.Add(Spec.Id, *Booked * JointSign(Spec));
+			}
+		}
+		// Every servo un-pinned on the command it was pinned at, or begins with (nothing steps); the wheels'
+		// brakes left closed.
+		S.Request = MakeStopRequest(EStopRequestKind::Linger, Specs, StopSettings, Begin.Num() > 0 ? &Begin : nullptr);
 		Backend_->SetMotorStops(S.Request);
+		S.Standing.Reset();
+		S.Stood.Reset();
+		for (const FRammsMotorSpec& Spec : Specs)
+		{
+			const float* Value = Begin.Find(Spec.Id);
+			if (FPositionProfile* Profile = Value ? PositionProfiles.Find(Spec.Id) : nullptr)
+			{
+				// (Its profile starts over there: the one the stop froze stands at the old setpoint.)
+				Profile->bInBackend = false;
+				PushCommand(Spec.Id, &Spec, *Value * JointSign(Spec));
+			}
+		}
 	}
 	S.bBrakesLinger = true;
 	TArray<UObject*> Participants;
@@ -1881,6 +1965,21 @@ void URammsRobotBaseComponent::LeaveStopCold()
 			if (IsWheelMotor(Spec))
 			{
 				continue;
+			}
+			if (!S.bBackendStops)
+			{
+				// A backend whose drives were the brakes: each begins with the command its drive has stood at
+				// all along; one let go for want of a brake, where it reads; one nothing commanded, nothing.
+				if (const float* Held = S.FallbackHeld.Find(Spec.Id))
+				{
+					Resume.Add(Spec.Id, *Held);
+					ResumeJoint.Add(Spec.Id, *Held * JointSign(Spec));
+					continue;
+				}
+				if (!S.FallbackReleased.Contains(Spec.Id))
+				{
+					continue;
+				}
 			}
 			FRammsMotorStopState State;
 			const float			 Joint = Backend_->GetMotorStopState(Spec.Id, State) && State.bInForce ? State.ResumeCommand : Backend_->GetValue(Spec.Id);
@@ -1928,18 +2027,21 @@ void URammsRobotBaseComponent::LeaveStopCold()
 			S.Request = MakeStopRequest(bStillEmergencyStopped ? EStopRequestKind::EmergencyStop : EStopRequestKind::Linger, Specs, StopSettings, &ResumeJoint);
 			Backend_->SetMotorStops(S.Request);
 		}
-		else if (!bStillEmergencyStopped)
+		else
 		{
-			// (A backend whose drives were the brakes: a servo let go for want of a brake is commanded where it reads.)
+			// (A backend whose drives were the brakes: a servo let go for want of a brake is commanded where it
+			// reads, with the power back -- under an emergency stop too, which holds every servo under power.)
 			for (const FRammsMotorSpec& Spec : Specs)
 			{
-				if (!IsWheelMotor(Spec) && !Spec.bHasPowerLossBrake)
+				if (S.FallbackReleased.Contains(Spec.Id) && ResumeJoint.Contains(Spec.Id))
 				{
 					Backend_->SetCommand(Spec.Id, ResumeJoint.FindRef(Spec.Id));
 				}
 			}
 		}
 	}
+	S.FallbackHeld.Reset();
+	S.FallbackReleased.Reset();
 	if (bStillEmergencyStopped)
 	{
 		return;
@@ -1971,6 +2073,11 @@ void URammsRobotBaseComponent::LiftStopBrakes()
 {
 	RammsStop::FBaseState& S = *StopState;
 	S.bBrakesLinger = false;
+	if (!S.Latch.IsActive())
+	{
+		// (Nothing of a stop is stepped from here: the physics clock is no longer watched.)
+		S.LastClock = -1.0;
+	}
 	if (Backend_)
 	{
 		if (S.bBackendStops)
@@ -1990,6 +2097,62 @@ void URammsRobotBaseComponent::LiftStopBrakes()
 		}
 	}
 	S.StopBrakes.Reset();
+	S.UnbrakedWheels.Reset();
+}
+
+void URammsRobotBaseComponent::BookHeldCommand(FName MotorId, const FRammsMotorSpec& Spec, float Held)
+{
+	// The books: the motor's command is what it is held at, so that whoever commands it next begins there. A
+	// motor under the offset layer keeps its offset's plane: frozen, not dropped.
+	if (FPositionProfile* Profile = PositionProfiles.Find(MotorId))
+	{
+		Profile->Target = Profile->Setpoint = Held;
+		Profile->Rate = 0.0;
+	}
+	LastPushed.Add(MotorId, Held);
+	float* Baseline = LastCommands.Find(MotorId);
+	if (FCommandOffset* Layered = CommandOffsets.Find(MotorId))
+	{
+		if (Baseline)
+		{
+			Layered->Effective = Held;
+			*Baseline = ClampToControlRange(&Spec, Held - Layered->Offset);
+			Layered->Offset = Held - *Baseline;
+		}
+		Layered->bDirty = false;
+		Layered->bToldLate = false;
+	}
+	else if (Baseline)
+	{
+		*Baseline = Held;
+	}
+}
+
+void URammsRobotBaseComponent::CloseFallbackStopBrake(const FRammsMotorSpec& Spec)
+{
+	RammsStop::FBaseState& S = *StopState;
+	if (!Spec.bHasPowerLossBrake)
+	{
+		return; // authored without one: free by intent
+	}
+	if (Backend_->SetMotorBrake(Spec.Id, true))
+	{
+		S.StopBrakes.Add(Spec.Id);
+		return;
+	}
+	// Its row says it has a brake and the backend has none for it: it is unpowered and free. Said, not passed
+	// over: the status must not read "stopped and held".
+	if (!S.UnbrakedWheels.Contains(Spec.Id))
+	{
+		S.UnbrakedWheels.Add(Spec.Id);
+		UE_LOG(LogTemp, Warning, TEXT("RammsRobotBaseComponent on '%s': the stop cannot brake wheel motor '%s' (the backend has no brake for it): it is unpowered and free."),
+			*GetNameSafe(GetOwner()), *Spec.Id.ToString());
+	}
+}
+
+void URammsRobotBaseComponent::NoteStopRefusal(const FString& Why)
+{
+	SetStopNote(Why, /*bRefusal=*/true);
 }
 
 void URammsRobotBaseComponent::NoteWheelDriven(FName MotorId)
@@ -2075,6 +2238,36 @@ void URammsRobotBaseComponent::StepStop()
 	SampleRest();
 	if (Backend_ && S.bBackendStops)
 	{
+		// A motor held within its torque limit: where it is pinned, once the backend says (a physics step has run
+		// on the hold). Where that is not the setpoint it was held at, its command is that from here; either way
+		// the stop names the place when it is sent again, with no limit to take it by a second time.
+		for (auto It = S.Standing.CreateIterator(); It; ++It)
+		{
+			const FRammsMotorSpec* Spec = Motors.Find(*It);
+			FRammsMotorStopState   State;
+			if (!Spec || S.Latch.bPowerLost)
+			{
+				It.RemoveCurrent();
+				continue;
+			}
+			if (!Backend_->GetMotorStopState(*It, State) || !State.bHeld || !State.bResumeKnown)
+			{
+				continue;
+			}
+			const float	 Joint = ClampToControlRange(Spec, State.ResumeCommand * JointSign(*Spec)) * JointSign(*Spec);
+			const float* Booked = LastPushed.Find(*It);
+			if (!Booked || FMath::Abs(Joint * JointSign(*Spec) - *Booked) > 1.0e-4f)
+			{
+				BookHeldCommand(*It, *Spec, Joint * JointSign(*Spec));
+				S.Stood.Add(*It);
+			}
+			if (FRammsMotorStop* Entry = S.Request.Motors.FindByPredicate([Id = *It](const FRammsMotorStop& E) { return E.MotorId == Id; }))
+			{
+				Entry->Command = Joint;
+				Entry->bWithinTorqueLimit = false;
+			}
+			It.RemoveCurrent();
+		}
 		// Sent again: a model compiled since, or late, is stopped all the same.
 		Backend_->SetMotorStops(S.Request);
 	}
@@ -2116,7 +2309,14 @@ void URammsRobotBaseComponent::ClearStopsForSimulationReset()
 		}
 	}
 	S.StopBrakes.Reset();
+	S.UnbrakedWheels.Reset();
+	S.FallbackHeld.Reset();
+	S.FallbackReleased.Reset();
+	S.Standing.Reset();
+	S.Stood.Reset();
 	S.Note.Reset();
+	// (The latches are clear from here: the limits the stop kept go with it.)
+	ClearAllMotorTorqueLimits();
 	if (bWasLatched)
 	{
 		// Every controller starts over on that event by itself; told here too, so that none waits on a latch.
@@ -2153,6 +2353,10 @@ FString URammsRobotBaseComponent::GetStopStatus(ERammsControlTextSeverity& OutSe
 	}
 	Status.Waiting = S.Waiting;
 	Status.bBrakesLinger = S.bBrakesLinger;
+	for (const FName& MotorId : S.UnbrakedWheels)
+	{
+		Status.Unbraked += (Status.Unbraked.IsEmpty() ? TEXT("") : TEXT(", ")) + MotorId.ToString();
+	}
 	if (!S.Latch.IsActive())
 	{
 		// Left out of a drive stance (stopped in a mode switch, or the power back with the joints elsewhere): the

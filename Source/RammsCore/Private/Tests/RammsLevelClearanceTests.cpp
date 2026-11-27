@@ -377,6 +377,7 @@ bool FRammsLevelClearGroundAhead::RunTest(const FString& Parameters)
 			MostRise = FMath::Max(MostRise, RiseOf(Forward, RearRaised, 4));
 			bBreak = bBreak || Forward.IsInBreak();
 		}
+		TestTrue(TEXT("(coming off the ramp reads as a break: the pass is not empty)"), bBreak);
 		TestTrue(TEXT("Wheels carried behind the standing legs are not ahead of them"), MostRise == 0.0);
 	}
 
@@ -444,6 +445,153 @@ bool FRammsLevelClearGroundAhead::RunTest(const FString& Parameters)
 	return true;
 }
 
+// Catches: a lip, a seam or a paving joint under one pair of the standing
+// wheels read as the foot of a ramp (the plane turns as sharply over its
+// first centimetres, and by no more than the lip's own height), and what it
+// reads as taken from the carried wheels' clearance in one step; and a real
+// foot no longer read in time for it.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsLevelClearLip,
+	"Ramms.Level.Clear.ALipUnderOnePairOfWheelsIsNotABreak",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsLevelClearLip::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelClearTests;
+
+	const TArray<FLegReach> Legs = RaisedPairLegs(12.0, 0.0);
+	// How high a wheel of 9 cm rides D cm past where it first touches a lip of
+	// LipCm (it climbs the lip's corner on its own round), and the ground's
+	// pitch with the leading standing pair that far on and the trailing pair
+	// a span behind.
+	const auto Rides = [](double D, double LipCm) {
+		const double Radius = 9.0;
+		const double Reach = FMath::Sqrt(FMath::Max(0.0, 2.0 * Radius * LipCm - LipCm * LipCm));
+		if (D <= 0.0)
+		{
+			return 0.0;
+		}
+		if (D >= Reach)
+		{
+			return LipCm;
+		}
+		return FMath::Sqrt(Radius * Radius - FMath::Square(Reach - D)) - (Radius - LipCm);
+	};
+	const auto PitchOver = [&Rides](double D, double LipCm) { return FMath::RadiansToDegrees(FMath::Atan((Rides(D, LipCm) - Rides(D - SpanCm, LipCm)) / SpanCm)); };
+	struct FRead
+	{
+		bool   bBreak = false;
+		double MostAheadDeg = 0.0;
+		double MostRiseCm = 0.0;
+		double MostStepCm = 0.0; // the most the front pair's ground was taken higher in one tick
+	};
+	const auto Drive = [&](double LipCm, double SpeedCmS, double Dt, double MinRiseCm) {
+		FClearance Clear;
+		Clear.Tuning.AheadMinRiseCm = MinRiseCm;
+		FRead  Out;
+		double Was = 0.0;
+		for (double D = -20.0; D < 120.0; D += SpeedCmS * Dt)
+		{
+			Feed(Clear, Legs, PitchOver(D, LipCm), SpeedCmS, Dt);
+			const double Rise = RiseOf(Clear, Legs, 0);
+			Out.bBreak = Out.bBreak || Clear.IsInBreak();
+			Out.MostAheadDeg = FMath::Max(Out.MostAheadDeg, Clear.GetAheadDeg());
+			Out.MostRiseCm = FMath::Max(Out.MostRiseCm, Rise);
+			Out.MostStepCm = FMath::Max(Out.MostStepCm, Rise - Was);
+			Was = Rise;
+		}
+		return Out;
+	};
+	const double Speeds[2] = { 30.0, 60.0 };
+	const double Ticks[2] = { 1.0 / 30.0, 1.0 / 16.0 };
+	bool		 bWasRead = false;
+	for (const double LipCm : { 0.3, 0.5 })
+	{
+		for (int32 Case = 0; Case < 2; ++Case)
+		{
+			const FRead Now = Drive(LipCm, Speeds[Case], Ticks[Case], FClearTuning().AheadMinRiseCm);
+			const FRead Was = Drive(LipCm, Speeds[Case], Ticks[Case], 0.0);
+			AddInfo(FString::Printf(TEXT("a lip of %.0f mm at %.0f cm/s, %.0f fps | read as a break %d (as it was %d) | still ahead %.2f deg (%.2f) | the carried wheels' ground taken %.2f cm higher (%.2f), %.2f cm in one tick (%.2f)"), LipCm * 10.0, Speeds[Case],
+				1.0 / Ticks[Case], Now.bBreak ? 1 : 0, Was.bBreak ? 1 : 0, Now.MostAheadDeg, Was.MostAheadDeg, Now.MostRiseCm, Was.MostRiseCm, Now.MostStepCm, Was.MostStepCm));
+			TestTrue(FString::Printf(TEXT("A lip of %.0f mm under the leading wheels, then the trailing ones, at %.0f cm/s: no break, nothing taken (%.2f cm)"), LipCm * 10.0, Speeds[Case], Now.MostRiseCm), !Now.bBreak && Now.MostRiseCm == 0.0);
+			bWasRead = bWasRead || (Was.bBreak && Was.MostStepCm >= 0.8);
+		}
+	}
+	TestTrue(TEXT("(As it was, such a lip read as a break and took most of a centimetre in one tick)"), bWasRead);
+	// (What a 1 cm threshold reads as: said, not asserted -- the plane really turns by a centimetre's rise there.)
+	{
+		const FRead Now = Drive(1.0, 30.0, 1.0 / 30.0, FClearTuning().AheadMinRiseCm);
+		const FRead Was = Drive(1.0, 30.0, 1.0 / 30.0, 0.0);
+		AddInfo(FString::Printf(TEXT("a threshold of 10 mm at 30 cm/s | read as a break %d (as it was %d) | still ahead %.2f deg (%.2f) | taken %.2f cm (%.2f), %.2f cm in one tick (%.2f)"), Now.bBreak ? 1 : 0, Was.bBreak ? 1 : 0, Now.MostAheadDeg, Was.MostAheadDeg,
+			Now.MostRiseCm, Was.MostRiseCm, Now.MostStepCm, Was.MostStepCm));
+		TestTrue(FString::Printf(TEXT("A 10 mm threshold: no more is taken for it than was (%.2f cm against %.2f)"), Now.MostRiseCm, Was.MostRiseCm), Now.MostRiseCm <= Was.MostRiseCm + 1.0e-9);
+	}
+	// What is taken for a break (a threshold, a short ramp up to a landing: the plane turns and turns back within a
+	// span) is believed no further than it still reads: never more still to come than the reading stands at, and
+	// what it may be off by before the break is taken for over.
+	{
+		const auto Landing = [](double D, double RiseCm, double RunCm) { return FMath::Clamp(D / RunCm, 0.0, 1.0) * RiseCm; };
+		int32	   Believed = 0;
+		double	   WorstOverDeg = 0.0;
+		double	   MostAheadDeg = 0.0;
+		for (const double RiseCm : { 1.0, 2.0, 3.0 })
+		{
+			for (int32 Case = 0; Case < 2; ++Case)
+			{
+				for (const bool bRamp : { false, true })
+				{
+					FClearance Clear;
+					for (double D = -20.0; D < 140.0; D += Speeds[Case] * Ticks[Case])
+					{
+						const double PitchDeg = bRamp ? FMath::RadiansToDegrees(FMath::Atan((Landing(D, RiseCm, 12.0) - Landing(D - SpanCm, RiseCm, 12.0)) / SpanCm)) : PitchOver(D, RiseCm);
+						Feed(Clear, Legs, PitchDeg, Speeds[Case], Ticks[Case]);
+						if (Clear.IsInBreak())
+						{
+							++Believed;
+							MostAheadDeg = FMath::Max(MostAheadDeg, Clear.GetAheadDeg());
+							WorstOverDeg = FMath::Max(WorstOverDeg, Clear.GetAheadDeg() - (Clear.GetBreakNowDeg() + Clear.Tuning.AheadEndDeg));
+						}
+					}
+				}
+			}
+		}
+		AddInfo(FString::Printf(TEXT("thresholds and landings of 1 to 3 cm | read as a break on %d ticks | most still ahead %.2f deg | most over what it reads as %.4f deg"), Believed, MostAheadDeg, WorstOverDeg));
+		TestTrue(TEXT("(some of those are read as breaks)"), Believed > 0 && MostAheadDeg > 0.0);
+		TestTrue(FString::Printf(TEXT("A break is believed no further than it still reads (%.4f deg over)"), WorstOverDeg), WorstOverDeg <= 1.0e-9);
+	}
+	// A real foot is still read in time: of 12 deg, of 8 and of 5, at a walk
+	// and at speed. How far past the foot, and how much of the break is read
+	// as still to come half the span on.
+	for (const double BreakDeg : { 12.0, 8.0, 5.0 })
+	{
+		for (int32 Case = 0; Case < 2; ++Case)
+		{
+			FClearance Clear;
+			double	   FoundAtCm = -1.0;
+			double	   AtHalf = -1.0;
+			for (double D = -20.0; D < 60.0; D += Speeds[Case] * Ticks[Case])
+			{
+				Feed(Clear, Legs, PitchPast(D, BreakDeg), Speeds[Case], Ticks[Case]);
+				if (FoundAtCm < 0.0 && Clear.IsInBreak())
+				{
+					FoundAtCm = D;
+				}
+				if (AtHalf < 0.0 && D >= 0.5 * SpanCm)
+				{
+					AtHalf = Clear.GetAheadDeg();
+				}
+			}
+			const double TrueLeft = BreakDeg - PitchPast(0.5 * SpanCm, BreakDeg);
+			AddInfo(FString::Printf(TEXT("a foot of %.0f deg at %.0f cm/s, %.0f fps | read as a break %.1f cm past it | half the span on, %.2f deg still to come (%.2f true)"), BreakDeg, Speeds[Case], 1.0 / Ticks[Case], FoundAtCm, AtHalf, TrueLeft));
+			// (Believed once the plane has turned 0.6 cm of rise more than when it first read as one, a tick late at most:
+			// within 0.6 / tan(break), the 2.5 cm a gentle break takes to read as one at all, and two ticks.)
+			const double Latest = 2.5 + 0.6 / TanDeg(BreakDeg) + 2.0 * Speeds[Case] * Ticks[Case];
+			TestTrue(FString::Printf(TEXT("A foot of %.0f deg at %.0f cm/s: read within %.1f cm of it (%.1f)"), BreakDeg, Speeds[Case], Latest, FoundAtCm), FoundAtCm >= 0.0 && FoundAtCm <= Latest);
+			TestTrue(FString::Printf(TEXT("... half the span on, most of what is still to come is read, and no more than there is (%.2f deg of %.2f)"), AtHalf, TrueLeft), AtHalf >= 0.6 * TrueLeft && AtHalf <= TrueLeft + 0.8);
+		}
+	}
+	return true;
+}
+
 // Catches: a carried wheel's load not acted on (or acted on only once the
 // model agrees), a standing leg or a leg being set down taken for one, a
 // load too small to be a wheel on the ground, and what was found kept for
@@ -503,7 +651,9 @@ bool FRammsLevelClearBearing::RunTest(const FString& Parameters)
 	}
 	TestNearlyEqual(TEXT("... and no higher than all the clearance its stance gave it"), Clear.GetFoundCm(0), 12.0, 1.0e-9);
 
-	// Clear again: forgotten as the robot moves on, 0.02 cm a cm.
+	// Clear again: forgotten as the robot moves on -- to nothing over the travel
+	// that brings the legs it stands on onto that ground and past it (the 45 cm
+	// the wheel is carried beyond them, and their span of 45).
 	Loads(0.0, 500.0);
 	Clear.Tick(Legs, In, 2.5, Dt);
 	TestTrue(TEXT("Clear of the ground: not bearing"), !Clear.IsBearing());
@@ -511,7 +661,38 @@ bool FRammsLevelClearBearing::RunTest(const FString& Parameters)
 	{
 		Clear.Tick(Legs, In, 2.5, Dt);
 	}
-	TestNearlyEqual(TEXT("... what was found is forgotten with the distance travelled"), Clear.GetFoundCm(0), 12.0 - 0.02 * 30.0 * 50 * Dt, 1.0e-6);
+	TestNearlyEqual(TEXT("... what was found is forgotten with the distance travelled: half way there after 50 of the 90 cm"), Clear.GetFoundCm(0), 12.0 - (12.0 / (FrontLeverCm + SpanCm)) * 30.0 * 50 * Dt, 1.0e-6);
+	{
+		// (As it was: 0.02 cm a cm, which keeps 12 cm of clearance written off for six metres.)
+		FClearance Slow;
+		Slow.Tuning.BearForgetSpans = 0.0;
+		Loads(300.0, 500.0);
+		for (int32 Index = 0; Index < 300; ++Index)
+		{
+			Slow.Tick(Legs, In, 2.5, Dt);
+		}
+		Loads(0.0, 500.0);
+		for (int32 Index = 0; Index < 50; ++Index)
+		{
+			Slow.Tick(Legs, In, 2.5, Dt);
+		}
+		TestNearlyEqual(TEXT("... (with the span's rule off: 0.02 cm a cm, as it was)"), Slow.GetFoundCm(0), 12.0 - 0.02 * 30.0 * 50 * Dt, 1.0e-6);
+		// A body transient is not ground: with the attitude not believed to be the ground's (a base braked
+		// hard, pitching onto the wheels it carries) a load finds nothing.
+		FClearance	 Braked;
+		FClearInputs Hard = In;
+		Hard.BodyTrust = 0.2;
+		Loads(300.0, 500.0);
+		for (int32 Index = 0; Index < 30; ++Index)
+		{
+			Braked.Tick(Legs, Hard, 2.5, Dt);
+		}
+		TestTrue(TEXT("A base braked hard, pitched onto a wheel it carries: that is the body, nothing is found"), !Braked.IsBearing() && Braked.GetFoundCm(0) == 0.0);
+		Braked.Tuning.BearMinTrust = 0.0;
+		Braked.Tick(Legs, Hard, 2.5, Dt);
+		TestTrue(TEXT("... (with that rule off the same load is taken for ground, as it was)"), Braked.IsBearing() && Braked.GetFoundCm(0) > 0.0);
+		Loads(0.0, 500.0);
+	}
 	In.ForwardCmS = 0.0;
 	const double Standing = Clear.GetFoundCm(0);
 	for (int32 Index = 0; Index < 50; ++Index)
@@ -618,6 +799,35 @@ bool FRammsLevelClearLoadsByPlace::RunTest(const FString& Parameters)
 		TestEqual(TEXT("The right drive wheel's"), Loads[1], 650.0);
 		TestEqual(TEXT("A body that does not bear gives a wheel nothing"), Loads[2], 0.0);
 		TestEqual(TEXT("The small wheel that bears, found by where it bears"), Loads[3], 120.0);
+	}
+	// What the ground carries of a body, by the surface it bears on: all of it on level ground or where the
+	// backend does not say; the upward part on a slope; nothing on a face too steep to stand on.
+	{
+		const auto On = [&Body](const FVector& Normal, float N) {
+			FRammsWheelGround Out = Body(FVector::ZeroVector, N);
+			Out.Normal = Normal;
+			return Out;
+		};
+		TestEqual(TEXT("No surface said: all of its force is the ground's"), GroundLoadN(On(FVector::ZeroVector, 200.0f)), 200.0);
+		TestEqual(TEXT("Level ground: all of it"), GroundLoadN(On(FVector(0.0, 0.0, 1.0), 200.0f)), 200.0);
+		TestNearlyEqual(TEXT("A 12 deg ramp: the upward part"), GroundLoadN(On(FVector(-FMath::Sin(FMath::DegreesToRadians(12.0)), 0.0, FMath::Cos(FMath::DegreesToRadians(12.0))), 200.0f)), 200.0 * FMath::Cos(FMath::DegreesToRadians(12.0)), 1.0e-3);
+		TestEqual(TEXT("A kerb's face: none of it is ground"), GroundLoadN(On(FVector(-1.0, 0.0, 0.0), 400.0f)), 0.0);
+		TestEqual(TEXT("A kerb's corner taken at 45 deg: none"), GroundLoadN(On(FVector(-0.7071, 0.0, 0.7071), 400.0f)), 0.0);
+		TestEqual(TEXT("A wall leant on from below (a normal that points down): none"), GroundLoadN(On(FVector(0.0, 0.0, -1.0), 400.0f)), 0.0);
+		FRammsWheelGround Off = On(FVector(0.0, 0.0, 1.0), 200.0f);
+		Off.bBearing = false;
+		TestEqual(TEXT("A body that does not bear: none"), GroundLoadN(Off), 0.0);
+		// By place: the small wheel pushed against a kerb's face gets nothing; set down on the ground, its load.
+		FRammsGroundSupport Pushed;
+		FRammsWheelGround	Face = Body(FVector(50.5, 22.0, 10.0), 350.0f);
+		Face.Normal = FVector(-1.0, 0.0, 0.0);
+		Pushed.Others.Add(Face);
+		FRammsWheelGround Down = Body(FVector(45.0, -22.0, 4.1), 90.0f);
+		Down.Normal = FVector(0.0, 0.0, 1.0);
+		Pushed.Others.Add(Down);
+		FLegValues ByPlace;
+		WheelLoadsByPlace(Pushed, MakeArrayView(Centres), MakeArrayView(Radii), ByPlace);
+		TestTrue(TEXT("By place: a wheel pushed against a kerb's face bears on no ground; one set down bears its load"), ByPlace.Num() == 4 && ByPlace[3] == 0.0 && ByPlace[2] == 90.0);
 	}
 	return true;
 }
@@ -826,6 +1036,63 @@ bool FRammsLevelClearSag::RunTest(const FString& Parameters)
 // Catches: a carried wheel on the ground left there (the correction that
 // holds it down kept, the drive at full speed, a rest declared, nothing
 // said), and what it took to lift it kept for good.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsLevelClearBrakedLaw,
+	"Ramms.Level.Clear.TheLawDoesNotTakeABrakedBodyForGround",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsLevelClearBrakedLaw::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelClearTests;
+
+	// The law itself: braked hard, the base pitches onto a wheel it carries. While the ground's reading is not
+	// believed for that (the body's transient), the load on that wheel is the body's too: nothing bears. Once the
+	// reading is believed again and the wheel still bears, it does.
+	FRig Rig(RaisedPairLegs(12.0, 0.3));
+	Rig.Tuning.MaxCorrectionDeg = FVector2D(20.0, 20.0);
+	Rig.GroundDeg = FVector2D(6.0, 0.0);
+	Rig.In.SpeedCmS = 30.0;
+	Rig.In.ForwardCmS = 30.0;
+	Rig.In.bForwardKnown = true;
+	Rig.In.AskedSpeedCmS = 30.0;
+	Rig.In.bStick = true;
+	const auto Switches = [&Rig]() {
+		Rig.State.Clear.Tuning = AsItWas();
+		Rig.State.Clear.Tuning.bBearing = true;
+	};
+	const auto Loads = [&Rig](double FrontLeft) {
+		for (int32 Index = 0; Index < Rig.Legs.Num(); ++Index)
+		{
+			Rig.Legs[Index].LoadN = Index == 0 ? FrontLeft : (Index == 1 ? 0.0 : 500.0);
+		}
+	};
+	Loads(0.0);
+	FOutputs Out;
+	for (int32 Index = 0; Index < 16 * 6; ++Index)
+	{
+		Switches();
+		Out = Rig.Step(Frame);
+	}
+	TestTrue(TEXT("levelled on 6 deg, nothing bears"), Out.Status == EStatus::Levelling && !Out.bCarriedBears);
+	TestTrue(TEXT("(the rule is on: a body's transient is not taken for ground)"), Rig.State.Clear.Tuning.BearMinTrust > 0.0);
+	// 30 to 5 cm/s in a tick (400 cm/s^2): not believed at all, then an eighth more a tick.
+	Rig.In.SpeedCmS = Rig.In.ForwardCmS = 5.0;
+	Loads(300.0);
+	int32 FirstSaid = -1;
+	for (int32 Index = 0; Index < 16; ++Index)
+	{
+		Switches();
+		Out = Rig.Step(Frame);
+		if (FirstSaid < 0 && Out.bCarriedBears)
+		{
+			FirstSaid = Index;
+		}
+	}
+	AddInfo(FString::Printf(TEXT("braked from 30 to 5 cm/s in a tick with 300 N on a carried wheel: said to bear on tick %d after it"), FirstSaid));
+	TestTrue(FString::Printf(TEXT("While the body's transient lasts the wheel is not taken to bear (first said on tick %d)"), FirstSaid), FirstSaid >= 3);
+	TestTrue(TEXT("... and once the reading is believed again, it is"), FirstSaid >= 0 && FirstSaid <= 8);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsLevelClearBearingLaw,
 	"Ramms.Level.Clear.TheLawGivesABearingWheelItsClearanceBack",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)

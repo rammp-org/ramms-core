@@ -55,6 +55,19 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Control Surface")
 	FName UnclaimedMotorGroup = FName("Motors");
 
+	/** Carry the robot's stops as the Safety group (safety.estop, safety.reset, safety.state, safety.status), on a
+	 *  robot that has a robot base. Off: no stop control is published here (the robot base's stops are still
+	 *  there for code and the console, and a stop still closes this surface). Not Blueprint-writable: authored
+	 *  on the robot, not set from a remote property. */
+	UPROPERTY(EditAnywhere, Category = "Control Surface|Safety")
+	bool bExposeSafetyControls = true;
+
+	/** ... and, with them, the simulated power loss (safety.power_loss, safety.power_restore): a simulator's
+	 *  trigger, which a panel that draws every action as a button puts beside the emergency stop. Off: left
+	 *  out (the robot base's calls and the console still have it). */
+	UPROPERTY(EditAnywhere, Category = "Control Surface|Safety")
+	bool bExposeSimulatedPowerLoss = true;
+
 	/**
 	 * Also gather contributors from actors held by this actor's
 	 * UChildActorComponents.
@@ -385,8 +398,16 @@ private:
 		bool					bSafety = false; // the surface's own Safety group: the robot base's stops
 	};
 
-	/** A stop is latched and Id is not one of the controls that may be used meanwhile. */
+	/** A stop is latched and Id is not one of the controls that may be used meanwhile. (The robot base that
+	 *  governs this surface's actor: its own, else the one of the actor that carries it.) */
 	bool IsRefusedByStop(FName Id) const;
+	/** Whether a source is a person at the robot's own controls (keyboard, gamepad, touch). */
+	static bool IsPerson(ERammsControlSource Source);
+	/** Each stop as it was last set through this surface by a person: only a person undoes it (a reset or a
+	 *  restore asked by a remote tool, a script or autonomy is then refused, and says so). A stop set by
+	 *  anything else, or by code, anyone may undo. */
+	bool bEStopSetByPerson = false;
+	bool bPowerLossSetByPerson = false;
 	/** One of the Safety group's actions. */
 	bool TriggerSafety(FName Id, ERammsControlSource Source);
 	/** The last off-centre motion command a latched stop refused (AreMotionInputsQuiet). */

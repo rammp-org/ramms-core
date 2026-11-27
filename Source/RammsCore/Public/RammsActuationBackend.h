@@ -173,7 +173,9 @@ enum class ERammsMotorStop : uint8
 	None,
 	/** Held under power where it is: a position actuator pinned at a command, deaf to every other. */
 	Hold,
-	/** Switched off: no torque, whatever it is commanded. */
+	/** Switched off: no torque, whatever it is commanded. With its brake closed, a position actuator's joint
+	 *  stays WHERE IT STANDS as the brake closes -- not where it was commanded: a joint short of its command (in
+	 *  the middle of a move, at its force limit, pressing on the ground) is not driven on to it. */
 	Off
 };
 
@@ -188,9 +190,19 @@ struct FRammsMotorStop
 	/** What the brake holds against, N.m about the joint (N on a slide). 0: as SetMotorBrake rates the motor
 	 *  (its row's BrakeTorque, else what the motor can apply). NoSlip: it does not slip. */
 	float BrakeTorque = 0.0f;
-	/** The joint's sense, its units. Hold: pin here (NaN: where it is commanded now). None, after an Off or a
-	 *  Hold: the command to begin with as the stop lifts (NaN: what it was pinned at, else left alone). */
+	/** The joint's sense, its units. Hold: pin here (NaN: where it is commanded now, whoever commanded it last
+	 *  -- the robot base, a release's park, anything that writes the actuator's control past the base). None,
+	 *  after an Off or a Hold: the command to begin with as the stop lifts (NaN: what it was pinned at, else
+	 *  left alone). */
 	float Command = NAN;
+	/** Hold: pinned at its command only as far as the torque limit in force on the motor (SetMotorTorqueLimit)
+	 *  lets it press where its joint stands as the hold begins -- no further from the joint than the limit over
+	 *  the servo's stiffness. For a motor whose torque is limited as the stop latches (a crossing's cap on how
+	 *  hard a landing leg presses): its command may be well past where the limit lets it be, and held there with
+	 *  the limit gone it would press for it with all it has. A limit that is not binding changes nothing: the
+	 *  motor is held at its command. The backend must still have the limit when it is told (the robot base
+	 *  lifts its limits after the stop is set). */
+	bool bWithinTorqueLimit = false;
 
 	static constexpr float NoSlip = -1.0f;
 };
@@ -214,12 +226,20 @@ struct FRammsMotorStopState
 {
 	/** The motor is held or switched off by a stop, or its stop brake is closed. */
 	bool bInForce = false;
+	/** It is held under a pin now (a Hold, or a position actuator behind a brake that does not slip). */
+	bool bHeld = false;
+	/** ResumeCommand is the backend's own figure; false: it could not say (no step run since the stop began,
+	 *  no position servo) and ResumeCommand is where the joint reads. */
+	bool bResumeKnown = false;
 	/** What its stop brake is carrying, N.m about the joint (N on a slide), the joint's sense; 0 where it has
 	 *  none or nothing has been read yet. */
 	float BrakeLoad = 0.0f;
 	/** Position actuators: the command under which the actuator's own servo would carry what the brake carries
 	 *  now, the joint's sense and units: the joint where it stands, led by the brake's load over the servo's
-	 *  stiffness. Given that command as its power comes back, the joint does not sag. */
+	 *  stiffness. Given that command as its power comes back, the joint does not sag. For one held under power:
+	 *  what it is pinned at -- or, where its force was cut at a limit in force (a torque limit, its rating: the
+	 *  joint short of its pin), the command under which it gives that same force where it stands, so that it
+	 *  presses no harder as the hold and the limit let go. */
 	float ResumeCommand = 0.0f;
 };
 
@@ -430,8 +450,10 @@ public:
 	 * any thread. Idempotent: the same request again changes nothing (the
 	 * robot base sends it every tick while a stop is latched, so a model
 	 * compiled late is still stopped). An empty request lifts everything.
-	 * OutHeldAt: per Request.Motors entry, where a Hold froze a profile this
-	 * backend was easing (the joint's sense, its units); NaN otherwise.
+	 * OutHeldAt: per Request.Motors entry, where a Hold with no Command of its
+	 * own holds the actuator (the joint's sense, its units): where it froze a
+	 * profile this backend was easing, else the command in force; NaN where
+	 * the backend cannot say, or the entry is no such Hold.
 	 * False (the default): this backend cannot, and the robot base carries the
 	 * stop out with the calls it has (SetCommand, SetMotorBrake, ReleaseMotor).
 	 */

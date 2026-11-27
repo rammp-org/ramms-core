@@ -117,6 +117,24 @@ namespace RammsCommandOffsetTests
 		/** What the ground bears on each wheel motor's wheel (N), where a test says the backend knows what the robot
 		 *  stands on (a motor not named bears nothing); unset: it cannot say, as a backend with no contact to read. */
 		TOptional<TMap<FName, float>> WheelLoadN;
+		/** ...and the surface each of those wheels bears on, where a test says (FRammsWheelGround::Normal; a wheel
+		 *  not named: no surface said). */
+		TMap<FName, FVector> WheelNormal;
+		/** ...and every other body of the robot that bears (FRammsGroundSupport::Others), where a test says: with
+		 *  these set the backend knows what the robot stands on even with no wheel motor asked about. */
+		TOptional<TArray<FRammsWheelGround>> OtherBodies;
+		/** Whether the backend runs speed loops itself (SetVelocityDrive / SetVelocityServo, as the MuJoCo one), and
+		 *  whether those can follow their wheels' legs (CanFollowLeg). What each loop was last given. */
+		bool bSpeedLoops = false;
+		bool bCanFollowLegs = false;
+		struct FLoop
+		{
+			float Target = 0.0f;
+			bool  bFollowLeg = false;
+			float RollRadiusCm = 0.0f;
+			int32 Times = 0;
+		};
+		TMap<FName, FLoop> Loops;
 
 		/** How many commands or profile targets Motor was given. */
 		int32 CountFor(FName Motor) const
@@ -205,20 +223,48 @@ namespace RammsCommandOffsetTests
 		}
 		virtual bool GetGroundSupport(TConstArrayView<FName> WheelMotors, float, FRammsGroundSupport& Out) const override
 		{
-			if (!Log->WheelLoadN.IsSet())
+			if (!Log->WheelLoadN.IsSet() && !Log->OtherBodies.IsSet())
 			{
 				return false;
 			}
 			Out = FRammsGroundSupport();
 			for (const FName& Motor : WheelMotors)
 			{
-				const float*	   Load = Log->WheelLoadN.GetValue().Find(Motor);
+				const float*	   Load = Log->WheelLoadN.IsSet() ? Log->WheelLoadN.GetValue().Find(Motor) : nullptr;
 				FRammsWheelGround& Wheel = Out.Wheels.AddDefaulted_GetRef();
 				Wheel.NormalForceN = Load ? *Load : 0.0f;
 				Wheel.bBearing = Wheel.NormalForceN > 0.0f;
+				if (const FVector* Normal = Log->WheelNormal.Find(Motor))
+				{
+					Wheel.Normal = *Normal;
+				}
+			}
+			if (Log->OtherBodies.IsSet())
+			{
+				Out.Others.Append(Log->OtherBodies.GetValue());
 			}
 			return true;
 		}
+		virtual bool SetVelocityDrive(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains, float TorqueMin, float TorqueMax) override
+		{
+			return SetVelocityServo(MotorId, TargetRate, Gains, TorqueMin, TorqueMax, FRammsVelocityServoExtras());
+		}
+		virtual bool SetVelocityServo(FName MotorId, float TargetRate, const FRammsVelocityGains&, float, float, const FRammsVelocityServoExtras& Extras) override
+		{
+			if (!Log->bSpeedLoops)
+			{
+				return false;
+			}
+			FBackendLog::FLoop& Loop = Log->Loops.FindOrAdd(MotorId);
+			Loop.Target = TargetRate;
+			// (A backend that cannot follow a leg ignores the asking.)
+			Loop.bFollowLeg = Extras.bFollowLeg && Log->bCanFollowLegs;
+			Loop.RollRadiusCm = Extras.RollRadiusCm;
+			++Loop.Times;
+			return true;
+		}
+		virtual void ClearVelocityDrive(FName MotorId) override { Log->Loops.Remove(MotorId); }
+		virtual bool CanFollowLeg(FName) const override { return Log->bSpeedLoops && Log->bCanFollowLegs; }
 
 	private:
 		TSharedRef<FBackendLog> Log;

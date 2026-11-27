@@ -93,8 +93,8 @@ static TAutoConsoleVariable<int32> CVarRammsCurbSeatLevelsRider(
 static TAutoConsoleVariable<int32> CVarRammsCurbWheelFollow(
 	TEXT("ramms.Curb.WheelFollow"),
 	1,
-	TEXT("Curb crossing: 1 (the default) has each driven wheel's speed loop follow its own leg, every physics step, where the\n")
-		TEXT("backend can (URammsRobotBaseComponent::CanFollowMotorLeg): the turn of the link the wheel hangs from and the\n")
+	TEXT("Curb crossing, the per-wheel gait: 1 (the default) has each driven wheel's speed loop follow its own leg, every physics step, where the\n")
+		TEXT("backend can (URammsRobotBaseComponent::CanFollowMotorLeg: a wheel on a link of a robot whose body floats): the turn of the link the wheel hangs from and the\n")
 			TEXT("hub's motion over the chassis are read there, and the command is the speed the wheel is to roll the chassis at.\n")
 				TEXT("0: the controller works the leg's part into each command itself (ramms.Curb.KinematicWheelFeed), from what it\n")
 					TEXT("measured over the tick before -- a tick late, so that a leg starting, stopping or shaking under its load has\n")
@@ -5386,7 +5386,9 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 		// A carrying wheel takes the speed trim too (what its speed loop needs to
 		// carry the robot's load at the speed asked); a lifted one spun up to
 		// land goes at the ground speed alone.
-		const bool					   bFollowed = bFollowLegs && Base->CanFollowMotorLeg(Leg.Wheel.MotorId);
+		// (The per-wheel gait's wheels only, which it was measured on: the older
+		// per-axle crossings command their wheels as they always did.)
+		const bool					   bFollowed = bFollowLegs && bPerWheelCrossing && Base->CanFollowMotorLeg(Leg.Wheel.MotorId);
 		const RammsCurb::FWheelLegPart LegPart = RammsCurb::WheelLegPart(Feed, FeedMode, bCarrierTerm, bFollowed);
 		const double				   Vx = Speed + (Roles[i].bPlanted ? Trim : 0.0f) + LegPart.LegXRate;
 		// A wheel rolling partly sideways (an omni hub turned off the heading)
@@ -5413,7 +5415,7 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 		const FString Line = NumFollowed > 0
 			? FString::Printf(TEXT("t=%5.2fs the driven wheels' speed loops follow their own legs (%d of %d)"), Elapsed, NumFollowed, NumDriven)
 			: FString::Printf(TEXT("t=%5.2fs the driven wheels are told their legs' motion once a tick (%s)"), Elapsed,
-				  bFollowLegs ? TEXT("their loops cannot follow them") : TEXT("ramms.Curb.WheelFollow 0"));
+				  !bFollowLegs ? TEXT("ramms.Curb.WheelFollow 0") : (bPerWheelCrossing ? TEXT("their loops cannot follow them") : TEXT("not the per-wheel gait")));
 		StepLog.Add(Line);
 		UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *Line);
 	}

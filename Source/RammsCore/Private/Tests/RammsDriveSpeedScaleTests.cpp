@@ -416,4 +416,95 @@ bool FRammsDriveSpeedScaleOnTheClock::RunTest(const FString& Parameters)
 	return true;
 }
 
+// Catches: the holonomic mode's own stop setting (StopDeceleration, StopYawDeceleration) not used when its command is
+// let go, used harder than the hand-over rates it must stay within, or left at the hand-over rate whatever is authored.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDriveHolonomicStopSetting,
+	"Ramms.Stop.Holonomic.ItsStopIsWhatIsAuthoredWithinTheHandOverRates",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsDriveHolonomicStopSetting::RunTest(const FString& Parameters)
+{
+	using namespace RammsCommandOffsetTests;
+	const float		   Dt = 0.05f;
+	const TCHAR* const Ids[4] = { TEXT("wheel_fl"), TEXT("wheel_fr"), TEXT("wheel_rl"), TEXT("wheel_rr") };
+	// How much of its speed the first wheel loses in the first tick after the command is let go, as a share of the
+	// speed it had: with the body at V and braked at a, a Dt / V. bTurn: a turn on the spot instead of a run ahead.
+	const auto FirstTickLoss = [&](float StopDeceleration, float StopYawDeceleration, bool bTurn, float& OutHandOver, float& OutSpeed) -> double {
+		TArray<FRammsMotorSpec> Specs;
+		for (const TCHAR* Id : Ids)
+		{
+			Specs.Add(MotorRow(Id, ERammsActuatorType::Velocity));
+		}
+		FRig R(Specs);
+		if (!R.IsReady())
+		{
+			return -1.0;
+		}
+		URammsHolonomicDriveController* Drive = NewObject<URammsHolonomicDriveController>(R.Actor, TEXT("Holonomic"));
+		const FVector2D					Places[4] = { { 30.0, -25.0 }, { 30.0, 25.0 }, { -30.0, -25.0 }, { -30.0, 25.0 } };
+		const float						Rolls[4] = { 45.0f, -45.0f, -45.0f, 45.0f };
+		for (int32 Index = 0; Index < 4; ++Index)
+		{
+			FRammsOmniWheelSpec& Omni = Drive->Drive.Wheels.AddDefaulted_GetRef();
+			Omni.MotorId = Ids[Index];
+			Omni.Position = Places[Index];
+			Omni.RollDirectionDeg = Rolls[Index];
+		}
+		Drive->StopDeceleration = StopDeceleration;
+		Drive->StopYawDeceleration = StopYawDeceleration;
+		OutHandOver = bTurn ? Drive->HandOverYawAcceleration : Drive->HandOverAcceleration;
+		FRig::BeginPlayOf(*Drive);
+		IRammsDriveMode* Mode = Drive;
+		Mode->SetDriveModeActive(true);
+		R.Log->SimTime = 10.0;
+		const auto Tick = [&](const FVector& Command) {
+			R.Log->SimTime += Dt;
+			Drive->SetDriveCommand(Command);
+			Drive->TickComponent(Dt, LEVELTICK_All, nullptr);
+			float Rate = 0.0f;
+			R.Base->GetMotorVelocityCommand(Ids[0], Rate);
+			return Rate;
+		};
+		// Put down (the hold waits out the spawn's second), then driven until it is at its speed.
+		for (int32 k = 0; k < 30; ++k)
+		{
+			Tick(FVector::ZeroVector);
+		}
+		const FVector Go = bTurn ? FVector(0.0, 0.0, 1.0) : FVector(1.0, 0.0, 0.0);
+		float		  At = 0.0f;
+		for (int32 k = 0; k < 200; ++k)
+		{
+			At = Tick(Go);
+		}
+		const float Before = Tick(Go);
+		OutSpeed = FMath::Abs(Before);
+		if (!(FMath::Abs(Before) > 0.1f) || Before != At)
+		{
+			return -1.0; // not driven, or not yet at its speed
+		}
+		const float After = Tick(FVector::ZeroVector);
+		Mode->SetDriveModeActive(false);
+		return (FMath::Abs(Before) - FMath::Abs(After)) / FMath::Abs(Before);
+	};
+	for (const bool bTurn : { false, true })
+	{
+		const TCHAR* What = bTurn ? TEXT("a turn on the spot") : TEXT("a run ahead");
+		float		 HandOver = 0.0f, Speed = 0.0f;
+		const double AsBefore = FirstTickLoss(0.0f, 0.0f, bTurn, HandOver, Speed);
+		const double Half = FirstTickLoss(bTurn ? 0.0f : 0.5f * HandOver, bTurn ? 0.5f * HandOver : 0.0f, bTurn, HandOver, Speed);
+		const double Harder = FirstTickLoss(bTurn ? 0.0f : 8.0f * HandOver, bTurn ? 8.0f * HandOver : 0.0f, bTurn, HandOver, Speed);
+		const double Other = FirstTickLoss(bTurn ? 0.5f * HandOver : 0.0f, bTurn ? 0.0f : 0.5f * HandOver, bTurn, HandOver, Speed);
+		AddInfo(FString::Printf(TEXT("%s let go (the hand-over rate %.0f): the first wheel loses %.4f of its speed in the first tick as before, %.4f with the stop authored at half that rate, %.4f at eight times it, %.4f with the other axis' stop authored"),
+			What, HandOver, AsBefore, Half, Harder, Other));
+		if (!TestTrue(FString::Printf(TEXT("%s: driven at its speed and let go (%.4f of its speed lost in a tick)"), What, AsBefore), AsBefore > 0.0 && AsBefore < 1.0))
+		{
+			continue;
+		}
+		TestTrue(FString::Printf(TEXT("%s: a stop authored at half the hand-over rate brakes half as hard (%.4f against %.4f)"), What, Half, AsBefore), FMath::IsNearlyEqual(Half, 0.5 * AsBefore, 0.02 * AsBefore));
+		TestTrue(FString::Printf(TEXT("%s: one authored harder than the hand-over rate is taken as that rate (%.4f)"), What, Harder), FMath::IsNearlyEqual(Harder, AsBefore, 1.0e-6));
+		TestTrue(FString::Printf(TEXT("%s: the other axis' setting does not touch it (%.4f)"), What, Other), FMath::IsNearlyEqual(Other, AsBefore, 1.0e-6));
+	}
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

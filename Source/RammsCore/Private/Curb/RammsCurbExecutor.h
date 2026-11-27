@@ -531,7 +531,10 @@ namespace RammsCurb
 	 * The mean of Walk (a plan's value against travel, cm) over the travel
 	 * from HalfCm short of SAt to HalfCm past it, by the trapezoid rule over
 	 * steps of StepCm at most: a plan that is a line between its samples,
-	 * with its corners rounded where they stand. Along a straight stretch it
+	 * with its corners rounded where they stand. (Where Walk steps -- a plan's
+	 * fore/aft at a planned stop -- the mean walks across the step: the
+	 * caller keeps the step out of what Walk gives, FExecutor::WalkPlanAt.)
+	 * Along a straight stretch it
 	 * is the plan's own value; about a corner it lies inside the corner, by a
 	 * quarter of HalfCm times the change of slope at most; it never leaves
 	 * the range the plan has over the stretch. HalfCm 0 or less: Walk(SAt).
@@ -792,6 +795,10 @@ namespace RammsCurb
 		int32 LoadCapBoundTicks = 0;
 		int32 LoadCapReleases = 0;
 		int32 LoadCapOffTicks = 0;
+		/** The furthest a centre wheel's fore/aft command stood from the pose the plan stops in as a planned
+		 *  stop's rest began (cm): the plan re-poses the centre wheels there at rest, so anything of that
+		 *  re-pose walked before it was walked while the robot still rolled. */
+		double ReposeBeforeStopCm = 0.0;
 	};
 
 	class FExecutor
@@ -974,8 +981,17 @@ namespace RammsCurb
 		double EndCentreX(double PlanX) const;
 		/** The plan's fore/aft for the centre wheel on Side, its mean over the
 		 *  travel from HalfCm short of SAt to HalfCm past it (cm): the plan's
-		 *  walk with its corners rounded (Ramms.Curb.WalkSmoothSeconds). */
+		 *  walk with its corners rounded (Ramms.Curb.WalkSmoothSeconds). Read
+		 *  no further than the next planned stop (WalkPlanAt). */
 		double MeanWalkAt(int32 Side, double SAt, double HalfCm) const;
+		/** The plan's fore/aft for the centre wheel on Side at SAt (cm), read no
+		 *  further than the next planned stop the robot has not yet come to rest
+		 *  at (WalkPlanCap): the plan's fore/aft steps there, by the re-pose it
+		 *  makes at rest, and a walk read ahead across the step -- by a mean
+		 *  about the place, or looking for where the walk ends -- would begin
+		 *  that re-pose while the robot still rolls. */
+		double WalkPlanAt(int32 Side, double SAt) const;
+		double WalkPlanCap() const;
 		/** MarginWithout with both centre wheels Dx (cm) further forward than
 		 *  they are measured. */
 		double MarginWithCentresAt(const FExecMeasure& Measure, uint32 Without, double Dx) const;

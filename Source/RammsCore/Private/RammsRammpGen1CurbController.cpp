@@ -457,7 +457,7 @@ FString URammsRammpGen1CurbController::GetStatusLine(ERammsControlTextSeverity& 
 
 FString URammsRammpGen1CurbController::RetryHint() const
 {
-	if (bHoldUntilDown)
+	if (bHoldUntilDown || bHubsUntilDown)
 	{
 		return FString(); // the status already says what it holds for
 	}
@@ -614,6 +614,10 @@ void URammsRammpGen1CurbController::SetDriveModeActive(bool bActive)
 		bCentreOnHandBack = false; // this mode's own hand-back has taken it already; any other switch is the operator's
 		StickInput = FVector::ZeroVector;
 		ReleaseWheels();
+		if (bHubsUntilDown)
+		{
+			HoldFrontHubs(true); // (power came back with the drive wheels up: held whichever mode has the robot)
+		}
 	}
 }
 
@@ -731,7 +735,7 @@ bool URammsRammpGen1CurbController::CanStart(FString& OutReason) const
 		OutReason = TEXT("a crossing is already under way");
 		return false;
 	}
-	if (bModeActive && bHoldUntilDown)
+	if ((bModeActive && bHoldUntilDown) || bHubsUntilDown)
 	{
 		OutReason = TEXT("the last crossing stopped with the drive wheels up: lower them first");
 		return false;
@@ -978,6 +982,20 @@ void URammsRammpGen1CurbController::TickComponent(float DeltaTime, ELevelTick Ti
 	}
 	if (!bModeActive)
 	{
+		if (bHubsUntilDown)
+		{
+			// Power came back with the drive wheels up: the front hubs stay held under the other mode until the
+			// operator has the drive wheels down and carrying load.
+			if (!DriveWheelsLoaded())
+			{
+				return;
+			}
+			bHubsUntilDown = false;
+			HoldFrontHubs(false);
+			LastEnd = EEnd::None;
+			Status.Reset();
+			UE_LOG(LogRammsRammpGen1Curb, Log, TEXT("%s: the drive wheels are down: the front hubs are free again"), *GetNameSafe(GetOwner()));
+		}
 		StepAssist(DeltaTime); // another drive mode has the robot: curb assist watches for a curb to cross
 		return;
 	}
@@ -3045,6 +3063,9 @@ void URammsRammpGen1CurbController::OnRobotStopped(ERammsStopCause Cause)
 	// holds it. With the drive wheels up it holds on the front hubs until they are down (Finish).
 	Abort(Cause == ERammsStopCause::EmergencyStop ? TEXT("emergency stop") : TEXT("power lost"));
 	StickInput = FVector::ZeroVector;
+	// (Kept through a power restore, which makes this controller cold and may hand the robot to another mode.)
+	bStoppedWheelsUp = bHoldUntilDown || bHubsUntilDown;
+	StoppedAtSimTime = Base ? Base->GetSimulationTime() : -1.0;
 }
 
 void URammsRammpGen1CurbController::OnRobotStopCleared()
@@ -3062,14 +3083,63 @@ void URammsRammpGen1CurbController::OnRobotStopCleared()
 		}
 	}
 	LastSimTime = -1.0;
+	if (bHubsUntilDown && bModeActive)
+	{
+		// Power is back and this mode still has the robot: as after an emergency stop.
+		bHubsUntilDown = false;
+		bHoldUntilDown = true;
+	}
+	if (bHoldUntilDown)
+	{
+		// A crossing stopped with the drive wheels up holds on the front hubs until they are down: asked as the
+		// stop latched (Finish), the robot base refused it, and nothing asks again while the wheels stay up.
+		HoldWheels(true);
+	}
+	else if (bHubsUntilDown)
+	{
+		// Power is back and another mode has the robot (the selector's cold start): that mode drives the drive
+		// wheels, which carry nothing while they are up. The front hubs are held at rest under it.
+		HoldFrontHubs(true);
+	}
+}
+
+void URammsRammpGen1CurbController::HoldFrontHubs(bool bHold)
+{
+	if (!Base || !bPowered)
+	{
+		return;
+	}
+	for (FName M : { Config.FrontOmniLeft, Config.FrontOmniRight })
+	{
+		Base->ClearMotorVelocityCommand(M);
+		if (bHold)
+		{
+			Base->SetMotorVelocityCommand(M, 0.0f);
+		}
+		else
+		{
+			Base->SetMotorCommand(M, 0.0f); // freewheel
+		}
+	}
+	bFrontHubsHeld = bHold;
 }
 
 void URammsRammpGen1CurbController::OnRobotPowerRestored()
 {
 	// As at BeginPlay: idle, the lifts where their brakes held them (the base's commands), nothing to hand back or
-	// try again, the switches as authored. A crossing must be asked for again.
-	bStartPending = false;
+	// try again, the switches as authored. A crossing must be asked for again. One thing is not forgotten: a
+	// robot that lost power with its drive wheels up still stands on its front omni wheels, and their hubs are
+	// held until the operator has the drive wheels down -- whichever mode has the robot by then (a drive mode
+	// selector makes its first mode the active one as power comes back, and that mode's stick turns only the
+	// lifted drive wheels). The hold is asked as the stop is left (OnRobotStopCleared). Not after a simulation
+	// reset, which has the robot back at its start.
+	const double Now = Base ? Base->GetSimulationTime() : -1.0;
+	const bool	 bResetSince = Now >= 0.0 && StoppedAtSimTime >= 0.0 && Now < StoppedAtSimTime - 1e-9;
+	bHubsUntilDown = bStoppedWheelsUp && !bResetSince && bPowered;
+	bStoppedWheelsUp = false;
 	bHoldUntilDown = false;
+	bHoldContact[0] = bHoldContact[1] = false;
+	bStartPending = false;
 	bHandBackWarned = false;
 	bCentreOnHandBack = false;
 	bAssistStarted = false;
@@ -3077,6 +3147,15 @@ void URammsRammpGen1CurbController::OnRobotPowerRestored()
 	PendingEnd = EEnd::None;
 	Phase = ERammsRammpGen1CurbPhase::Idle;
 	Status.Reset();
+	if (bHubsUntilDown)
+	{
+		LastEnd = EEnd::Stopped;
+		Status = TEXT("power lost (the drive wheels are up: the front hubs are held until they are down; the lifts are free)");
+	}
+	else
+	{
+		LastEnd = EEnd::None; // nothing of the crossing before is told any more
+	}
 	StartRefusal.Reset();
 	WaitWhy.Reset();
 	StickInput = FVector::ZeroVector;

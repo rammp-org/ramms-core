@@ -1050,6 +1050,7 @@ namespace RammsLevel
 		if (FoundCm.Num() != Num)
 		{
 			FoundCm.Init(0.0, Num);
+			ForgetPerCm.Init(FMath::Max(0.0, Tuning.BearForgetCmPerCm), Num);
 			Bearing.Init(false, Num);
 			bBears = false;
 		}
@@ -1076,6 +1077,7 @@ namespace RammsLevel
 		if (!Tuning.bAhead || SpanCm < GroundSpanMinCm)
 		{
 			bInBreak = false;
+			bCandidate = false;
 			TurnPerCm = 0.0;
 			bHasPitch = false;
 		}
@@ -1098,6 +1100,7 @@ namespace RammsLevel
 					Way = NowWay;
 					TurnPerCm = 0.0;
 					bInBreak = false;
+					bCandidate = false;
 				}
 				// What the chassis' own turning can have swung from roll into
 				// pitch is not the ground turning along the path.
@@ -1116,16 +1119,44 @@ namespace RammsLevel
 				const double BreakDeg = FMath::Max(0.0, TurnPerCm) * SpanCm;
 				// (Begun; or still turning as much well over a span on -- past
 				// where the low-pass still carries the break that is behind --:
-				// another break, from here.)
-				if (BreakDeg >= Tuning.AheadStartDeg && (!bInBreak || SinceCm + StepCm > SpanCm + 3.0 * FMath::Max(0.0, Tuning.AheadWindowCm)))
+				// another break, from here.) A reading that has reached the start
+				// is believed once the plane has really turned its way by more
+				// than a lip under one pair of wheels turns it
+				// (AheadMinRiseCm): from the tick it first read as one, the
+				// tick's own turn not counted (so that with no such bound a
+				// break begins on that tick, with nothing turned, as it was).
+				const bool bMayBegin = !bInBreak || SinceCm + StepCm > SpanCm + 3.0 * FMath::Max(0.0, Tuning.AheadWindowCm);
+				bool	   bBegun = false;
+				if (!bMayBegin || BreakDeg < Tuning.AheadEndDeg)
 				{
-					bInBreak = true;
-					PeakDeg = BreakDeg;
-					TurnedDeg = 0.0;
-					SinceCm = 0.0;
+					bCandidate = false;
 				}
-				else if (bInBreak)
+				else if (!bCandidate && BreakDeg >= Tuning.AheadStartDeg)
 				{
+					bCandidate = true;
+					CandPeakDeg = BreakDeg;
+					CandTurnedDeg = 0.0;
+					CandSinceCm = 0.0;
+				}
+				else if (bCandidate)
+				{
+					CandPeakDeg = FMath::Max(CandPeakDeg, BreakDeg);
+					CandTurnedDeg = FMath::Max(0.0, CandTurnedDeg + NowWay * TurnDeg);
+					CandSinceCm += StepCm;
+				}
+				if (bCandidate && (!(Tuning.AheadMinRiseCm > 0.0) || FMath::Tan(FMath::DegreesToRadians(FMath::Min(CandTurnedDeg, 80.0))) * SpanCm >= Tuning.AheadMinRiseCm))
+				{
+					bBegun = true;
+					bCandidate = false;
+					bInBreak = true;
+					PeakDeg = CandPeakDeg;
+					TurnedDeg = CandTurnedDeg;
+					SinceCm = CandSinceCm;
+					NowDeg = BreakDeg;
+				}
+				if (!bBegun && bInBreak)
+				{
+					NowDeg = BreakDeg;
 					PeakDeg = FMath::Max(PeakDeg, BreakDeg);
 					// (The break's way: the grade steepening along +x.)
 					TurnedDeg = FMath::Max(0.0, TurnedDeg + NowWay * TurnDeg);
@@ -1168,10 +1199,13 @@ namespace RammsLevel
 				FoundCm[Index] = 0.0;
 				continue;
 			}
-			const bool bNow = Leg.LoadN >= 0.0 && Leg.LoadN >= Tuning.BearMinN && Leg.LoadN >= Tuning.BearShare * TotalN;
+			// (A base braked hard pitches onto the wheels it carries ahead by its
+			// own inertia: with the attitude not believed to be the ground's, a
+			// load is the body's doing and nothing is found.)
+			const bool bNow = In.BodyTrust >= Tuning.BearMinTrust && Leg.LoadN >= 0.0 && Leg.LoadN >= Tuning.BearMinN && Leg.LoadN >= Tuning.BearShare * TotalN;
 			if (!bNow)
 			{
-				FoundCm[Index] = FMath::Max(0.0, FoundCm[Index] - Tuning.BearForgetCmPerCm * FMath::Abs(TravelCm));
+				FoundCm[Index] = FMath::Max(0.0, FoundCm[Index] - (ForgetPerCm.IsValidIndex(Index) ? ForgetPerCm[Index] : FMath::Max(0.0, Tuning.BearForgetCmPerCm)) * FMath::Abs(TravelCm));
 				continue;
 			}
 			Bearing[Index] = true;
@@ -1194,6 +1228,20 @@ namespace RammsLevel
 				FoundCm[Index] = FMath::Max(FoundCm[Index], HasCm - MinLiftedClearanceCm);
 			}
 			FoundCm[Index] = FMath::Clamp(FoundCm[Index] + FMath::Max(0.0, Tuning.BearRiseCmPerSec) * Dt, 0.0, FMath::Max(0.0, Leg.BaselineClearanceCm));
+			// How fast it is forgotten once the wheel is clear: no slower than
+			// to nothing over the travel that brings the standing legs onto this
+			// ground and past it (the way the robot is going now, or was).
+			double Forget = FMath::Max(0.0, Tuning.BearForgetCmPerCm);
+			if (bSpan && SpanCm > 0.0 && Tuning.BearForgetSpans > 0.0)
+			{
+				const double GoingWay = TravelCm != 0.0 ? FMath::Sign(TravelCm) : Way;
+				const double Beyond = GoingWay > 0.0 ? FMath::Max(0.0, Leg.XY.X - StandMaxX) : (GoingWay < 0.0 ? FMath::Max(0.0, StandMinX - Leg.XY.X) : 0.0);
+				Forget = FMath::Max(Forget, FoundCm[Index] / FMath::Max(1.0, Beyond + Tuning.BearForgetSpans * SpanCm));
+			}
+			if (ForgetPerCm.IsValidIndex(Index))
+			{
+				ForgetPerCm[Index] = Forget;
+			}
 		}
 	}
 

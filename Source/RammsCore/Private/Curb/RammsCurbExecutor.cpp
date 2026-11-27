@@ -855,10 +855,24 @@ namespace RammsCurb
 		return Out;
 	}
 
+	double FExecutor::WalkPlanCap() const
+	{
+		// The plan's fore/aft steps at a planned stop, by the re-pose it makes there at rest (Between gives the
+		// next sample's from the stop on). Until the robot rests there that re-pose has not begun: the walk is
+		// read no further than the stop.
+		return Plan.Samples.IsValidIndex(NextStop) && !bDwelling ? Plan.Samples[NextStop].S - 1e-6 : TNumericLimits<double>::Max();
+	}
+
+	double FExecutor::WalkPlanAt(int32 Side, double SAt) const
+	{
+		return Between(FMath::Min(SAt, WalkPlanCap())).X[Side];
+	}
+
 	double FExecutor::MeanWalkAt(int32 Side, double SAt, double HalfCm) const
 	{
-		// (Steps of half a sample: the plan is a line between its samples.)
-		return MeanAbout([this, Side](double At) { return Between(At).X[Side]; }, SAt, HalfCm, 0.5 * Plan.SampleCm);
+		// (Steps of half a sample: the plan is a line between its samples -- short of a planned stop, where it
+		// steps, and past which it is not read: WalkPlanAt.)
+		return MeanAbout([this, Side](double At) { return WalkPlanAt(Side, At); }, SAt, HalfCm, 0.5 * Plan.SampleCm);
 	}
 
 	double FExecutor::EndCentreX(double PlanX) const
@@ -3603,6 +3617,12 @@ namespace RammsCurb
 				{
 					To = MeanWalkAt(Side, S + AheadCm, SmoothCm);
 				}
+				else if (bPlanWalk && WalkAccel > 0.0 && S + AheadCm > WalkPlanCap())
+				{
+					// (Too slow for a mean to round anything, a servo lag ahead is past a planned stop the robot
+					// has not come to rest at: the pose it stops in, not the re-pose made there at rest.)
+					To = WalkPlanAt(Side, S + AheadCm);
+				}
 				const double PlanTo = To;
 				// Still in the air at its landing, not yet setting down: walked aft no
 				// further than keeps it past the end of its window (or where it is,
@@ -3733,7 +3753,7 @@ namespace RammsCurb
 						for (int32 k = 0; k < 64; ++k)
 						{
 							At += FMath::Max(0.5, Plan.SampleCm);
-							const double X = Between(At).X[Side];
+							const double X = WalkPlanAt(Side, At);
 							if ((X - StopAt) * Way <= 1e-3)
 							{
 								break;
@@ -4223,10 +4243,21 @@ namespace RammsCurb
 				// finishing in place, which makes its own.
 				if (S >= SStop - 1.0 && VHat < HoldSpeedCmS && !bOperatorPaused && !bFinishInPlace)
 				{
+					// (How far the centre wheels' commands stand from the pose the plan stops in: the re-pose
+					// is made at rest, from here on.)
+					double Before = 0.0;
+					for (int32 Side = 0; Side < 2; ++Side)
+					{
+						if (Centre[Side] != INDEX_NONE)
+						{
+							Before = FMath::Max(Before, FMath::Abs(Wheels[Centre[Side]].CmdX - Plan.Samples[NextStop].X[Side]));
+						}
+					}
+					Counts.ReposeBeforeStopCm = FMath::Max(Counts.ReposeBeforeStopCm, Before);
 					bDwelling = true;
 					DwellFor = 0.0;
 					++Counts.PlannedStops;
-					Log(FString::Printf(TEXT("planned stop at %.1f cm: re-posing (%.2f s planned)"), SStop, Plan.Samples[NextStop].DwellSeconds));
+					Log(FString::Printf(TEXT("planned stop at %.1f cm: re-posing (%.2f s planned; the centre wheels' commands %.2f cm from the pose it stops in)"), SStop, Plan.Samples[NextStop].DwellSeconds, Before));
 				}
 			}
 		}

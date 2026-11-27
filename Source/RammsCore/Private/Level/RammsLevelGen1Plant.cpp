@@ -792,11 +792,27 @@ namespace RammsLevel
 	{
 		return MakeUnique<FGen1Plant>(Base, Curb, Layer);
 	}
+	double GroundLoadN(const FRammsWheelGround& Body)
+	{
+		if (!Body.bBearing || !FMath::IsFinite(Body.NormalForceN) || Body.NormalForceN <= 0.0f)
+		{
+			return 0.0;
+		}
+		if (Body.Normal.ContainsNaN() || Body.Normal.IsNearlyZero())
+		{
+			return Body.NormalForceN; // the backend does not say what it bears on
+		}
+		const double Up = Body.Normal.GetSafeNormal().Z;
+		return Up >= GroundNormalMinUp ? Body.NormalForceN * Up : 0.0;
+	}
+
 	void WheelLoadsByPlace(const FRammsGroundSupport& Support, TConstArrayView<FVector> Centres, TConstArrayView<double> RadiiCm, FLegValues& OutN)
 	{
 		OutN.Init(0.0, Centres.Num());
 		const auto Take = [&](const FRammsWheelGround& Body) {
-			if (!Body.bBearing || !FMath::IsFinite(Body.NormalForceN) || Body.NormalForceN <= 0.0f || Body.Point.ContainsNaN())
+			// (What the ground carries of it: a wheel pushed against a kerb's face or a wall bears on no ground.)
+			const double LoadN = GroundLoadN(Body);
+			if (!(LoadN > 0.0) || Body.Point.ContainsNaN())
 			{
 				return;
 			}
@@ -813,7 +829,7 @@ namespace RammsLevel
 			}
 			if (Nearest != INDEX_NONE)
 			{
-				OutN[Nearest] += Body.NormalForceN;
+				OutN[Nearest] += LoadN;
 			}
 		};
 		for (const FRammsWheelGround& Body : Support.Wheels)

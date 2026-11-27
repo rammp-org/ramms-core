@@ -961,6 +961,7 @@ namespace RammsLevel
 			Seen.CorrectionDeg = State.CorrectionDeg;
 			Seen.RideCm = State.RideCm;
 			Seen.bStanceMoving = bBaselinesMoving;
+			Seen.BodyTrust = State.Ground.GetTrust();
 			State.Clear.Tick(Legs, Seen, Tuning.MinLiftedClearanceCm, Dt);
 			State.Clear.Apply(Legs);
 		}

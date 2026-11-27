@@ -249,6 +249,10 @@ namespace RammsStop
 					return FString::Printf(TEXT("EMERGENCY STOP: the brakes are not holding on this slope (%.0f cm/s).%s"), S.SpeedCmS,
 						S.bSlipWaived ? TEXT(" Reset to let the drive hold it.") : TEXT(""));
 				}
+				if (!S.Unbraked.IsEmpty())
+				{
+					return FString::Printf(TEXT("EMERGENCY STOP: motors off, but NO BRAKE on %s: it rolls free."), *S.Unbraked);
+				}
 				if (!S.bStill)
 				{
 					return FString::Printf(TEXT("EMERGENCY STOP: braking (%.0f cm/s)"), S.SpeedCmS);
@@ -262,6 +266,10 @@ namespace RammsStop
 				if (S.bRestoreAsked)
 				{
 					return FString::Printf(TEXT("Power back: waiting: %s"), S.Waiting.IsEmpty() ? TEXT("for the robot to come to rest") : *S.Waiting);
+				}
+				if (!S.Unbraked.IsEmpty())
+				{
+					return FString::Printf(TEXT("POWER LOST: motors off, but NO BRAKE on %s: it rolls free."), *S.Unbraked);
 				}
 				if (S.bSlipping)
 				{

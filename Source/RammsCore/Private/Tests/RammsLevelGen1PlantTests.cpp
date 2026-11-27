@@ -50,6 +50,10 @@ struct FRammsRammpGen1CurbTestAccess
 	static bool	 IsCrossing(const URammsRammpGen1CurbController& Curb) { return Curb.IsCrossing(); }
 	static bool	 CanStart(const URammsRammpGen1CurbController& Curb, FString& OutWhy) { return Curb.CanStart(OutWhy); }
 	static bool	 IsStartPending(const URammsRammpGen1CurbController& Curb) { return Curb.bStartPending; }
+	/** As a crossing has them once it has lifted the drive wheels and not yet set them down again. */
+	static void	 SetDriveWheelsUp(URammsRammpGen1CurbController& Curb) { Curb.bDriveWheelsUp = true; }
+	static bool	 IsHoldingUntilDown(const URammsRammpGen1CurbController& Curb) { return Curb.bHoldUntilDown; }
+	static bool	 IsHoldingHubsUntilDown(const URammsRammpGen1CurbController& Curb) { return Curb.bHubsUntilDown; }
 	static float StartCommand(const URammsRammpGen1CurbController& Curb, int32 Lift) { return Curb.StartCmd[Lift]; }
 	/** The debug view's commanded height of the drive wheels (cm, the table's). */
 	static bool DriveCommandedHeight(const URammsRammpGen1CurbController& Curb, float& OutCm)
@@ -1575,6 +1579,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopGen1Crossing, "Ramms.Stop.Curb.ACross
 bool FRammsStopGen1Crossing::RunTest(const FString& Parameters)
 {
 	using namespace RammsLevelGen1Tests;
+	// (The made-up backend has no wheel brakes, and the stop says so of each wheel.)
+	AddExpectedError(TEXT("the stop cannot brake wheel motor"), EAutomationExpectedErrorFlags::Contains, 0);
 	for (const bool bPowerLoss : { false, true })
 	{
 		const TCHAR* Kind = bPowerLoss ? TEXT("power loss") : TEXT("emergency stop");
@@ -1675,6 +1681,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopGen1Lifts, "Ramms.Stop.Lifts.ARampEnd
 bool FRammsStopGen1Lifts::RunTest(const FString& Parameters)
 {
 	using namespace RammsLevelGen1Tests;
+	// (The made-up backend has no wheel brakes, and the stop says so of each wheel.)
+	AddExpectedError(TEXT("the stop cannot brake wheel motor"), EAutomationExpectedErrorFlags::Contains, 0);
 	const float Dt = 1.0f / 30.0f;
 	FGen1Rig	R(/*bWithLevel=*/false);
 	if (!TestTrue(TEXT("the made-up robot of the Gen1 kind with its lift controller"), R.IsReady() && R.AddLiftController()))
@@ -1724,6 +1732,183 @@ bool FRammsStopGen1Lifts::RunTest(const FString& Parameters)
 	R.Log->SimTime += Dt;
 	R.Frame(Dt);
 	TestEqual(TEXT("reset: asked again, its first step is one tick of its speed from there"), R.Baseline(ElevatorL) - Held, FMath::DegreesToRadians(18.0f) * Dt, 2.0e-4f);
+	return true;
+}
+
+// Catches, in the Gen1 kind's own plant (not the free function it calls): a wheel's load given to the wrong leg, the
+// pair's two wheels not summed, the wheels' places taken in the chassis' frame where the loads are in the world's,
+// a wheel pushed against a face taken for one standing on the ground, and loads made up where the backend cannot
+// say what the robot stands on.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsLevelGen1PlantLoads, "Ramms.Level.Clear.TheGen1PlantReadsEachLegsLoadWhereItsWheelsBear", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsLevelGen1PlantLoads::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelGen1Tests;
+	using namespace RammsLevel;
+	FGen1Rig R(/*bWithLevel=*/false);
+	if (!TestTrue(TEXT("the made-up robot of the Gen1 kind"), R.IsReady()))
+	{
+		return false;
+	}
+	// Somewhere in the world that is not the origin, facing another way: a place taken in the wrong frame shows.
+	R.Origin = FVector(400.0, -250.0, 30.0);
+	R.YawDeg = 70.0;
+	R.Pose();
+	TUniquePtr<IPlant> Plant = MakeGen1Plant(*R.Base, *R.Curb, R.Layer());
+	FString			   Why;
+	FPlantLegs		   Legs;
+	if (!TestTrue(*FString::Printf(TEXT("the plant resolves and measures (%s)"), *Why), Plant.IsValid() && Plant->Resolve(Why) && Plant->MeasureLegs(Legs) && Legs.Num() == 4))
+	{
+		return false;
+	}
+	TestTrue(TEXT("a backend that cannot say what the robot stands on: no leg's load is known"), Legs[DriveLeft].LoadN < 0.0 && Legs[DriveRight].LoadN < 0.0 && Legs[Rear].LoadN < 0.0 && Legs[Front].LoadN < 0.0);
+	// Every wheel bears where it stands (under its centre, on level ground), each its own load; the right front
+	// wheel instead pushed against a kerb's face ahead of it.
+	const auto Under = [&R](const TCHAR* Body, double Radius, float N) {
+		FRammsWheelGround Out;
+		Out.bBearing = true;
+		Out.NormalForceN = N;
+		Out.Point = R.Bodies.FindRef(Body)->GetComponentLocation() - FVector(0.0, 0.0, Radius);
+		Out.Normal = FVector(0.0, 0.0, 1.0);
+		return Out;
+	};
+	TArray<FRammsWheelGround> Bodies;
+	Bodies.Add(Under(TEXT("drive_wheel_l"), DriveRadius, 410.0f));
+	Bodies.Add(Under(TEXT("drive_wheel_r"), DriveRadius, 380.0f));
+	Bodies.Add(Under(TEXT("rear_omni_l"), SmallRadius, 90.0f));
+	Bodies.Add(Under(TEXT("rear_omni_r"), SmallRadius, 110.0f));
+	Bodies.Add(Under(TEXT("front_omni_l"), SmallRadius, 60.0f));
+	FRammsWheelGround Face;
+	Face.bBearing = true;
+	Face.NormalForceN = 300.0f;
+	const FVector Ahead = R.Bodies.FindRef(TEXT("chassis"))->GetForwardVector();
+	Face.Point = R.Bodies.FindRef(TEXT("front_omni_r"))->GetComponentLocation() + Ahead * SmallRadius;
+	Face.Normal = -Ahead;
+	Bodies.Add(Face);
+	// (The chassis itself on a lip, far from any wheel: nobody's.)
+	FRammsWheelGround Belly;
+	Belly.bBearing = true;
+	Belly.NormalForceN = 500.0f;
+	Belly.Point = R.Bodies.FindRef(TEXT("chassis"))->GetComponentLocation() + Ahead * 5.0 - FVector(0.0, 0.0, 12.0);
+	Belly.Normal = FVector(0.0, 0.0, 1.0);
+	Bodies.Add(Belly);
+	R.Log->OtherBodies = Bodies;
+	if (!TestTrue(TEXT("measured with what the robot stands on known"), Plant->MeasureLegs(Legs) && Legs.Num() == 4))
+	{
+		return false;
+	}
+	AddInfo(FString::Printf(TEXT("the legs' loads: drive left %.0f, drive right %.0f, the rear pair %.0f, the front pair %.0f N"), Legs[DriveLeft].LoadN, Legs[DriveRight].LoadN, Legs[Rear].LoadN, Legs[Front].LoadN));
+	TestEqual(TEXT("the left drive wheel's leg bears its wheel's load"), Legs[DriveLeft].LoadN, 410.0, 1.0e-3);
+	TestEqual(TEXT("the right drive wheel's its own"), Legs[DriveRight].LoadN, 380.0, 1.0e-3);
+	TestEqual(TEXT("the rear pair: its two wheels' together"), Legs[Rear].LoadN, 200.0, 1.0e-3);
+	TestEqual(TEXT("the front pair: the wheel that stands on the ground, and nothing for the one pushed against a face"), Legs[Front].LoadN, 60.0, 1.0e-3);
+	// The front pair raised and bearing nothing: 0, known.
+	Bodies.RemoveAt(4, 2);
+	R.Log->OtherBodies = Bodies;
+	TestTrue(TEXT("measured again"), Plant->MeasureLegs(Legs) && Legs.Num() == 4);
+	TestEqual(TEXT("a pair that bears nothing reads nothing, known"), Legs[Front].LoadN, 0.0);
+	return true;
+}
+
+// Catches: a crossing stopped with its drive wheels in the air, whose hold on the front wheels' hubs the latched stop
+// refused, never asking for that hold again once the stop is reset -- the robot then stands on hubs nothing holds
+// but the stop's lingering brakes, which the first wheel driven lifts.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopGen1FrontHubs, "Ramms.Stop.Curb.StoppedWithItsDriveWheelsUpItHoldsItsFrontHubsAgain", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopGen1FrontHubs::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelGen1Tests;
+	// (The made-up backend has no wheel brakes, and the stop says so of each wheel.)
+	AddExpectedError(TEXT("the stop cannot brake wheel motor"), EAutomationExpectedErrorFlags::Contains, 0);
+	const FName FrontHubs[2] = { FName("front_omni_l"), FName("front_omni_r") };
+	// Both stops: the emergency stop, reset; the power lost, restored (the controller goes cold then, and must
+	// not forget what it stands on) -- with this mode still the robot's, and with another mode given the robot
+	// as power comes back (what a drive mode selector does: its first mode drives only the lifted drive wheels).
+	for (int32 Case = 0; Case < 3; ++Case)
+	{
+		const bool	 bPower = Case > 0;
+		const bool	 bOtherMode = Case == 2;
+		const TCHAR* Stop = bOtherMode ? TEXT("power lost, another mode then") : bPower ? TEXT("power lost")
+																						: TEXT("emergency stop");
+		FGen1Rig	 R(/*bWithLevel=*/false);
+		if (!TestTrue(TEXT("the made-up robot of the Gen1 kind"), R.IsReady()))
+		{
+			return false;
+		}
+		R.Log->SimTime = 100.0;
+		const auto Run = [&R](int32 Frames) {
+			for (int32 Index = 0; Index < Frames; ++Index)
+			{
+				R.Log->SimTime += 1.0 / 30.0;
+				R.CurbTick();
+				R.Tick(1.0f / 30.0f);
+			}
+		};
+		FString Why;
+		if (!TestTrue(*FString::Printf(TEXT("a crossing is committed (%s)"), *Why), FRammsRammpGen1CurbTestAccess::Commit(*R.Curb, Why)))
+		{
+			return false;
+		}
+		Run(3);
+		if (!TestTrue(TEXT("the crossing has the robot"), FRammsRammpGen1CurbTestAccess::IsCrossing(*R.Curb)))
+		{
+			return false;
+		}
+		FRammsRammpGen1CurbTestAccess::SetDriveWheelsUp(*R.Curb);
+		if (bPower)
+		{
+			R.Base->SimulatePowerLoss();
+		}
+		else
+		{
+			R.Base->TriggerEmergencyStop();
+		}
+		TestTrue(*FString::Printf(TEXT("%s with the drive wheels up: it means to hold until they are down"), Stop), FRammsRammpGen1CurbTestAccess::IsHoldingUntilDown(*R.Curb));
+		float Rate = 1.0f;
+		TestFalse(TEXT("...and the latched stop refused its hold on the front hubs (the stop's brakes have them)"), R.Base->GetMotorVelocityCommand(FrontHubs[0], Rate) || R.Base->GetMotorVelocityCommand(FrontHubs[1], Rate));
+		if (bOtherMode)
+		{
+			R.Curb->SetDriveModeActive(false);
+		}
+		bool bReset = false;
+		for (int32 Index = 0; Index < 120 && !bReset; ++Index)
+		{
+			Run(1);
+			if (bPower)
+			{
+				R.Base->RestorePower(Why);
+				bReset = !R.Base->IsStopActive();
+			}
+			else
+			{
+				bReset = R.Base->ResetEmergencyStop(Why);
+			}
+		}
+		if (!TestTrue(*FString::Printf(TEXT("%s: the stop is left (%s)"), Stop, *Why), bReset))
+		{
+			return false;
+		}
+		for (const FName Hub : FrontHubs)
+		{
+			Rate = 1.0f;
+			TestTrue(*FString::Printf(TEXT("%s left: the hold on %s is asked again, at rest"), Stop, *Hub.ToString()), R.Base->GetMotorVelocityCommand(Hub, Rate) && Rate == 0.0f);
+		}
+		Run(30);
+		TestTrue(*FString::Printf(TEXT("%s left: ...and it stands for as long as the drive wheels stay up"), Stop), (bOtherMode ? FRammsRammpGen1CurbTestAccess::IsHoldingHubsUntilDown(*R.Curb) : FRammsRammpGen1CurbTestAccess::IsHoldingUntilDown(*R.Curb)) && R.Base->GetMotorVelocityCommand(FrontHubs[0], Rate) && Rate == 0.0f);
+		FString Refusal;
+		TestFalse(*FString::Printf(TEXT("%s left: ...and no crossing is begun meanwhile (%s)"), Stop, *Refusal), FRammsRammpGen1CurbTestAccess::CanStart(*R.Curb, Refusal));
+		if (bOtherMode)
+		{
+			// This mode selected and left again meanwhile (it has no crossing to run): leaving lets its wheels go,
+			// but not the hubs the robot stands on.
+			R.Curb->SetDriveModeActive(true);
+			R.Curb->SetDriveModeActive(false);
+			for (const FName Hub : FrontHubs)
+			{
+				Rate = 1.0f;
+				TestTrue(*FString::Printf(TEXT("%s left: this mode selected and left again, the hold on %s stands"), Stop, *Hub.ToString()), R.Base->GetMotorVelocityCommand(Hub, Rate) && Rate == 0.0f);
+			}
+			TestTrue(TEXT("...and is still meant"), FRammsRammpGen1CurbTestAccess::IsHoldingHubsUntilDown(*R.Curb));
+		}
+	}
 	return true;
 }
 

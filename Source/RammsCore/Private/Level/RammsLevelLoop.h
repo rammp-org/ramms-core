@@ -894,6 +894,10 @@ namespace RammsLevel
 		/** A stance is being changed under the legs, or a baseline moves: a
 		 *  wheel being set down is not a carried wheel that has met the ground. */
 		bool bStanceMoving = false;
+		/** How far the attitude is believed to be the ground's (0..1;
+		 *  FGroundGate::GetTrust): under it (FClearTuning::BearMinTrust) a
+		 *  carried wheel that bears is the body pitching onto it. */
+		double BodyTrust = 1.0;
 	};
 
 	/**
@@ -915,17 +919,24 @@ namespace RammsLevel
 	 * a valley: concave), negative over a crest. A BREAK is in progress from
 	 * the tick max(0, dP/dx) times the standing legs' span along x (the whole
 	 * angle of a break that passes under them in one span) reaches
-	 * AheadStartDeg, until it is back under AheadEndDeg. While it is, PEAK is
+	 * AheadStartDeg -- and, with AheadMinRiseCm, the plane has since turned the
+	 * break's way by that much rise over the span (a lip under one pair of
+	 * wheels reads as sharply, and turns the plane by no more than its own
+	 * height) --, until it is back under AheadEndDeg. While it is, PEAK is
 	 * the largest that angle has read in it, TURNED how far P has moved the
 	 * break's way since it began (0 or more) and SINCE how far the robot has
 	 * travelled in it (cm); and the ground beyond the standing legs on the side
 	 * the robot is travelling TOWARDS is taken to be steeper than the plane
 	 * through them by
 	 *
-	 *     Ahead = max(0, min(PEAK - TURNED, PEAK (1 - SINCE / span)))
+	 *     Ahead = max(0, min(PEAK - TURNED, PEAK (1 - SINCE / span), NOW + AheadEndDeg))
 	 *
 	 * (deg; 0 outside a break): the part of the break that has yet to pass under
-	 * the robot. Both say the same of a break read exactly; the second is there
+	 * the robot, and (with AheadMinRiseCm) never more than the reading stands
+	 * at NOW, by more than it may fall before the break is taken for over (a
+	 * break still passing under the robot still turns the plane as fast; a
+	 * reading that has fallen is of something already behind). The first two say the same of
+	 * a break read exactly; the second is there
 	 * because PEAK is the largest of a reading that has noise on it, and what it
 	 * reads over the break by would otherwise stand as "still to come" when the
 	 * whole break is behind: a break is past once the robot has travelled its
@@ -953,9 +964,14 @@ namespace RammsLevel
 	 * GroundRiseCm as given, less what the plane and ride height ask of it
 	 * beyond its travel), so that the allocation's limit binds at once -- and
 	 * no further than the leg's whole BaselineClearanceCm. While it does not
-	 * bear, FOUND falls by BearForgetCmPerCm for every cm travelled; a leg that
+	 * bear, FOUND falls with every cm travelled: by BearForgetCmPerCm, or, where
+	 * that is sooner, to nothing over the travel that brings the standing legs
+	 * onto that ground and past it (the leg's lever beyond them and
+	 * BearForgetSpans of their span); a robot that stands keeps it. A leg that
 	 * stands has none. IsBearing says any does: the drive is then asked for
-	 * its slowest.
+	 * its slowest. With the attitude not believed to be the ground's
+	 * (BodyTrust under BearMinTrust: a base braked hard, pitching onto the
+	 * wheels it carries) a load says nothing: a body transient is not ground.
 	 *
 	 * Dt <= 0: nothing moves.
 	 */
@@ -985,11 +1001,20 @@ namespace RammsLevel
 		double GetAheadDeg() const
 		{
 			const double SpanCm = bSpan ? StandMaxX - StandMinX : 0.0;
-			return Tuning.bAhead && bInBreak && SpanCm > 0.0 ? FMath::Max(0.0, FMath::Min(PeakDeg - TurnedDeg, PeakDeg * (1.0 - SinceCm / SpanCm))) : 0.0;
+			if (!Tuning.bAhead || !bInBreak || !(SpanCm > 0.0))
+			{
+				return 0.0;
+			}
+			const double Left = FMath::Min(PeakDeg - TurnedDeg, PeakDeg * (1.0 - SinceCm / SpanCm));
+			// (With the bound on what is believed: no more than the reading stands at now, and what it
+			// may be off by before the break is taken for over. Without: as it was.)
+			return FMath::Max(0.0, Tuning.AheadMinRiseCm > 0.0 ? FMath::Min(Left, NowDeg + FMath::Max(0.0, Tuning.AheadEndDeg)) : Left);
 		}
 		double GetWay() const { return Way; }
 		double GetTurnDegPerCm() const { return TurnPerCm; }
 		bool   IsInBreak() const { return Tuning.bAhead && bInBreak; }
+		/** What the break reads as now (deg; 0 outside one). */
+		double GetBreakNowDeg() const { return IsInBreak() ? NowDeg : 0.0; }
 		/** A carried leg bears now; and how far the ground is taken higher
 		 *  under leg Index for it (cm). */
 		bool   IsBearing() const { return Tuning.bBearing && bBears; }
@@ -1004,11 +1029,22 @@ namespace RammsLevel
 		double PeakDeg = 0.0;
 		double TurnedDeg = 0.0;
 		double SinceCm = 0.0;
+		/** What the break reads as on the last tick it was read (deg). */
+		double NowDeg = 0.0;
+		/** A reading that has reached AheadStartDeg and is not yet believed
+		 *  (FClearTuning::AheadMinRiseCm): its largest, how far the plane has
+		 *  turned its way and how far the robot has travelled since. */
+		bool   bCandidate = false;
+		double CandPeakDeg = 0.0;
+		double CandTurnedDeg = 0.0;
+		double CandSinceCm = 0.0;
 		/** The standing legs' ends along x as of the last tick (cm). */
 		double							  StandMinX = 0.0;
 		double							  StandMaxX = 0.0;
 		bool							  bSpan = false;
 		FLegValues						  FoundCm;
+		/** How fast each leg's FOUND is forgotten (cm per cm travelled), as of when it last bore. */
+		FLegValues						  ForgetPerCm;
 		TArray<bool, TInlineAllocator<8>> Bearing;
 		bool							  bBears = false;
 	};

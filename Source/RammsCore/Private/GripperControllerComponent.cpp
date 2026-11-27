@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "GripperControllerComponent.h"
+#include "RammsRobotBaseComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "PhysicsEngine/ConstraintInstance.h"
 #include "GameFramework/Actor.h"
@@ -109,6 +110,22 @@ void UGripperControllerComponent::TickComponent(float DeltaTime, ELevelTick Tick
 
 	RefreshConstraintCache();
 
+	if (IsStoppedByRobot())
+	{
+		// The robot is stopped: the fingers keep the grip they have (their drives stay at the angles they were
+		// last told), and a move in hand ends there.
+		if (!bHeldByStop)
+		{
+			bHeldByStop = true;
+			Finger1Motor.TargetAngle = Finger1Motor.CurrentAngle;
+			Finger2Motor.TargetAngle = Finger2Motor.CurrentAngle;
+		}
+		UpdateGripperState();
+		HandleStateChange();
+		return;
+	}
+	bHeldByStop = false;
+
 	UpdateMotors(DeltaTime);
 	UpdateGripperState();
 	HandleStateChange();
@@ -125,8 +142,23 @@ void UGripperControllerComponent::TickComponent(float DeltaTime, ELevelTick Tick
 	}
 }
 
+bool UGripperControllerComponent::IsStoppedByRobot() const
+{
+	// (Sought until found: the robot base may be added to the actor, or the arm attached to its robot, after this.)
+	if (!StopBase.IsValid())
+	{
+		StopBase = URammsRobotBaseComponent::FindGoverningBase(this);
+	}
+	const URammsRobotBaseComponent* Base = StopBase.Get();
+	return Base && Base->IsStopActive();
+}
+
 void UGripperControllerComponent::Open()
 {
+	if (IsStoppedByRobot())
+	{
+		return;
+	}
 	SetFingerAngles(OpenAngle, OpenAngle);
 
 	if (CurrentState == EGripperState::Closed || CurrentState == EGripperState::Closing)
@@ -142,6 +174,10 @@ void UGripperControllerComponent::Open()
 
 void UGripperControllerComponent::Close()
 {
+	if (IsStoppedByRobot())
+	{
+		return;
+	}
 	SetFingerAngles(ClosedAngle, ClosedAngle);
 
 	if (CurrentState == EGripperState::Open || CurrentState == EGripperState::Opening)
@@ -184,6 +220,10 @@ void UGripperControllerComponent::SetGripperState(EGripperState NewState)
 
 void UGripperControllerComponent::SetFingerAngles(float Finger1Angle, float Finger2Angle)
 {
+	if (IsStoppedByRobot())
+	{
+		return;
+	}
 	Finger1Motor.TargetAngle = Finger1Angle;
 	Finger2Motor.TargetAngle = Finger2Angle;
 }

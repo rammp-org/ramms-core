@@ -502,7 +502,8 @@ public:
 	bool IsPowerRestorePending() const;
 
 	/** The wheels' stop brakes are closed: under either latch, and after a reset or a restore until a wheel is
-	 *  first driven. */
+	 *  first driven. False too where a stop could not brake a wheel whose row says it has a brake (the backend
+	 *  has none for it; the status names it). */
 	UFUNCTION(BlueprintPure, Category = "Robot|Stop")
 	bool AreStopBrakesClosed() const;
 
@@ -515,13 +516,17 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "Robot|Stop")
 	FOnRammsStopStateChanged OnStopStateChanged;
 
-	/** The robot base that governs Component: its own actor's, else the nearest up the actors that carry it as a
-	 *  child actor. (Plain C++.) */
+	/** The robot base that governs Component: its own actor's, else the nearest up the actors that carry it, as a
+	 *  child actor or attached (a robot's articulation is an actor of its own). (Plain C++.) */
 	static URammsRobotBaseComponent* FindGoverningBase(const UActorComponent* Component);
 
 	/** Why a stop cannot be left now (empty: it can): what a reset is refused for and a pending restore waits
 	 *  for. bForReset: also that there is no power. (Plain C++.) */
 	FString WhyStopCannotBeLeft(bool bForReset) const;
+
+	/** A reset or a restore refused before it reached this component (the control surface's: asked by a source
+	 *  that may not undo this stop): why, for the status line. (Plain C++.) */
+	void NoteStopRefusal(const FString& Why);
 
 private:
 	/** The backend for a write by a controller: null while a stop is latched, so that a mutator added later is
@@ -530,14 +535,19 @@ private:
 
 	/** The stops' state (the latches, the rest watch, what was last sent to the backend). */
 	TPimplPtr<RammsStop::FBaseState> StopState;
-	/** The value last told to each motor (PushCommand), the robot's sense: where an emergency stop holds a
-	 *  position actuator that has no profile. */
+	/** The value last told to each motor (PushCommand), the robot's sense; none for a motor let go since
+	 *  (ReleaseMotor). Under a stop: what the stop holds it at. */
 	TMap<FName, float> LastPushed;
 	/** The wheel brakes controllers have engaged (SetMotorBrake): their own requests, apart from the stop's. */
 	TSet<FName> ControllerBrakes;
 
 	void ApplyEmergencyStop();
 	void ApplyPowerLoss();
+	/** The books for a position motor a stop holds at Held (the robot's sense): its command, its profile, its
+	 *  offset's plane. No motor is told. */
+	void BookHeldCommand(FName MotorId, const FRammsMotorSpec& Spec, float Held);
+	/** A backend without stops of its own: a wheel's brake closed for the stop, or said to be missing. */
+	void CloseFallbackStopBrake(const FRammsMotorSpec& Spec);
 	void LeaveStopWarm();
 	void LeaveStopCold();
 	/** The tick while a latch is set: the rest watch, the stop sent again, a pending restore. */

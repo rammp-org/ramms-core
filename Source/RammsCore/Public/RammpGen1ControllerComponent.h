@@ -346,6 +346,13 @@ private:
 	// The base's simulation clock at the last tick (s; negative before the first, or with no clock)
 	double LastSimTime = -1.0;
 
+	/** The robot that carries these lifts is stopped (its emergency stop, a power loss): whether or not the lifts
+	 *  are routed through its robot base (bUseRobotBase). Driven directly, their constraints are not gated by the
+	 *  base, so this component holds them itself. */
+	bool IsStoppedByRobot() const;
+
+	mutable TWeakObjectPtr<URammsRobotBaseComponent> StopBase;
+
 	// Apply angular motor settings to constraint
 	void ApplyAngularMotorSettings(FAngularMotorConfig& Motor);
 

@@ -285,13 +285,23 @@ other:
 - **Emergency stop** (`TriggerEmergencyStop`, never refused): every drive command is
   ignored; the wheels' motors are switched off and their brakes closed at the e-stop
   value, with no bound for grip or pitching (they may lock and slide); every other
-  actuator is held under power exactly where its setpoint is; a curb crossing ends
-  where it is, the level assist freezes, a mode switch freezes. It latches until
+  actuator is held under power exactly where its setpoint is (one that was let go
+  since its last command, where it was parked); a curb crossing ends
+  where it is, the level assist freezes, a mode switch freezes. A motor whose
+  torque is limited as the stop latches (a crossing's cap on how hard a landing leg
+  presses) is held at its setpoint only as far as that limit lets it press where it
+  stands: the limit goes with the stop, and held at a setpoint the limit kept it
+  short of it would press for it with all it has. It latches until
   `ResetEmergencyStop`, which is refused, saying why, while there is no power, a
   motion input is off centre, or the robot has not been at rest.
 - **Simulated power loss** (`SimulatePowerLoss`): the wheels' brakes close the same
-  way, no motor gives any torque, every actuator is held by its own power-off brake,
-  and the controllers forget what they were doing. `RestorePower` is always
+  way and the wheels' motors give no torque; every other actuator is held by its own
+  power-off brake where its joint STANDS as the brake closes -- not where it was
+  commanded: a joint in the middle of a move, at its force limit or pressing on the
+  ground is not driven on to its command -- and the controllers forget what they
+  were doing. (In the simulator a brake with no torque figure, which does not slip,
+  is the actuator's own servo pinned there, deaf to its control: its force then
+  reads as the brake's holding force, not zero.) `RestorePower` is always
   accepted and completes by itself once the motion inputs are at centre and the
   robot is at rest. The controllers then start cold, as at spawn, and move nothing:
   the initial drive mode is selected but its stance is taken only when a drive mode
@@ -309,7 +319,10 @@ own hold taking a slope's pull, or the rider driving off), so a stopped robot do
 not roll away at any point.
 
 Any input source or remote tool fires them through the control surface's **Safety**
-group, which every robot with a robot base carries:
+group, which a robot with a robot base carries unless it is authored without
+(`URammsRobotControlSurfaceComponent::bExposeSafetyControls`; the two power controls
+alone with `bExposeSimulatedPowerLoss`: a panel that draws every action as a button
+puts "Simulate power loss" beside the emergency stop):
 
 | control | kind | |
 |---|---|---|
@@ -320,9 +333,18 @@ group, which every robot with a robot base carries:
 | `safety.state` | read | 0 running, 1 emergency stop, 2 power lost, 3 both |
 | `safety.status` | text | what is happening and what it waits for, with its severity |
 
+Either stop may be set by any source. A stop set by a person at the robot's own
+controls (keyboard, gamepad, touch) is undone only by a person: a reset or a
+restore asked by a remote tool, a script or autonomy is then refused, and the status
+says where to undo it. A stop set by anything else, or in code, anyone may undo.
+
 While a latch is set the surface refuses every other control, unless its contributor
 says it moves nothing of the robot (`IRammsControlContributor::AllowsControlWhileStopped`:
-cameras, the simulation's own controls, a curb controller's debug view). The console
+cameras, the simulation's own controls, a curb controller's debug view); so does the
+surface of an actor the robot carries that has no robot base of its own. What is
+driven past the robot base stops too: the Chaos gripper keeps its grip and ignores
+`Open` / `Close` from any caller, and lifts driven directly on their constraints
+(`URammpGen1ControllerComponent` with `bUseRobotBase` off) end their ramps where they are. The console
 has `Ramms.Stop.EStop`, `Ramms.Stop.Reset`, `Ramms.Stop.PowerLoss` and
 `Ramms.Stop.PowerRestore` for every robot in the world. No key or gamepad button is
 bound to them.
@@ -349,9 +371,18 @@ thread can move a stopped actuator. The robot base refuses every motor write whi
 latch is set and tells the robot's controllers (`IRammsStopParticipant`) so that
 their own state is in order afterwards. On a backend that cannot (Chaos) the base
 carries the stop out with the calls it has: the wheels' motors at nothing and their
-brakes closed, the servos left holding. There a wheel's brake is a lock with no
+brakes closed, the servos left holding at the commands they have (told nothing: a
+drive commanded where it reads would give up what it stands short of its command by
+at every power cycle). There a wheel's brake is a lock with no
 torque figure, a servo's drive is both its motor and its brake, and nothing is
-enforced at the physics rate. A robot without a robot base has no stop.
+enforced at the physics rate; a wheel whose row says it has a brake and the backend
+has none for it is free, and the stop status names it. A robot without a robot base has no stop.
+
+RAMMP Gen1 stopped in a curb crossing with its drive wheels up stands on its front omni
+wheels. Once the stop is left their hubs are held at rest until the lifts have the drive
+wheels down and carrying load: by the curb mode after a reset, and after a power restore
+under whichever mode the selector gives the robot (that mode's stick turns only the lifted
+drive wheels meanwhile). No crossing starts until then.
 
 Tests: `Ramms.Stop.*`, `Ramms.MuJoCo.Stop.*`, `Ramms.Drive.Plant.StopSetting` and
 its neighbours.

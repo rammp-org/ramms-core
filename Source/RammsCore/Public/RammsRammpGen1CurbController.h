@@ -575,6 +575,7 @@ private:
 	void DriveAt(float SpeedCmS, bool bDriveWheels, bool bFrontOmni, bool bApproach = false);
 	void HoldWheels(bool bFrontHubsToo = false); // the front omni wheels' hubs freewheel unless asked
 	void ReleaseWheels();
+	void HoldFrontHubs(bool bHold); // the powered front omni wheels' hubs alone: at rest, or freewheeling
 	void StowArm();				   // arm.stow, and the arm's rate axes gathered for HoldArm
 	void HoldArm();				   // those axes at rest under this controller's source: no operator input moves the arm
 	bool SwitchedToByHand() const; // activated by a switch from another mode, not as the initial mode
@@ -717,6 +718,9 @@ private:
 	bool					 bModeActive = false;
 	bool					 bStartPending = false;	 // asked to start; begins once the mode is active
 	bool					 bHoldUntilDown = false; // stopped with the drive wheels up: no hand-back until they are down
+	bool					 bStoppedWheelsUp = false; // the robot's last stop latched with the drive wheels up
+	double					 StoppedAtSimTime = -1.0;  // the backend's clock as that stop latched
+	bool					 bHubsUntilDown = false;   // power came back with them still up and another mode has the robot: the front hubs are held until they are down
 	bool					 bDriveWheelsUp = false; // lifted by this crossing, not yet touched down again
 	bool					 bHoldContact[2] = { false, false };
 	float					 HoldContactCm[2] = { 0.0f, 0.0f }; // each drive wheel's table height where it met the ground
