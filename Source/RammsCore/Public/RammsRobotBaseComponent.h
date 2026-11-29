@@ -470,7 +470,8 @@ public:
 
 	/** Reset the emergency stop. False, with the reason in OutRefusal (and on the status line), while there is no
 	 *  power, a motion input is off centre, or the robot has not come to rest; nothing changes then. True: reset
-	 *  (or there was none set). The wheels' brakes stay closed until the robot is driven. */
+	 *  (or there was none set). The wheels' brakes stay closed until the robot is driven. Asked as a script: an
+	 *  emergency stop set by a person at the robot's own controls is refused (reset it there; ResetEmergencyStopBy). */
 	UFUNCTION(BlueprintCallable, Category = "Robot|Stop")
 	bool ResetEmergencyStop(FString& OutRefusal);
 
@@ -479,9 +480,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Robot|Stop")
 	void SimulatePowerLoss();
 
-	/** Power back. Always accepted; it completes by itself on the first tick the motion inputs have been at centre
-	 *  and the robot is at rest (OutNote says what it waits for). The controllers then start cold, as at spawn,
-	 *  and move nothing; with the emergency stop also set the robot stays in it. */
+	/** Power back. Accepted (true) unless a person cut it at the robot's own controls (asked as a script: restore it
+	 *  there; RestorePowerBy); it completes by itself on the first tick the motion inputs have been at centre and the
+	 *  robot is at rest (OutNote says what it waits for). The controllers then start cold, as at spawn, and move
+	 *  nothing; with the emergency stop also set the robot stays in it. */
 	UFUNCTION(BlueprintCallable, Category = "Robot|Stop")
 	bool RestorePower(FString& OutNote);
 
@@ -528,6 +530,43 @@ public:
 	 *  that may not undo this stop): why, for the status line. (Plain C++.) */
 	void NoteStopRefusal(const FString& Why);
 
+	// --- who may undo a stop --------------------------------------------------------------------
+	//
+	// A stop set by a person at the robot's own controls (keyboard, gamepad, touch) is undone only by a person
+	// there: a reset or a restore asked by anything else -- a Blueprint, a script, a remote tool, autonomy -- is
+	// refused and says why. TriggerEmergencyStop, ResetEmergencyStop, SimulatePowerLoss and RestorePower are asked
+	// as a script. The console's Ramms.Stop.Reset and Ramms.Stop.PowerRestore are a developer's override.
+
+	/** The emergency stop, set by Source (the control surface's safety.estop passes its caller's). (Plain C++.) */
+	void TriggerEmergencyStopBy(ERammsControlSource Source);
+	/** A simulated power loss, cut by Source. (Plain C++.) */
+	void SimulatePowerLossBy(ERammsControlSource Source);
+	/** ResetEmergencyStop asked by Source: refused also when a person set the stop at the robot's own controls and
+	 *  Source is not one. (Plain C++.) */
+	bool ResetEmergencyStopBy(ERammsControlSource Source, FString& OutRefusal);
+	/** RestorePower asked by Source: refused when a person cut the power at the robot's own controls and Source is not
+	 *  one. (Plain C++.) */
+	bool RestorePowerBy(ERammsControlSource Source, FString& OutNote);
+	/** The developer's override (the console): whoever set the stop, it waits only for what any reset or restore waits
+	 *  for. (Plain C++.) */
+	bool ResetEmergencyStopOverride(FString& OutRefusal);
+	bool RestorePowerOverride(FString& OutNote);
+	/** The latch is set, and was set by a person at the robot's own controls. (Plain C++.) */
+	bool IsEmergencyStopSetByPerson() const;
+	bool IsPowerLossSetByPerson() const;
+
+	// --- the quiet time, for an input that does not pass the control surface --------------------
+
+	/** The clock a stop's quiet time (FRammsStopSettings::ResetQuietSeconds) runs on for an input that does not pass the
+	 *  control surface: the simulation's (GetSimulationTime; the world's where there is none), or a test's. (Plain C++.) */
+	double GetStopClockSeconds() const;
+	/** A test's clock for the quiet time (null: the simulation's). (Plain C++.) */
+	void SetStopClockForTesting(TFunction<double()> Clock);
+	/** For a controller whose own input does not pass the control surface (IRammsStopParticipant::IsStopClearBlocked):
+	 *  the quiet time has not yet passed since that input was last off centre, at LastOffCentreSeconds on
+	 *  GetStopClockSeconds' clock (LastOffCentreFrame, GFrameCounter then, for the log). (Plain C++.) */
+	bool IsWithinStopQuietTime(double LastOffCentreSeconds, uint64 LastOffCentreFrame) const;
+
 private:
 	/** The backend for a write by a controller: null while a stop is latched, so that a mutator added later is
 	 *  gated by construction. The stop's own code uses Backend_. */
@@ -553,6 +592,14 @@ private:
 	/** The tick while a latch is set: the rest watch, the stop sent again, a pending restore. */
 	void StepStop();
 	void SampleRest();
+	/** The clock the rest and hold watches go by: the poses', else the simulation's, else the world's. */
+	double StopWatchClock() const;
+	/** A latch has just been set: the hold watch starts over (its first sample now), the wheels it bears on are noted. */
+	void BeginHoldWatch();
+	/** One sample of the hold watch. */
+	void SampleHold(double Time);
+	/** After a stop, until the robot bears on the wheels it stopped on again: which of them bear nothing. */
+	void StepTipWatch(double Time);
 	/** What leaving a stop waits for, as it stands now. */
 	void FillLeaveConditions(RammsStop::FLeaveConditions& Out) const;
 	/** After a reset or restore the wheels' stop brakes stay closed until a wheel is driven: this lifts them. */

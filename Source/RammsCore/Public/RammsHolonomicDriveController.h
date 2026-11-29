@@ -7,6 +7,7 @@
 #include "RammsControlContributor.h"
 #include "RammsDriveMode.h"
 #include "RammsControlIds.h"
+#include "RammsDifferentialDriveController.h" // ERammsStopBound
 #include "RammsHolonomicDriveTypes.h"
 #include "RammsRobotStop.h"
 #include "Templates/PimplPtr.h"
@@ -264,6 +265,21 @@ private:
 	 *  URammsRobotBaseComponent::SetMotorBrake) once the robot came to rest
 	 *  under it; their speed loops are off while they are. */
 	TArray<FName> BrakedWheels;
+	/** The normal stop's bounds, read once as it begins (PlanarBrakingDecel; negative: none known), and its read-outs. */
+	bool			bStopBoundsRead = false;
+	double			StopLinearBound = -1.0;
+	bool			bStopBoundByPitch = false;
+	double			StopYawBound = -1.0;
+	double			LastStopDecel = 0.0;
+	double			LastStopYawDecel = 0.0;
+	ERammsStopBound LastStopBound = ERammsStopBound::None;
+	/** Read what the robot stands on, for a stop of Motion beginning now. */
+	void ReadStopBounds(URammsRobotBaseComponent& Base, const FRammsDriveMotion& Motion);
+	/** When the command, by any path (SetDriveCommand, the control surface), was last off centre: on the robot base's
+	 *  stop clock (-1: never), and the frame (IsStopClearBlocked). */
+	double LastOffCentreSeconds = -1.0;
+	uint64 LastOffCentreFrame = 0;
+	void   NoteCommand();
 	/** Latch HoldAngles at the wheels' angles now. */
 	void LatchHold(URammsRobotBaseComponent& Base);
 	/** Each wheel's speed loop asked back towards its HoldAngles entry, but

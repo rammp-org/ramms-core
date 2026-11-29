@@ -141,6 +141,19 @@ void URammsHolonomicDriveController::SetDriveCommand(FVector ForwardStrafeYaw)
 	Command.X = FMath::Clamp(ForwardStrafeYaw.X, -1.0, 1.0);
 	Command.Y = FMath::Clamp(ForwardStrafeYaw.Y, -1.0, 1.0);
 	Command.Z = FMath::Clamp(ForwardStrafeYaw.Z, -1.0, 1.0);
+	NoteCommand();
+}
+
+void URammsHolonomicDriveController::NoteCommand()
+{
+	if (!Command.IsNearlyZero(1e-3))
+	{
+		// (On the clock a stop's quiet time runs on: a reset waits that long after the command is let go, whichever
+		// way it reached this mode -- IsStopClearBlocked.)
+		const URammsRobotBaseComponent* Base = EnsureBase();
+		LastOffCentreSeconds = Base ? Base->GetStopClockSeconds() : FPlatformTime::Seconds();
+		LastOffCentreFrame = GFrameCounter;
+	}
 }
 
 TArray<float> URammsHolonomicDriveController::SolveWheelRates() const
@@ -547,16 +560,19 @@ bool URammsHolonomicDriveController::ApplyControl(FName Id, float Value)
 	if (Id == RammsControlIds::Drive::Forward())
 	{
 		Command.X = FMath::Clamp(Value, -1.0f, 1.0f);
+		NoteCommand();
 		return true;
 	}
 	if (Id == RammsControlIds::Drive::Strafe())
 	{
 		Command.Y = FMath::Clamp(Value, -1.0f, 1.0f);
+		NoteCommand();
 		return true;
 	}
 	if (Id == RammsControlIds::Drive::Turn())
 	{
 		Command.Z = FMath::Clamp(Value, -1.0f, 1.0f);
+		NoteCommand();
 		return true;
 	}
 	return false;
@@ -676,6 +692,13 @@ bool URammsHolonomicDriveController::IsStopClearBlocked(FString& OutWhy) const
 	if (bDriveModeActive && !Command.IsNearlyZero(1e-3))
 	{
 		OutWhy = TEXT("the drive command");
+		return true;
+	}
+	// Let go within the quiet time, as the control surface judges its own inputs: on SetDriveCommand too.
+	const URammsRobotBaseComponent* Base = EnsureBase();
+	if (bDriveModeActive && Base && LastOffCentreSeconds >= 0.0 && Base->IsWithinStopQuietTime(LastOffCentreSeconds, LastOffCentreFrame))
+	{
+		OutWhy = TEXT("the drive command (just let go)");
 		return true;
 	}
 	return false;

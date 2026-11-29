@@ -403,12 +403,8 @@ private:
 	bool IsRefusedByStop(FName Id) const;
 	/** Whether a source is a person at the robot's own controls (keyboard, gamepad, touch). */
 	static bool IsPerson(ERammsControlSource Source);
-	/** Each stop as it was last set through this surface by a person: only a person undoes it (a reset or a
-	 *  restore asked by a remote tool, a script or autonomy is then refused, and says so). A stop set by
-	 *  anything else, or by code, anyone may undo. */
-	bool bEStopSetByPerson = false;
-	bool bPowerLossSetByPerson = false;
-	/** One of the Safety group's actions. */
+	/** One of the Safety group's actions. A stop set through it by a person is a person's to undo: the robot base
+	 *  keeps who set it (URammsRobotBaseComponent::TriggerEmergencyStopBy, ResetEmergencyStopBy). */
 	bool TriggerSafety(FName Id, ERammsControlSource Source);
 	/** The last off-centre motion command a latched stop refused (AreMotionInputsQuiet). */
 	struct FRefusedMotion

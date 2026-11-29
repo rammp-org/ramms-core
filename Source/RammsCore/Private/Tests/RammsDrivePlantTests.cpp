@@ -2722,9 +2722,11 @@ bool FRammsStopDrivePowerLoss::RunTest(const FString& Parameters)
 			FirstSecondTorque = FMath::Max(FirstSecondTorque, Watch.MostTorque);
 		}
 	}
-	// (This input reaches the drive directly, not through the control surface: there is no quiet time to wait
-	// out, only the stick at centre and the robot at rest, which it has been.)
-	TestTrue(*FString::Printf(TEXT("power came back by itself %.2f s after the stick was let go"), RestoredAt * 0.0625), RestoredAt >= 0 && RestoredAt <= 2);
+	// (This input reaches the drive directly, not through the control surface: its quiet time is waited out all the
+	// same -- the stick at centre for FRammsStopSettings::ResetQuietSeconds -- and the robot is at rest, which it has
+	// been.)
+	TestTrue(*FString::Printf(TEXT("power came back by itself %.2f s after the stick was let go, its quiet time waited out"), RestoredAt * 0.0625),
+		RestoredAt >= 0 && (RestoredAt + 1) * 0.0625 >= Rig.Base->StopSettings.ResetQuietSeconds - 1e-6 && RestoredAt <= 7);
 	TestTrue(*FString::Printf(TEXT("the drive's first second is the spawn's: braked, no torque (%.2f N.m)"), FirstSecondTorque), FirstSecondTorque == 0.0 && Rig.Drive->IsParkingBrakeEngaged());
 	Rig.Run(30.0, 0.0625, FVector2D::ZeroVector);
 	TestTrue(*FString::Printf(TEXT("and it stays put (%.3f cm in all)"), FVector2D::Distance(PlaceOf(Rig), Rest) * 100.0), FVector2D::Distance(PlaceOf(Rig), Rest) < 0.01);

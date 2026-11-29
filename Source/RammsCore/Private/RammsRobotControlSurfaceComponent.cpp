@@ -1107,48 +1107,34 @@ bool URammsRobotControlSurfaceComponent::TriggerSafety(FName Id, ERammsControlSo
 	if (Id == RammsStop::EStopControlId())
 	{
 		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': emergency stop (source %d)."), *GetNameSafe(GetOwner()), static_cast<int32>(Source));
-		// (Set, or set again, by a person: a person's from here.)
-		bEStopSetByPerson = IsPerson(Source) || (bEStopSetByPerson && Base->IsEmergencyStopped());
-		Base->TriggerEmergencyStop();
+		// (Set by a person, a person's to undo: the robot base keeps who set it, for every path to it.)
+		Base->TriggerEmergencyStopBy(Source);
 		return true;
 	}
 	if (Id == RammsStop::PowerLossControlId())
 	{
 		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': simulated power loss (source %d)."), *GetNameSafe(GetOwner()), static_cast<int32>(Source));
-		bPowerLossSetByPerson = IsPerson(Source) || (bPowerLossSetByPerson && Base->IsPowerLost());
-		Base->SimulatePowerLoss();
+		Base->SimulatePowerLossBy(Source);
 		return true;
 	}
 	if (!MayDrive(Id, Source))
 	{
 		return false;
 	}
-	// A stop a person set at the robot's own controls is a person's to undo: no hold stands on these controls
-	// for MayDrive to weigh, and by priority a remote tool or autonomy outranks the person who stopped the robot.
-	{
-		const bool bReset = Id == RammsStop::ResetControlId();
-		const bool bRestore = Id == RammsStop::PowerRestoreControlId();
-		const bool bPersons = (bReset && bEStopSetByPerson && Base->IsEmergencyStopped()) || (bRestore && bPowerLossSetByPerson && Base->IsPowerLost());
-		if (bPersons && !IsPerson(Source))
-		{
-			const FString Why = bReset ? TEXT("Not reset: the emergency stop was set at the robot's own controls; reset it there.")
-									   : TEXT("Power not restored: it was cut at the robot's own controls; restore it there.");
-			Base->NoteStopRefusal(Why);
-			UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': %s (source %d)"), *GetNameSafe(GetOwner()), *Why, static_cast<int32>(Source));
-			return false;
-		}
-	}
+	// A stop a person set at the robot's own controls is a person's to undo (the robot base refuses anyone else,
+	// whatever path asks): no hold stands on these controls for MayDrive to weigh, and by priority a remote tool
+	// or autonomy outranks the person who stopped the robot.
 	FString Words;
 	if (Id == RammsStop::ResetControlId())
 	{
-		const bool bReset = Base->ResetEmergencyStop(Words);
+		const bool bReset = Base->ResetEmergencyStopBy(Source, Words);
 		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': emergency stop reset asked (source %d): %s"), *GetNameSafe(GetOwner()), static_cast<int32>(Source),
 			bReset ? TEXT("reset") : *Words);
 		return bReset;
 	}
 	if (Id == RammsStop::PowerRestoreControlId())
 	{
-		const bool bAccepted = Base->RestorePower(Words);
+		const bool bAccepted = Base->RestorePowerBy(Source, Words);
 		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': power restore asked (source %d): %s"), *GetNameSafe(GetOwner()), static_cast<int32>(Source), *Words);
 		return bAccepted;
 	}
@@ -1229,7 +1215,6 @@ void URammsRobotControlSurfaceComponent::OnRobotStopCleared()
 {
 	EnsureBuilt();
 	RefusedMotion = FRefusedMotion();
-	bEStopSetByPerson = bPowerLossSetByPerson = false;
 	// A binding still held waits for its centre before it drives again.
 	TArray<FName> Ids;
 	for (const FRammsControlAxis& Axis : Surface.Axes)

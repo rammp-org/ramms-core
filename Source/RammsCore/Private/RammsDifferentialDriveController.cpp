@@ -512,6 +512,14 @@ void URammsDifferentialDriveController::TickComponent(float DeltaTime, ELevelTic
 void URammsDifferentialDriveController::ApplyDriveInputInternal(FVector2D Input, const TCHAR* SourceLabel)
 {
 	DriveInput = Input;
+	if (!URammsDifferentialDriveLibrary::ApplyDeadZone2D(Input, InputDeadZone).IsNearlyZero())
+	{
+		// (On the clock a stop's quiet time runs on: a reset waits that long after the stick is let go, whichever way
+		// it reached this drive.)
+		const URammsRobotBaseComponent* Governing = BaseComponent ? BaseComponent : URammsRobotBaseComponent::FindGoverningBase(this);
+		LastOffCentreSeconds = Governing ? Governing->GetStopClockSeconds() : FPlatformTime::Seconds();
+		LastOffCentreFrame = GFrameCounter;
+	}
 
 	if (bEnableDebugLogging)
 	{
@@ -2311,9 +2319,21 @@ void URammsDifferentialDriveController::OnRobotStopCleared()
 
 bool URammsDifferentialDriveController::IsStopClearBlocked(FString& OutWhy) const
 {
-	if (bDriveModeActive && IsOperatorCommanding())
+	if (!bDriveModeActive)
+	{
+		return false;
+	}
+	if (IsOperatorCommanding())
 	{
 		OutWhy = TEXT("the drive input");
+		return true;
+	}
+	// Let go within the quiet time: as the control surface's own inputs are judged, so is this one on every path that
+	// reaches it without passing the surface (the pawn's SetDriveInput, a script's SetExternalDriveInput).
+	const URammsRobotBaseComponent* Governing = BaseComponent ? BaseComponent : URammsRobotBaseComponent::FindGoverningBase(this);
+	if (Governing && LastOffCentreSeconds >= 0.0 && Governing->IsWithinStopQuietTime(LastOffCentreSeconds, LastOffCentreFrame))
+	{
+		OutWhy = TEXT("the drive input (just let go)");
 		return true;
 	}
 	return false;

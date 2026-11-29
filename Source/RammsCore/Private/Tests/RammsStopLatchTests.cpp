@@ -416,4 +416,133 @@ bool FRammsStopStatusWords::RunTest(const FString& Parameters)
 	return true;
 }
 
+// Catches: a hold watch that takes braking from speed, or a robot rocking back on its springs after a stop, for a slide;
+// one that misses a slide that keeps its speed or gains; a joint's run-on to its setpoint or its trembling taken for one
+// giving way; a joint that falls (fast, or slowly) not said, or no longer said once it has stopped falling.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopHoldWatch, "Ramms.Stop.Latch.HoldWatch", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopHoldWatch::RunTest(const FString& Parameters)
+{
+	using namespace RammsStopLatchTests;
+	const double Dt = 1.0 / 30.0;
+	const float	 NoJoints[1] = { 0.0f };
+	{
+		// Braked from 100 cm/s at 400 cm/s^2: never a slide; said to brake from the first frames.
+		FHoldWatch W;
+		double	   X = 0.0, V = 100.0;
+		bool	   bEver = false, bBrakingEarly = true;
+		for (int32 k = 0; k <= 90; ++k)
+		{
+			W.Sample(k * Dt, FVector(X, 0.0, 0.0), NoJoints);
+			bEver |= W.bSliding;
+			if (k >= 3 && V > 0.0)
+			{
+				bBrakingEarly &= W.bSlowing;
+			}
+			X += V * Dt;
+			V = FMath::Max(0.0, V - 400.0 * Dt);
+		}
+		TestFalse(TEXT("braking from speed is not a slide"), bEver);
+		TestTrue(TEXT("...and it is said to brake from its first frames, while it slows"), bBrakingEarly);
+	}
+	{
+		// At rest, then rocking back 4 cm over 0.35 s (Gen1 on its sprung translators), then at rest: never a slide.
+		FHoldWatch W;
+		bool	   bEver = false;
+		for (int32 k = 0; k <= 90; ++k)
+		{
+			const double T = k * Dt;
+			const double U = FMath::Clamp((T - 0.6) / 0.35, 0.0, 1.0);
+			W.Sample(T, FVector(-2.0 * (1.0 - FMath::Cos(PI * U)), 0.0, 0.0), NoJoints);
+			bEver |= W.bSliding;
+		}
+		TestFalse(TEXT("rocking back after the stop is not a slide"), bEver);
+	}
+	{
+		// At rest on an 8 deg slope, then sliding down it at a steady 10 cm/s from 1 s: said, and within a second.
+		FHoldWatch W;
+		double	   SaidAt = -1.0;
+		for (int32 k = 0; k <= 90; ++k)
+		{
+			const double T = k * Dt;
+			const double Slid = 10.0 * FMath::Max(0.0, T - 1.0);
+			W.Sample(T, FVector(Slid * 0.990, 0.0, -Slid * 0.139), NoJoints);
+			if (W.bSliding && SaidAt < 0.0)
+			{
+				SaidAt = T;
+			}
+		}
+		TestTrue(*FString::Printf(TEXT("a steady slide is said, within a second of it starting (at %.2f s)"), SaidAt), SaidAt > 1.0 && SaidAt <= 2.0);
+		TestFalse(TEXT("...steady: not gaining speed"), W.bGaining);
+	}
+	{
+		// At rest, then moving 10 cm/s across level ground, neither onward (it stood) nor downhill: the robot pushed, or
+		// its springs settling -- not its brakes failing.
+		FHoldWatch W;
+		bool	   bEver = false;
+		for (int32 k = 0; k <= 90; ++k)
+		{
+			const double T = k * Dt;
+			W.Sample(T, FVector(10.0 * FMath::Max(0.0, T - 1.0), 0.0, 0.0), NoJoints);
+			bEver |= W.bSliding;
+		}
+		TestFalse(TEXT("moving across level ground, neither onward nor downhill, is not a slide"), bEver);
+	}
+	{
+		// Stopped heading down 12 deg, coming back up 7.6 cm at up to 14 cm/s as its rear wheels come down (Gen1): never
+		// a slide.
+		FHoldWatch W;
+		bool	   bEver = false;
+		double	   X = 0.0, V = 120.0;
+		for (int32 k = 0; k <= 90; ++k)
+		{
+			const double T = k * Dt;
+			const double Back = 7.6 * 0.5 * (1.0 - FMath::Cos(PI * FMath::Clamp((T - 1.0) / 0.8, 0.0, 1.0)));
+			W.Sample(T, FVector((X - Back) * 0.978, 0.0, -(X - Back) * 0.208), NoJoints);
+			bEver |= W.bSliding;
+			X += V * Dt;
+			V = FMath::Max(0.0, V - 300.0 * Dt);
+		}
+		TestFalse(TEXT("coming back up the slope after a stop heading down it is not a slide"), bEver);
+	}
+	{
+		// Joints: one runs on 0.05 to its setpoint in the first 0.1 s, one trembles 0.005 about where it stands, one
+		// moving at 13 a second as the stop latches runs on 0.96 (a translator, frame-locked: held where it cannot slip,
+		// so not judged); all held. One falls at 1 rad/s from 0.6 s until it meets its end stop at 1.6 s; one drifts at
+		// 0.15 rad/s; one falls at 2 rad/s from the latch.
+		FHoldWatch W;
+		const bool Judged[6] = { true, true, true, true, false, true };
+		W.SetJudged(Judged);
+		double EarlyAt = -1.0;
+		bool   bHeldGave = false;
+		double FellAt = -1.0, DriftAt = -1.0;
+		for (int32 k = 0; k <= 150; ++k)
+		{
+			const double T = k * Dt;
+			const float	 Values[6] = { static_cast<float>(0.05 * FMath::Min(1.0, T / 0.1)), static_cast<float>((k & 1) ? 0.005 : -0.005),
+				 static_cast<float>(FMath::Clamp(T - 0.6, 0.0, 1.0)), static_cast<float>(0.15 * T), static_cast<float>(FMath::Min(0.96, 13.0 * T)),
+				 static_cast<float>(FMath::Min(1.5, 2.0 * T)) };
+			W.Sample(T, FVector::ZeroVector, Values);
+			if (W.GaveWay[5] && EarlyAt < 0.0)
+			{
+				EarlyAt = T;
+			}
+			bHeldGave |= W.GaveWay[0] || W.GaveWay[1] || W.GaveWay[4];
+			if (W.GaveWay[2] && FellAt < 0.0)
+			{
+				FellAt = T;
+			}
+			if (W.GaveWay[3] && DriftAt < 0.0)
+			{
+				DriftAt = T;
+			}
+		}
+		TestFalse(TEXT("a joint's run-on (to its setpoint, or from speed), or its trembling, is holding"), bHeldGave);
+		TestTrue(*FString::Printf(TEXT("a joint falling is said within 0.3 s of it starting to fall (at %.2f s)"), FellAt), FellAt > 0.6 && FellAt <= 0.9);
+		TestTrue(TEXT("...and still said once it has met its end stop"), W.GaveWay[2] && W.FromLatch[2] > 0.99f);
+		TestTrue(*FString::Printf(TEXT("a slow drift is said once it has gone a quarter (at %.2f s)"), DriftAt), DriftAt > 0.3 && DriftAt <= 2.5);
+		TestTrue(*FString::Printf(TEXT("a joint falling from the latch is said within a fifth of a second (at %.2f s)"), EarlyAt), EarlyAt > 0.0 && EarlyAt <= 0.2);
+	}
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

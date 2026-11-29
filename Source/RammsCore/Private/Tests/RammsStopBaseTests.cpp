@@ -30,6 +30,8 @@
 #include "RammsControlContributor.h"
 #include "RammsCurbNegotiationController.h"
 #include "RammsDifferentialDriveController.h"
+#include "RammsHolonomicDriveController.h"
+#include "HAL/IConsoleManager.h"
 #include "RammsRammpGen1CurbController.h"
 #include "RammsRobotCameraComponent.h"
 
@@ -73,6 +75,9 @@ namespace RammsStopBaseTests
 		bool bResumeKnown = true;
 		/** The right wheel has no brake the backend can close (its row still says it has one). */
 		bool				   bNoBrakeOnRight = false;
+		/** What the robot stands on, where the backend says (GetGroundSupport): each wheel's load (N), a 100 kg robot. */
+		bool				   bGround = false;
+		TMap<FName, float>	   Bear;
 		const FRammsMotorStop* Find(FName MotorId) const
 		{
 			return LastStop.Motors.FindByPredicate([MotorId](const FRammsMotorStop& E) { return E.MotorId == MotorId; });
@@ -199,6 +204,22 @@ namespace RammsStopBaseTests
 				{
 					(*OutHeldAt)[i] = *Told;
 				}
+			}
+			return true;
+		}
+		virtual bool GetGroundSupport(TConstArrayView<FName> WheelMotors, float, FRammsGroundSupport& Out) const override
+		{
+			if (!R->bGround)
+			{
+				return false;
+			}
+			Out = FRammsGroundSupport();
+			Out.MassKg = 100.0f;
+			for (const FName& Wheel : WheelMotors)
+			{
+				FRammsWheelGround& G = Out.Wheels.AddDefaulted_GetRef();
+				G.NormalForceN = R->Bear.FindRef(Wheel);
+				G.bBearing = G.NormalForceN > 0.0f;
 			}
 			return true;
 		}
@@ -1466,6 +1487,235 @@ bool FRammsStopDirectDrives::RunTest(const FString& Parameters)
 	TestEqual(TEXT("stopped: a target is not taken"), Lifts->GetAngularMotors()[0].TargetAngle, Where);
 	Lifts->TickComponent(0.5f, LEVELTICK_All, nullptr);
 	TestEqual(TEXT("stopped: its tick ramps nothing"), Lifts->GetAngularMotors()[0].CurrentAngle, Where);
+	return true;
+}
+
+// --- who may undo a stop; the quiet time on every input path; a status that says what does not hold --------------
+
+// Catches: a reset asked by a Blueprint or a script (ResetEmergencyStop) undoing an emergency stop a person set at the
+// robot's own controls, a restore likewise, the person's mark lost when the stop is fired again by anything else, and
+// the console's reset not being the developer's override it says it is.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopBasePersonsStop, "Ramms.Stop.Base.APersonsStopIsUndoneOnlyByAPerson", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopBasePersonsStop::RunTest(const FString& Parameters)
+{
+	using namespace RammsStopBaseTests;
+	FStopRig Rig;
+	if (!Rig.IsReady())
+	{
+		AddError(TEXT("the rig did not come up"));
+		return false;
+	}
+	URammsRobotBaseComponent& B = *Rig.Base;
+	FString					  Why;
+	B.TriggerEmergencyStopBy(ERammsControlSource::Gamepad);
+	Rig.Run(1.0);
+	TestTrue(TEXT("set at the robot's own controls: so marked"), B.IsEmergencyStopSetByPerson());
+	TestFalse(TEXT("the Blueprint reset (asked as a script) does not undo it"), B.ResetEmergencyStop(Why));
+	TestTrue(*FString::Printf(TEXT("...and says where to reset it (%s)"), *Why), Why.Contains(TEXT("robot's own controls")) && B.IsEmergencyStopped());
+	ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
+	TestTrue(TEXT("...on the status line too"), B.GetStopStatus(Severity).Contains(TEXT("robot's own controls")));
+	for (const ERammsControlSource Source : { ERammsControlSource::Script, ERammsControlSource::Remote, ERammsControlSource::Autonomy })
+	{
+		TestFalse(TEXT("nor any source but a person"), B.ResetEmergencyStopBy(Source, Why));
+	}
+	TestTrue(TEXT("a person resets it"), B.ResetEmergencyStopBy(ERammsControlSource::Touch, Why) && !B.IsStopActive());
+	// Set by a person, fired again by a script: still the person's.
+	B.TriggerEmergencyStopBy(ERammsControlSource::Keyboard);
+	B.TriggerEmergencyStop();
+	Rig.Run(1.0);
+	TestFalse(TEXT("fired again by a script, still a person's to undo"), B.ResetEmergencyStop(Why));
+	// The console: a developer's override, whoever set it.
+	IConsoleManager::Get().ProcessUserConsoleInput(TEXT("Ramms.Stop.Reset"), *GLog, Rig.World);
+	TestFalse(TEXT("the console's Ramms.Stop.Reset resets it"), B.IsStopActive());
+	// A script's own stop: a script may undo it.
+	B.TriggerEmergencyStop();
+	Rig.Run(1.0);
+	TestTrue(TEXT("a stop a script set, a script resets"), B.ResetEmergencyStop(Why) && !B.IsStopActive());
+	// A power loss cut by a person: restored only by a person, or by the console.
+	B.SimulatePowerLossBy(ERammsControlSource::Touch);
+	Rig.Run(1.0);
+	FString Note;
+	TestFalse(TEXT("the Blueprint restore does not bring back power a person cut"), B.RestorePower(Note));
+	Rig.Run(1.0);
+	TestTrue(*FString::Printf(TEXT("...power still off, and it says why (%s)"), *Note), B.IsPowerLost() && !B.IsPowerRestorePending() && Note.Contains(TEXT("robot's own controls")));
+	TestTrue(TEXT("a person restores it"), B.RestorePowerBy(ERammsControlSource::Touch, Note));
+	Rig.Run(1.0);
+	TestFalse(TEXT("...and it comes back"), B.IsPowerLost());
+	B.SimulatePowerLossBy(ERammsControlSource::Gamepad);
+	Rig.Run(1.0);
+	IConsoleManager::Get().ProcessUserConsoleInput(TEXT("Ramms.Stop.PowerRestore"), *GLog, Rig.World);
+	Rig.Run(1.0);
+	TestFalse(TEXT("the console's Ramms.Stop.PowerRestore brings it back"), B.IsPowerLost());
+	return true;
+}
+
+// Catches: the quiet time a reset waits for after the stick is let go applying to the control surface's own inputs
+// only -- the pawn's SetDriveInput, a script's SetExternalDriveInput or the holonomic mode's SetDriveCommand let go an
+// instant before a reset let it through.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopBaseQuietEveryPath, "Ramms.Stop.Base.TheQuietTimeCountsEveryInputPath", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopBaseQuietEveryPath::RunTest(const FString& Parameters)
+{
+	using namespace RammsStopBaseTests;
+	for (int32 Path = 0; Path < 3; ++Path)
+	{
+		FStopRig Rig;
+		if (!Rig.IsReady())
+		{
+			AddError(TEXT("the rig did not come up"));
+			return false;
+		}
+		double Clock = 500.0;
+		Rig.Base->SetStopClockForTesting([&Clock]() { return Clock; });
+		URammsDifferentialDriveController* Diff = nullptr;
+		URammsHolonomicDriveController*	   Holo = nullptr;
+		if (Path < 2)
+		{
+			Diff = NewObject<URammsDifferentialDriveController>(Rig.Actor, TEXT("Diff"));
+			Diff->LeftMotorId = WheelL;
+			Diff->RightMotorId = WheelR;
+			Diff->RegisterComponent();
+		}
+		else
+		{
+			Holo = NewObject<URammsHolonomicDriveController>(Rig.Actor, TEXT("Holo"));
+			Holo->RegisterComponent();
+		}
+		const TCHAR* Name = Path == 0 ? TEXT("SetDriveInput") : (Path == 1 ? TEXT("SetExternalDriveInput") : TEXT("SetDriveCommand"));
+		const auto	 Push = [&](float Forward) {
+			  if (Path == 0)
+			  {
+				  Diff->SetDriveInput(FVector2D(0.0, Forward));
+			  }
+			  else if (Path == 1)
+			  {
+				  Diff->SetExternalDriveInput(FVector2D(0.0, Forward));
+			  }
+			  else
+			  {
+				  Holo->SetDriveCommand(FVector(Forward, 0.0, 0.0));
+			  }
+		};
+		Push(0.8f);
+		Rig.Base->TriggerEmergencyStop();
+		Rig.Run(1.0);
+		Clock += 1.0;
+		Push(0.8f); // held on through the stop
+		FString Why;
+		TestFalse(*FString::Printf(TEXT("%s held: the reset is refused"), Name), Rig.Reset(&Why));
+		Push(0.0f);
+		TestFalse(*FString::Printf(TEXT("%s let go this instant: refused (%s)"), Name, *Why), Rig.Reset(&Why));
+		TestTrue(*FString::Printf(TEXT("...saying the input was just let go (%s)"), *Why), Why.Contains(TEXT("just let go")));
+		Clock += 0.2;
+		TestFalse(*FString::Printf(TEXT("%s let go 0.2 s ago: still refused"), Name), Rig.Reset(&Why));
+		Clock += 0.15;
+		TestTrue(*FString::Printf(TEXT("%s let go 0.35 s ago: reset (%s)"), Name, *Why), Rig.Reset(&Why));
+	}
+	return true;
+}
+
+// Catches: a status that says "brakes closed" or "braking" while a joint without a brake (or one too weak) gives way, or
+// the robot slides on its brakes gaining speed; one that says a wheel is not holding only after five seconds; a reset's
+// refusal said in place of "not holding"; a robot that rests tipped off the wheels it stood on said to be held.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopBaseTruthfulStatus, "Ramms.Stop.Base.TheStatusSaysWhatDoesNotHold", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopBaseTruthfulStatus::RunTest(const FString& Parameters)
+{
+	using namespace RammsStopBaseTests;
+	ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
+	{
+		// A power loss: the joint authored without a power-off brake falls.
+		FStopRig Rig;
+		if (!Rig.IsReady())
+		{
+			AddError(TEXT("the rig did not come up"));
+			return false;
+		}
+		Rig.Run(0.3);
+		Rig.Base->SimulatePowerLoss();
+		FString Status = Rig.Base->GetStopStatus(Severity);
+		TestTrue(*FString::Printf(TEXT("power lost: the joint with no power-off brake is named at once (%s)"), *Status), Status.Contains(TEXT("NO BRAKE on stop_loose")) && !Status.Contains(TEXT("brakes closed")));
+		for (int32 k = 0; k < 7; ++k)
+		{
+			Rig.R->Value.Add(Loose, Rig.R->Value.FindRef(Loose) + 0.1f); // falling at 1 rad/s
+			Rig.Run(0.1);
+		}
+		Status = Rig.Base->GetStopStatus(Severity);
+		TestTrue(*FString::Printf(TEXT("...and once it moves on past a run-on, that it does not hold, within 0.7 s (%s)"), *Status), Status.Contains(TEXT("NOT HOLDING")) && Status.Contains(TEXT("stop_loose moved 0.70")));
+		// Fallen to its end stop it moves no more: still said.
+		Rig.Run(1.0);
+		Status = Rig.Base->GetStopStatus(Severity);
+		TestTrue(*FString::Printf(TEXT("...and still said once it has stopped falling (%s)"), *Status), Status.Contains(TEXT("stop_loose moved 0.70")));
+		TestFalse(TEXT("...a joint that held is not named"), Status.Contains(TEXT("stop_hinge moved")));
+	}
+	{
+		// An emergency stop at rest, then sliding on the brakes, gaining speed (too weak a brake on a slope).
+		FStopRig Rig;
+		Rig.Base->TriggerEmergencyStop();
+		Rig.Run(1.0);
+		FString Status = Rig.Base->GetStopStatus(Severity);
+		TestTrue(*FString::Printf(TEXT("at rest, everything held: stopped and held (%s)"), *Status), Status.Contains(TEXT("stopped and held")));
+		bool bSaidBraking = false;
+		// (Down a slope: as it slides, its height falls by a seventh of its run.)
+		const auto Slide = [&Rig](double Cm) {
+			Rig.R->WheelPlace.X += Cm;
+			Rig.R->WheelPlace.Z -= 0.14 * Cm;
+		};
+		for (int32 k = 0; k < 4; ++k)
+		{
+			Slide(0.1 * (k + 1)); // from rest: 1, 2, 3, 4 cm/s
+			Rig.Run(0.1);
+			bSaidBraking |= Rig.Base->GetStopStatus(Severity).Contains(TEXT("braking"));
+		}
+		TestFalse(TEXT("speeding up from rest: never said to be braking"), bSaidBraking);
+		double SaidAt = -1.0;
+		for (int32 k = 4; k < 20 && SaidAt < 0.0; ++k)
+		{
+			Slide(0.1 * (k + 1));
+			Rig.Run(0.1);
+			if (Rig.Base->GetStopStatus(Severity).Contains(TEXT("NOT HOLDING: sliding")))
+			{
+				SaidAt = 0.1 * (k + 1);
+			}
+		}
+		Status = Rig.Base->GetStopStatus(Severity);
+		TestTrue(*FString::Printf(TEXT("sliding and gaining speed: said within a second of the slide starting (%.1f s: %s)"), SaidAt, *Status), SaidAt > 0.0 && SaidAt <= 1.0 && Status.Contains(TEXT("gaining speed")));
+		FString Why;
+		Slide(2.0);
+		Rig.Run(0.1);
+		TestFalse(TEXT("a reset while it slides is refused"), Rig.Reset(&Why));
+		Status = Rig.Base->GetStopStatus(Severity);
+		TestTrue(*FString::Printf(TEXT("...and the refusal is said beside the slide, not in its place (%s)"), *Status), Status.Contains(TEXT("NOT HOLDING")) && Status.Contains(TEXT("Not reset")));
+		// Braking down again: braking.
+		for (int32 k = 0; k < 6; ++k)
+		{
+			Slide(1.5 - 0.25 * k); // 15 cm/s down to 2.5: braking at 125 cm/s^2
+			Rig.Run(0.1);
+		}
+		Status = Rig.Base->GetStopStatus(Severity);
+		TestTrue(*FString::Printf(TEXT("slowing: braking, and not said to slide (%s)"), *Status), Status.Contains(TEXT("braking")) && !Status.Contains(TEXT("sliding")));
+	}
+	{
+		// A wheel that bore the robot as it stopped bears nothing once it is at rest: it rests tipped.
+		FStopRig Rig;
+		Rig.R->bGround = true;
+		Rig.R->Bear = { { WheelL, 400.0f }, { WheelR, 400.0f } };
+		Rig.Base->TriggerEmergencyStop();
+		Rig.Run(0.6);
+		Rig.R->Bear.Add(WheelR, 0.0f);
+		Rig.Run(0.3);
+		FString Status = Rig.Base->GetStopStatus(Severity);
+		TestFalse(*FString::Printf(TEXT("a wheel off the ground for a moment is not said (%s)"), *Status), Status.Contains(TEXT("tipped")));
+		Rig.Run(0.4);
+		Status = Rig.Base->GetStopStatus(Severity);
+		TestTrue(*FString::Printf(TEXT("off for half a second at rest: it rests tipped off it (%s)"), *Status), Status.Contains(TEXT("tipped off stop_wheel_r")));
+		TestTrue(TEXT("reset"), Rig.Reset());
+		Rig.Run(0.2);
+		Status = Rig.Base->GetStopStatus(Severity);
+		TestTrue(*FString::Printf(TEXT("...and after the reset, still said while it is so (%s)"), *Status), Status.Contains(TEXT("tipped off stop_wheel_r")) && Severity == ERammsControlTextSeverity::Attention);
+		Rig.R->Bear.Add(WheelR, 400.0f);
+		Rig.Run(0.2);
+		Status = Rig.Base->GetStopStatus(Severity);
+		TestFalse(*FString::Printf(TEXT("back on it: no more (%s)"), *Status), Status.Contains(TEXT("tipped")));
+	}
 	return true;
 }
 

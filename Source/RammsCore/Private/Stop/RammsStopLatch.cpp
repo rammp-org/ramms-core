@@ -230,53 +230,260 @@ namespace RammsStop
 		}
 	}
 
+	void FHoldWatch::Reset(double Time)
+	{
+		*this = FHoldWatch();
+		Start = Time;
+	}
+
+	const FHoldWatch::FEntry& FHoldWatch::At(double Time) const
+	{
+		const FEntry* Found = &History[0];
+		for (const FEntry& Entry : History)
+		{
+			if (Entry.Time > Time + 1e-9)
+			{
+				break;
+			}
+			Found = &Entry;
+		}
+		return *Found;
+	}
+
+	void FHoldWatch::Sample(double Time, const FVector& Place, TConstArrayView<float> Values)
+	{
+		if (!bHasStart || (History.Num() > 0 && (Time < History.Last().Time - 1e-9 || History.Last().Values.Num() != Values.Num())))
+		{
+			// The latch's own sample (or the clock ran back, or another set of actuators): where each was as it stopped.
+			const TArray<bool, TInlineAllocator<16>> KeptJudged = Judged;
+			*this = FHoldWatch();
+			Judged = KeptJudged;
+			bHasStart = true;
+			Start = Time;
+			StartPlace = Place;
+			AtLatch.Append(Values.GetData(), Values.Num());
+			GaveWay.Init(false, Values.Num());
+			FromLatch.Init(0.0f, Values.Num());
+		}
+		else if (History.Num() > 0 && Time <= History.Last().Time + 1e-9)
+		{
+			return; // the clock has not moved (a paused simulation): nothing new to judge
+		}
+		FEntry& Entry = History.AddDefaulted_GetRef();
+		Entry.Time = Time;
+		Entry.Place = Place;
+		Entry.Values.Append(Values.GetData(), Values.Num());
+		// Kept: three quarter-seconds and the sample before them.
+		int32 Old = 0;
+		while (Old < History.Num() - 1 && History[Old + 1].Time <= Time - 3.0 * Quarter + 1e-9)
+		{
+			++Old;
+		}
+		if (Old > 0)
+		{
+			History.RemoveAt(0, Old, EAllowShrinking::No);
+		}
+		const double Since = Time - Start;
+		GoneCm = FVector::Dist(Place, StartPlace);
+		if (!bTravelTaken && Since >= 0.1 - 1e-9)
+		{
+			// The way it went as the stop took hold (nothing: it stood).
+			bTravelTaken = true;
+			const FVector Gone = Place - StartPlace;
+			TravelDir = Gone.Size() > 0.5 ? Gone.GetSafeNormal() : FVector::ZeroVector;
+		}
+
+		// The chassis: its speed over each of the last three quarter-seconds (as much of each as has been seen).
+		const auto Speed = [this](double From, double To) {
+			const FEntry& A = At(From);
+			const FEntry& B = At(To);
+			const double  Span = B.Time - A.Time;
+			return Span > 1e-6 ? FVector::Dist(B.Place, A.Place) / Span : 0.0;
+		};
+		const double S0 = Speed(Time - Quarter, Time);
+		const double S1 = Speed(Time - 2.0 * Quarter, Time - Quarter);
+		const double S2 = Speed(Time - 3.0 * Quarter, Time - 2.0 * Quarter);
+		SpeedCmS = S0;
+		bSlowing = S0 < S1 - SlowingCmS;
+		if (Since < 2.0 * Quarter - 1e-9 && History.Num() >= 3)
+		{
+			// No quarter before this one to compare with yet: its last frame's speed against its first frame's after the
+			// latch, at the same 20 cm/s^2 (so a robot braking hard from speed is said to brake from the first frames).
+			const FEntry& A = History[0];
+			const FEntry& B = History[1];
+			const FEntry& Y = History[History.Num() - 2];
+			const FEntry& Z = History.Last();
+			const double  Gap = 0.5 * (Z.Time + Y.Time) - 0.5 * (B.Time + A.Time);
+			if (B.Time - A.Time > 1e-6 && Z.Time - Y.Time > 1e-6 && Gap > 1e-6)
+			{
+				const double First = FVector::Dist(B.Place, A.Place) / (B.Time - A.Time);
+				const double Now = FVector::Dist(Z.Place, Y.Place) / (Z.Time - Y.Time);
+				bSlowing = Now < First - SlowingCmS / Quarter * Gap;
+			}
+		}
+		// Not braking down: two quarter-seconds over SlideCmS, neither slower than the one before by more than
+		// SlowingCmS, and onward -- the way it went as the stop began, or downhill: not rocking back. Said once it has
+		// been so for a fifth of a second.
+		const FVector Last = Place - At(Time - Quarter).Place;
+		const bool	  bOnward = FVector::DotProduct(Last, TravelDir) > 0.0 || Last.Z < -0.05 * Last.Size();
+		const bool	  bNow = Since >= SlideAfterSeconds && S0 > SlideCmS && S1 > SlideCmS && S0 >= S1 - SlowingCmS && S1 >= S2 - SlowingCmS && bOnward;
+		if (!bNow)
+		{
+			SlideSince = -1.0;
+		}
+		else if (SlideSince < 0.0)
+		{
+			SlideSince = Time;
+		}
+		bSliding = bNow && Time - SlideSince >= 0.2 - 1e-9;
+		bGaining = bSliding && S0 > S1 + 1.0;
+
+		// Each actuator: given way once, said for as long as the latch stands.
+		if (!bSettleTaken && Since >= SettleSeconds - 1e-9)
+		{
+			AtSettle.Reset();
+			AtSettle.Append(Values.GetData(), Values.Num());
+			bSettleTaken = true;
+		}
+		const FEntry& Ago = At(Time - Quarter);
+		const bool	  bQuarterSettled = bSettleTaken && Ago.Time >= Start + SettleSeconds - 1e-9 && Time - Ago.Time >= Quarter - 1e-9;
+		for (int32 i = 0; i < Values.Num(); ++i)
+		{
+			FromLatch[i] = FMath::Abs(Values[i] - AtLatch[i]);
+			if (Judged.IsValidIndex(i) && !Judged[i])
+			{
+				continue; // held where it cannot slip: not judged
+			}
+			bool bGave = FromLatch[i] > EarlyGiveWay;
+			if (bSettleTaken)
+			{
+				bGave |= FMath::Abs(Values[i] - AtSettle[i]) > SettledGiveWay;
+				bGave |= bQuarterSettled && FMath::Abs(Values[i] - Ago.Values[i]) > MovingGiveWay;
+			}
+			GaveWay[i] = GaveWay[i] || bGave;
+		}
+	}
+
 	FString StatusLine(const FStatus& S, ERammsControlTextSeverity& OutSeverity)
 	{
 		using ESeverity = ERammsControlTextSeverity;
+		// What does not hold comes first, every frame it is so, whatever else there is to say: neither a refusal
+		// nor a restore waiting is said in its place.
+		FString	   Warn;
+		const auto Add = [&Warn](const FString& Words) { Warn += (Warn.IsEmpty() ? TEXT("") : TEXT(" ")) + Words; };
+		if (S.State != ERammsStopState::Running)
+		{
+			if (!S.Unbraked.IsEmpty())
+			{
+				Add(FString::Printf(TEXT("NO BRAKE on %s: it rolls free."), *S.Unbraked));
+			}
+			if (!S.NoBrake.IsEmpty())
+			{
+				Add(FString::Printf(TEXT("NO BRAKE on %s (as authored): free."), *S.NoBrake));
+			}
+			if (S.bSliding)
+			{
+				Add(FString::Printf(TEXT("NOT HOLDING: sliding at %.0f cm/s%s, %.0f cm since the stop: the wheel brakes do not hold it."), S.SpeedCmS,
+					S.bGaining ? TEXT(" and gaining speed") : TEXT(""), S.GoneCm));
+			}
+			else if (S.bSlipping)
+			{
+				Add(FString::Printf(TEXT("NOT HOLDING: the brakes are not holding on this slope (%.0f cm/s)."), S.SpeedCmS));
+			}
+			if (!S.GaveWay.IsEmpty())
+			{
+				Add(FString::Printf(TEXT("NOT HOLDING: %s since the stop."), *S.GaveWay));
+			}
+		}
+		const FString Tipped = S.Tipped.IsEmpty() ? FString()
+												  : FString::Printf(TEXT("It %s tipped off %s, which bore it as it stopped."),
+														S.State != ERammsStopState::Running && S.bStill ? TEXT("rests") : TEXT("is"), *S.Tipped);
+		if (!Tipped.IsEmpty() && S.State != ERammsStopState::Running)
+		{
+			Add(Tipped);
+		}
+		const auto Join = [](std::initializer_list<FString> Parts) {
+			FString Out;
+			for (const FString& Part : Parts)
+			{
+				if (!Part.IsEmpty())
+				{
+					Out += (Out.IsEmpty() ? TEXT("") : TEXT(" ")) + Part;
+				}
+			}
+			return Out;
+		};
+		// How it moves now, where it does: braking only while its speed falls (at 20 cm/s^2 or more).
+		FString Motion;
+		if (!S.bStill && !S.bSliding && !S.bSlipping)
+		{
+			Motion = S.SpeedCmS < 1.0 ? FString(TEXT("coming to rest."))
+				: S.bSlowing		  ? FString::Printf(TEXT("braking (%.0f cm/s)."), S.SpeedCmS)
+									  : FString::Printf(TEXT("moving (%.0f cm/s)."), S.SpeedCmS);
+		}
+		if (!S.bSliding && S.GoneCm >= 10.0 && S.State != ERammsStopState::Running)
+		{
+			// (It slid, or rolled, a good way since the stop: said, though it brakes or rests now.)
+			Motion = Join({ Motion, FString::Printf(TEXT("It went %.0f cm since the stop."), S.GoneCm) });
+		}
+		const FString Refusal = S.bNoteIsRefusal && !S.Note.IsEmpty() ? S.Note : FString();
 		switch (S.State)
 		{
 			case ERammsStopState::Running:
+			{
 				OutSeverity = ESeverity::Info;
-				return S.Note.IsEmpty() ? FString(TEXT("Ready")) : S.Note;
+				FString Line = S.Note.IsEmpty() ? FString(TEXT("Ready")) : S.Note;
+				if (S.bStancePending)
+				{
+					OutSeverity = ESeverity::Attention;
+					Line = TEXT("Select a drive mode to go on: the robot was stopped out of its stance.");
+				}
+				if (!Tipped.IsEmpty())
+				{
+					// (Running, the robot may drive on as it is: tipped, not said to rest.)
+					OutSeverity = ESeverity::Attention;
+					Line = Join({ Line.EndsWith(TEXT(".")) ? Line : Line + TEXT("."), Tipped });
+				}
+				return Line;
+			}
 			case ERammsStopState::EmergencyStop:
+			{
 				OutSeverity = ESeverity::Fault;
-				if (S.bNoteIsRefusal && !S.Note.IsEmpty())
+				FString Main;
+				if (S.bStill && Warn.IsEmpty())
 				{
-					return FString::Printf(TEXT("EMERGENCY STOP: %s"), *S.Note);
+					Main = S.bInputHeld ? TEXT("stopped and held. Let go of the stick, then reset.") : TEXT("stopped and held. Reset to go on.");
 				}
-				if (S.bSlipping)
+				else if (S.bStill)
 				{
-					return FString::Printf(TEXT("EMERGENCY STOP: the brakes are not holding on this slope (%.0f cm/s).%s"), S.SpeedCmS,
-						S.bSlipWaived ? TEXT(" Reset to let the drive hold it.") : TEXT(""));
+					Main = S.bInputHeld ? TEXT("At rest now. Let go of the stick, then reset.") : TEXT("At rest now. Reset to go on.");
 				}
-				if (!S.Unbraked.IsEmpty())
-				{
-					return FString::Printf(TEXT("EMERGENCY STOP: motors off, but NO BRAKE on %s: it rolls free."), *S.Unbraked);
-				}
-				if (!S.bStill)
-				{
-					return FString::Printf(TEXT("EMERGENCY STOP: braking (%.0f cm/s)"), S.SpeedCmS);
-				}
-				return S.bInputHeld ? FString(TEXT("EMERGENCY STOP: stopped and held. Let go of the stick, then reset."))
-									: FString(TEXT("EMERGENCY STOP: stopped and held. Reset to go on."));
+				const FString Waiver = S.bSlipWaived ? FString(TEXT("Reset to let the drive hold it.")) : FString();
+				return TEXT("EMERGENCY STOP: ") + Join({ Warn, Motion, Main, Waiver, Refusal });
+			}
 			case ERammsStopState::PowerLost:
 			case ERammsStopState::PowerLostEmergencyStop:
 			default:
+			{
 				OutSeverity = ESeverity::Fault;
+				const bool	  bBoth = S.State == ERammsStopState::PowerLostEmergencyStop;
+				const FString Head = bBoth ? TEXT("POWER LOST (emergency stop set): ") : TEXT("POWER LOST: ");
 				if (S.bRestoreAsked)
 				{
-					return FString::Printf(TEXT("Power back: waiting: %s"), S.Waiting.IsEmpty() ? TEXT("for the robot to come to rest") : *S.Waiting);
+					const FString Waiting = FString::Printf(TEXT("Power back: waiting: %s"), S.Waiting.IsEmpty() ? TEXT("for the robot to come to rest") : *S.Waiting);
+					return Warn.IsEmpty() && Motion.IsEmpty() ? Waiting : Head + Join({ Warn, Motion, Waiting });
 				}
-				if (!S.Unbraked.IsEmpty())
+				FString Main;
+				if (Warn.IsEmpty() && S.bStill)
 				{
-					return FString::Printf(TEXT("POWER LOST: motors off, but NO BRAKE on %s: it rolls free."), *S.Unbraked);
+					Main = bBoth ? TEXT("restore power, then reset.") : TEXT("motors off, brakes closed. Restore power.");
 				}
-				if (S.bSlipping)
+				else
 				{
-					return FString::Printf(TEXT("POWER LOST: the brakes are not holding on this slope (%.0f cm/s)"), S.SpeedCmS);
+					Main = bBoth ? TEXT("Restore power, then reset.") : TEXT("Restore power.");
 				}
-				return S.State == ERammsStopState::PowerLostEmergencyStop ? FString(TEXT("POWER LOST (emergency stop set): restore power, then reset."))
-																		  : FString(TEXT("POWER LOST: motors off, brakes closed. Restore power."));
+				return Head + Join({ Warn, Motion, Main, Refusal });
+			}
 		}
 	}
 } // namespace RammsStop

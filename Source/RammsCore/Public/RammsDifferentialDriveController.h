@@ -532,6 +532,12 @@ private:
 	/** Wall-clock time of the last SetExternalDriveInput call (-1 = never). */
 	double LastExternalInputSeconds = -1.0;
 
+	/** When the drive input, by any path (SetDriveInput, SetExternalDriveInput, the control surface), was last off
+	 *  centre: on the robot base's stop clock (-1: never), and the frame. A stop is not left within its quiet time
+	 *  of it (IsStopClearBlocked). */
+	double LastOffCentreSeconds = -1.0;
+	uint64 LastOffCentreFrame = 0;
+
 	/** Shared input application (store + debug log + anti-windup reset) for the
 	 *  player and external input paths — keeps both sources consistent. */
 	void ApplyDriveInputInternal(FVector2D Input, const TCHAR* SourceLabel);
