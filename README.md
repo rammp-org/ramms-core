@@ -327,6 +327,25 @@ other:
   stop status says so for as long (`Select a drive mode to go on ...`); the same
   after a reset of an emergency stop that caught a mode switch part way.
 
+A crossing a stop ends is never taken up by itself. RAMMP Gen1's, stopped astride the
+curb (a wheel already gone up for it), is kept as it stood: asked for again where it
+stopped (`curb.negotiate`, the curb mode selected, curb assist with the stick pushed
+forward) it is taken up from there in the direction it was going, paused until the stick
+goes forward. Backing off is not one of its moves (once a wheel has lifted for the curb
+the stick only pauses a crossing); by hand it is, and its status says how, or that it
+cannot: the curb mode hands the robot back to the drive once the drive wheels bear on
+the ground (read from the robot). A climb stopped before its rear omni wheels go over
+the edge backs off with the drive wheels set down to where they were before the crossing
+(each pair on the curb's top drops off it as it leaves); a descent stopped before its
+drive wheels go over the edge, with the drive wheels down and the front omni wheels up
+to where they were; one stopped later cannot be backed off by the drive. The lifts
+moved, the crossing is not taken up. URammsCurbNegotiationController's planner cannot
+yet begin astride a curb: its status says so, that the robot has to be lifted clear, and
+that a drive mode selected there sets each raised wheel down on whatever is under it,
+which can roll the robot and pitch it sharply. The arm's IK holds the arm on what the
+stop held it at after either stop, until it is asked to move (a stow under way is ended
+by a stop, not taken up again).
+
 With both set the motors are in the power-loss condition; power back leaves the
 emergency stop, and the reset then leaves that. After a reset or a restore the
 wheels' stop brakes stay closed until a wheel is first given motor torque (the drive's

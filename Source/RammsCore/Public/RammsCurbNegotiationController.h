@@ -1639,6 +1639,14 @@ private:
 	FVector2D RetryLastXY = FVector2D::ZeroVector;
 	bool	  bOwnHandBack = false; // Finish handing the robot back itself: not a rider's mode change
 	FVector2D RetryAtXY = FVector2D::ZeroVector;
+	/** The robot's stop (its emergency stop, a power loss) ended a crossing with a wheel already across: the robot stands
+	 *  astride the curb where the chassis stood (XY), for the reason given. The crossing is not taken up again, and the
+	 *  planner cannot begin one there: the status says so (AstrideWords) while the robot stands within 50 cm of it. */
+	bool	  bStoppedAstride = false;
+	FVector2D StoppedAstrideXY = FVector2D::ZeroVector;
+	FString	  StoppedAstrideWhy;
+	/** Stopped astride the curb, and still there: what the status says of it (empty: not). */
+	FString	  AstrideWords() const;
 	FString	  FirstFaultWhy;
 	FString	  EndStatus = TEXT("Idle"); // Status as the last crossing ended (Status's own start): a refusal since then replaces it
 	/** Another drive mode has the robot: with curb assist on and the rider

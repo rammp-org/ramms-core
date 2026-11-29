@@ -8614,6 +8614,13 @@ FString URammsCurbNegotiationController::GetStatusLine(ERammsControlTextSeverity
 		OutSeverity = ESeverity::Attention;
 		return TEXT("Faulted, trying again: ") + FirstFaultWhy;
 	}
+	// Stopped astride the curb by the robot's stop: said first, whatever was asked since.
+	const FString Astride = AstrideWords();
+	if (!Astride.IsEmpty())
+	{
+		OutSeverity = ESeverity::Attention;
+		return !Status.IsEmpty() && Status != EndStatus ? Astride + TEXT(" Not crossing: ") + Status : Astride;
+	}
 	// A start refused since the last crossing ended says why; else how that one ended.
 	if (!Status.IsEmpty() && Status != EndStatus)
 	{
@@ -8658,6 +8665,24 @@ bool URammsCurbNegotiationController::CrossingBegun() const
 		}
 	}
 	return false;
+}
+
+FString URammsCurbNegotiationController::AstrideWords() const
+{
+	FVector2D Centre, Forward;
+	if (!bStoppedAstride || IsNegotiating() || !LocateChassis(Centre, Forward) || FVector2D::Distance(Centre, StoppedAstrideXY) > 50.0)
+	{
+		return FString();
+	}
+	// What is so, and what is not yet: this crossing is not taken up again, and the planner needs every wheel on one
+	// level to begin one -- a drive stance only sets the raised wheels down on whichever level is under each.
+	// (A drive mode selected here takes its stance with each raised wheel set down on whatever is under it: measured,
+	// that can roll the robot off the curb and pitch the rider sharply.)
+	return FString::Printf(TEXT("Stopped astride the curb (%s): this crossing is not taken up again, and none can be planned from here (the planner "
+								"needs every wheel on one level). Nothing moves unless asked. Neither going on nor backing off is in the rider's "
+								"controls yet: it has to be lifted clear (in the simulator, sim.reset). Selecting a drive mode here sets each raised "
+								"wheel down on whatever is under it, which can roll the robot and pitch it sharply."),
+		*StoppedAstrideWhy);
 }
 
 bool URammsCurbNegotiationController::RetryHere() const
@@ -9222,6 +9247,20 @@ bool URammsCurbNegotiationController::AllowsControlWhileStopped(FName Id) const
 void URammsCurbNegotiationController::OnRobotStopped(ERammsStopCause Cause)
 {
 	const FString Why = Cause == ERammsStopCause::EmergencyStop ? TEXT("emergency stop") : TEXT("power lost");
+	// Ended astride the curb (a wheel already across): said for as long as the robot stands there.
+	{
+		FVector2D Centre, Forward;
+		if (IsNegotiating() && CrossingBegun() && LocateChassis(Centre, Forward))
+		{
+			bStoppedAstride = true;
+			StoppedAstrideXY = Centre;
+			StoppedAstrideWhy = Why;
+		}
+		else if (IsNegotiating())
+		{
+			bStoppedAstride = false;
+		}
+	}
 	// Nothing is tried again by itself from here, and nothing pending is handed back.
 	CancelRetry(Why, /*bForgetHere=*/true);
 	bHandBackPending = false;

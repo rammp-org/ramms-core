@@ -55,6 +55,14 @@ struct FRammsRammpGen1CurbTestAccess
 	static bool	 IsHoldingUntilDown(const URammsRammpGen1CurbController& Curb) { return Curb.bHoldUntilDown; }
 	static bool	 IsHoldingHubsUntilDown(const URammsRammpGen1CurbController& Curb) { return Curb.bHubsUntilDown; }
 	static float StartCommand(const URammsRammpGen1CurbController& Curb, int32 Lift) { return Curb.StartCmd[Lift]; }
+	/** As a crossing stands in Phase (with SetDriveWheelsUp: one that has lifted its drive wheels). */
+	static void						SetPhase(URammsRammpGen1CurbController& Curb, ERammsRammpGen1CurbPhase Phase) { Curb.Phase = Phase; }
+	static ERammsRammpGen1CurbPhase GetPhase(const URammsRammpGen1CurbController& Curb) { return Curb.Phase; }
+	static float					LiftGoal(const URammsRammpGen1CurbController& Curb, int32 Lift) { return Curb.Lifts[Lift].Goal; }
+	static void						SetLiftGoal(URammsRammpGen1CurbController& Curb, int32 Lift, float Goal) { Curb.Lifts[Lift].Goal = Goal; }
+	static FName					LiftMotor(const URammsRammpGen1CurbController& Curb, int32 Lift) { return Curb.Lifts[Lift].Motor; }
+	static bool						HasStoppedCrossing(const URammsRammpGen1CurbController& Curb) { return Curb.Stopped.bValid; }
+	static bool						IsClimb(const URammsRammpGen1CurbController& Curb) { return Curb.bClimb; }
 	/** The debug view's commanded height of the drive wheels (cm, the table's). */
 	static bool DriveCommandedHeight(const URammsRammpGen1CurbController& Curb, float& OutCm)
 	{
@@ -1671,6 +1679,123 @@ bool FRammsStopGen1Crossing::RunTest(const FString& Parameters)
 		Why.Reset();
 		FRammsRammpGen1CurbTestAccess::CanStart(*R.Curb, Why);
 		TestFalse(*FString::Printf(TEXT("%s: left, a crossing is not refused for the stop (%s)"), Kind, *Why), Why.Contains(TEXT("emergency stop")) || Why.Contains(TEXT("no power")));
+	}
+	return true;
+}
+
+// Catches: a crossing the robot's stop ended astride the curb (a wheel gone up for it) that cannot be taken on again --
+// refused for a flag ("lower them first") however the robot stands -- or that is taken up by itself, or moves anything
+// before it is asked; one taken up somewhere other than where it stopped, or from lifts moved by hand since; a status
+// that does not say how to go on, or how to back off (or that it cannot from where it stopped).
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopGen1TakeUp, "Ramms.Stop.Curb.AStoppedCrossingIsTakenUpWhenAskedAgain", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopGen1TakeUp::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelGen1Tests;
+	using FAccess = FRammsRammpGen1CurbTestAccess;
+	AddExpectedError(TEXT("the stop cannot brake wheel motor"), EAutomationExpectedErrorFlags::Contains, 0);
+	for (int32 Case = 0; Case < 4; ++Case)
+	{
+		// 0: an emergency stop, taken up; 1: a power loss, taken up; 2: an emergency stop, a lift moved by hand since;
+		// 3: an emergency stop, then the robot driven off where it stopped.
+		const bool	 bPowerLoss = Case == 1;
+		const TCHAR* Kind = Case == 0 ? TEXT("emergency stop") : (Case == 1 ? TEXT("power loss") : (Case == 2 ? TEXT("a lift moved since") : TEXT("driven off")));
+		FGen1Rig	 R(/*bWithLevel=*/false);
+		if (!TestTrue(TEXT("the made-up robot of the Gen1 kind"), R.IsReady()))
+		{
+			return false;
+		}
+		R.Log->SimTime = 100.0;
+		const auto Run = [&R](int32 Frames) {
+			for (int32 Index = 0; Index < Frames; ++Index)
+			{
+				R.Log->SimTime += 1.0 / 30.0;
+				R.CurbTick();
+				R.Tick(1.0f / 30.0f);
+			}
+		};
+		FString Why;
+		if (!TestTrue(*FString::Printf(TEXT("a crossing is committed (%s)"), *Why), FAccess::Commit(*R.Curb, Why)))
+		{
+			return false;
+		}
+		Run(3);
+		if (!TestTrue(TEXT("the crossing has the robot"), FAccess::IsCrossing(*R.Curb)))
+		{
+			return false;
+		}
+		// As a crossing stands with its drive wheels lifted over the edge, its elevator still on its way.
+		FAccess::SetDriveWheelsUp(*R.Curb);
+		FAccess::SetPhase(*R.Curb, ERammsRammpGen1CurbPhase::DriveOver);
+		const float Goal = FAccess::LiftGoal(*R.Curb, FAccess::ElevatorL) + 0.1f;
+		FAccess::SetLiftGoal(*R.Curb, FAccess::ElevatorL, Goal);
+		if (bPowerLoss)
+		{
+			R.Base->SimulatePowerLoss();
+		}
+		else
+		{
+			R.Base->TriggerEmergencyStop();
+		}
+		TestTrue(*FString::Printf(TEXT("%s: the crossing ends, kept to be taken up"), Kind), !FAccess::IsCrossing(*R.Curb) && FAccess::HasStoppedCrossing(*R.Curb));
+		Run(30);
+		if (bPowerLoss)
+		{
+			FString Note;
+			R.Base->RestorePower(Note);
+		}
+		bool bLeft = false;
+		for (int32 Index = 0; Index < 120 && !bLeft; ++Index)
+		{
+			Run(1);
+			bLeft = bPowerLoss ? !R.Base->IsStopActive() : R.Base->ResetEmergencyStop(Why);
+		}
+		if (!TestTrue(*FString::Printf(TEXT("%s: the stop is left (%s)"), Kind, *Why), bLeft))
+		{
+			return false;
+		}
+		const int32 Before = R.LiftPushes();
+		Run(60);
+		TestFalse(*FString::Printf(TEXT("%s: not taken up by itself"), Kind), FAccess::IsCrossing(*R.Curb) || FAccess::IsStartPending(*R.Curb));
+		TestEqual(*FString::Printf(TEXT("%s: nothing is moved until it is asked"), Kind), R.LiftPushes(), Before);
+		ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
+		FString					  Status = R.Curb->GetStatusLine(Severity);
+		// (A climb with its drive wheels over the edge backs off by hand, its drive wheels set down; a descent there cannot.)
+		const TCHAR* const BackWords = FAccess::IsClimb(*R.Curb) ? TEXT("To back off instead: set the drive wheels down") : TEXT("cannot be backed off from here");
+		TestTrue(*FString::Printf(TEXT("%s: the status says it stands astride the curb, and both ways off it (%s)"), Kind, *Status),
+			Status.Contains(TEXT("Astride the curb")) && Status.Contains(TEXT("go on")) && Status.Contains(BackWords));
+		if (Case == 3)
+		{
+			// Backed off (by hand, the drive): more than half a metre from where it stopped it is no longer astride the curb.
+			R.Origin.X -= 60.0;
+			R.Pose();
+			Run(5);
+			Status = R.Curb->GetStatusLine(Severity);
+			TestFalse(*FString::Printf(TEXT("driven off: the stopped crossing is forgotten, and not said (%s)"), *Status),
+				FAccess::HasStoppedCrossing(*R.Curb) || Status.Contains(TEXT("Astride")));
+			continue;
+		}
+		if (Case == 2)
+		{
+			// The rider backs off by hand: a lift moved. Asked again, the crossing is not taken up from lifts that are
+			// not where it left them.
+			const FName Elevator = FAccess::LiftMotor(*R.Curb, FAccess::ElevatorL);
+			float		Command = 0.0f;
+			R.Base->GetMotorCommand(Elevator, Command);
+			R.Base->SetMotorCommand(Elevator, Command - 0.2f);
+			Run(5);
+			Status = R.Curb->GetStatusLine(Severity);
+			TestTrue(*FString::Printf(TEXT("a lift moved: the status says it is not taken up (%s)"), *Status), Status.Contains(TEXT("not taken up")));
+			R.Curb->StartCrossing(Why);
+			Run(2);
+			TestFalse(*FString::Printf(TEXT("...and asked again, it is not (%s)"), *Why), FAccess::GetPhase(*R.Curb) == ERammsRammpGen1CurbPhase::DriveOver || FAccess::HasStoppedCrossing(*R.Curb));
+			continue;
+		}
+		TestTrue(*FString::Printf(TEXT("%s: asked again, it is taken up (%s)"), Kind, *Why), R.Curb->StartCrossing(Why));
+		Run(2);
+		TestTrue(*FString::Printf(TEXT("%s: ...where it stopped, in the phase it was in"), Kind), FAccess::IsCrossing(*R.Curb) && FAccess::GetPhase(*R.Curb) == ERammsRammpGen1CurbPhase::DriveOver);
+		TestTrue(*FString::Printf(TEXT("%s: ...each lift on its way where it was going (%.3f for %.3f)"), Kind, FAccess::LiftGoal(*R.Curb, FAccess::ElevatorL), Goal),
+			FMath::IsNearlyEqual(FAccess::LiftGoal(*R.Curb, FAccess::ElevatorL), Goal, 1.0e-5f));
+		TestFalse(*FString::Printf(TEXT("%s: ...and it is taken up once only"), Kind), FAccess::HasStoppedCrossing(*R.Curb));
 	}
 	return true;
 }

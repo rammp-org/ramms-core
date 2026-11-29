@@ -824,6 +824,39 @@ private:
 	bool	WatchStall(float Dt);
 	FString RetryHint() const;
 
+	/**
+	 * A crossing the robot's stop ended (its emergency stop, a power loss) with a wheel already gone up for the curb, as
+	 * it stood. It is never taken up by itself; asked again where it stopped (curb.negotiate, the curb mode selected, curb
+	 * assist with the stick pushed forward) it is taken up from there, in the direction it was going: every pair, lift and
+	 * touchdown as the stop left it, paused until the stick goes on as a crossing the stick paused is. Not where the robot
+	 * has been moved off, nor once a lift has been moved since (the rider backing off by hand): then a crossing is planned
+	 * afresh, or refused as ever. Kept through a power restore; forgotten at a simulation reset, and once the robot has been
+	 * driven more than StoppedCrossingLeftCm off where it stopped (it is no longer astride the curb).
+	 */
+	struct FStoppedCrossing
+	{
+		bool					 bValid = false;
+		ERammsRammpGen1CurbPhase Phase = ERammsRammpGen1CurbPhase::Idle;
+		float					 Goal[NumLifts] = {};
+		float					 Rate[NumLifts] = {};
+		float					 HeldAt[NumLifts] = {}; // each lift's command as the stop held it (its reading where none)
+		float					 SettleLeft = 0.0f;
+		bool					 bLevel = false;
+		float					 DriveCmS = 0.0f;
+		bool					 bDriveWheels = false, bDriveFront = false, bDriveApproach = false, bFrontHubs = false;
+		bool					 bCancelling = false;
+		FString					 CancelWhy, CrossingStatus;
+		FVector					 ChassisAt = FVector::ZeroVector;
+		double					 StoppedAt = -1.0;
+	};
+	FStoppedCrossing	   Stopped;
+	static constexpr float StoppedCrossingLeftCm = 50.0f;
+	bool				   bTakeUpPending = false; // asked to take it up; done as the mode begins (Begin)
+	/** The stopped crossing can be taken up now; else why not (empty: there is none). */
+	bool CanTakeUpStopped(FString& OutWhy) const;
+	/** Begin, for a stopped crossing taken up. */
+	void TakeUpStopped();
+
 	EEnd	LastEnd = EEnd::None;
 	EEnd	PendingEnd = EEnd::None; // set by an Abort before its Finish: a stop, not a fault
 	bool	bRetryable = false;
