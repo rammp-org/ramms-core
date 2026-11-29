@@ -267,19 +267,61 @@ void URammsHolonomicDriveController::TickComponent(float DeltaTime, ELevelTick T
 	}
 	if (bOutputRamping || Bound || bHeldForStance)
 	{
-		// (A command let go, outside a switch: this mode's own stop, where one is authored.)
-		const bool	bOwnStop = bNothingAsked && !Bound && !bHeldForStance;
-		const float Linear = bOwnStop && StopDeceleration > 0.0f ? FMath::Min(StopDeceleration, HandOverAcceleration) : HandOverAcceleration;
-		const float Yaw = bOwnStop && StopYawDeceleration > 0.0f ? FMath::Min(StopYawDeceleration, HandOverYawAcceleration) : HandOverYawAcceleration;
+		// (A command let go, outside a switch: this mode's own stop, where one is authored -- as asked, within what
+		// the robot stands on allows, read as the stop begins, and never softer than the hand-over rates for that.)
+		const bool bOwnStop = bNothingAsked && !Bound && !bHeldForStance;
+		float	   Linear = HandOverAcceleration;
+		float	   Yaw = HandOverYawAcceleration;
+		if (bOwnStop && (StopDeceleration > 0.0f || StopYawDeceleration > 0.0f))
+		{
+			if (!bStopBoundsRead)
+			{
+				ReadStopBounds(*Base, Output);
+			}
+			ERammsStopBound By = ERammsStopBound::Programmed;
+			if (StopDeceleration > 0.0f)
+			{
+				Linear = StopDeceleration;
+				const float Most = StopLinearBound >= 0.0 ? FMath::Max(static_cast<float>(StopLinearBound), HandOverAcceleration) : -1.0f;
+				if (Most >= 0.0f && Most < Linear)
+				{
+					Linear = Most;
+					By = bStopBoundByPitch ? ERammsStopBound::Pitch : ERammsStopBound::Grip;
+				}
+			}
+			if (StopYawDeceleration > 0.0f)
+			{
+				Yaw = StopYawDeceleration;
+				if (StopYawBound >= 0.0)
+				{
+					Yaw = FMath::Min(Yaw, FMath::Max(static_cast<float>(StopYawBound), HandOverYawAcceleration));
+				}
+			}
+			LastStopDecel = Linear;
+			LastStopYawDecel = Yaw;
+			LastStopBound = By;
+		}
+		else if (bOwnStop)
+		{
+			LastStopDecel = Linear;
+			LastStopYawDecel = Yaw;
+			LastStopBound = ERammsStopBound::Programmed;
+		}
+		if (!bOwnStop)
+		{
+			bStopBoundsRead = false; // the next stop reads them afresh
+		}
 		Output = RammsDrive::RampMotion(Output, Target, Linear, Yaw, Dt);
 		if (!Bound && !bHeldForStance && RammsDrive::MotionsEqual(Output, Target, 1e-2))
 		{
 			bOutputRamping = false;
+			bStopBoundsRead = false;
 		}
 	}
 	else
 	{
 		Output = Target;
+		bStopBoundsRead = false;
 	}
 
 	const bool bIdle = Output.IsNearlyZero(1e-3f, 1e-3f);
@@ -337,6 +379,59 @@ void URammsHolonomicDriveController::TickComponent(float DeltaTime, ELevelTick T
 		}
 	}
 	bDrivingMotors = !bIdle;
+}
+
+void URammsHolonomicDriveController::ReadStopBounds(URammsRobotBaseComponent& Base, const FRammsDriveMotion& Motion)
+{
+	bStopBoundsRead = true;
+	StopLinearBound = StopYawBound = -1.0;
+	bStopBoundByPitch = false;
+	TArray<FName> Wheels;
+	for (const FRammsOmniWheelSpec& Wheel : Resolved.Wheels)
+	{
+		if (!Wheel.MotorId.IsNone())
+		{
+			Wheels.Add(Wheel.MotorId);
+		}
+	}
+	FRammsGroundSupport Ground;
+	if (Wheels.Num() == 0 || !Base.GetGroundSupport(Wheels, 0.1f, Ground))
+	{
+		return; // nothing to read (the Chaos backend): as asked
+	}
+	// The way it travels over the ground: its motion turned by the chassis' heading, read off the two wheels set
+	// furthest apart (where each is on the chassis against where it is in the world).
+	int32  A = INDEX_NONE, B = INDEX_NONE;
+	double Widest = 0.0;
+	for (int32 i = 0; i < Resolved.Wheels.Num(); ++i)
+	{
+		for (int32 j = i + 1; j < Resolved.Wheels.Num(); ++j)
+		{
+			const double Apart = FVector2D::Distance(Resolved.Wheels[i].Position, Resolved.Wheels[j].Position);
+			if (Apart > Widest)
+			{
+				Widest = Apart;
+				A = i;
+				B = j;
+			}
+		}
+	}
+	FTransform At, Bt;
+	if (A == INDEX_NONE || Widest < 1.0 || !Base.GetMotorTransform(Resolved.Wheels[A].MotorId, At) || !Base.GetMotorTransform(Resolved.Wheels[B].MotorId, Bt))
+	{
+		return;
+	}
+	const FVector2D						  OnChassis = Resolved.Wheels[B].Position - Resolved.Wheels[A].Position;
+	const FVector						  InWorld = Bt.GetLocation() - At.GetLocation();
+	const double						  Yaw = FMath::Atan2(InWorld.Y, InWorld.X) - FMath::Atan2(OnChassis.Y, OnChassis.X);
+	const FVector						  Forward(FMath::Cos(Yaw), FMath::Sin(Yaw), 0.0);
+	const FVector						  Right(-Forward.Y, Forward.X, 0.0);
+	const FVector						  Way = Forward * Motion.ForwardCmPerSecond + Right * Motion.RightCmPerSecond;
+	const RammsDrive::FPlanarBrakingBound Bound =
+		RammsDrive::PlanarBrakingDecel(Ground, Way, RammsDrive::BrakingGripShare, RammsDrive::BrakingPitchShareNow(RammsDrive::BrakingPitchShare));
+	StopLinearBound = Way.IsNearlyZero() ? -1.0 : Bound.DecelCmS2;
+	bStopBoundByPitch = Bound.bByPitch;
+	StopYawBound = Bound.YawDecelDegS2;
 }
 
 void URammsHolonomicDriveController::LatchHold(URammsRobotBaseComponent& Base)

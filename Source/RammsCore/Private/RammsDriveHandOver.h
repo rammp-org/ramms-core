@@ -853,6 +853,31 @@ namespace RammsDrive
 	 */
 	double GripBrakingDecel(const FDriveGround& Ground, double TravelSign, double GripShare = BrakingGripShare, double PitchShare = BrakingPitchShare);
 
+	/** What bounds a stop that brakes the robot in any direction over the ground (a holonomic mode's): PlanarBrakingDecel. */
+	struct FPlanarBrakingBound
+	{
+		/** The most it may slow at (cm/s^2) and what sets it: the supports behind the travel keeping PitchShare of their
+		 *  load (Pitch), else the tyres' grip (Grip). Negative: nothing can be said (no limit). */
+		double DecelCmS2 = -1.0;
+		bool   bByPitch = false;
+		/** The most its turning may slow at (deg/s^2), by the tyres' grip at the wheel furthest from the centre of mass.
+		 *  Negative: nothing can be said. */
+		double YawDecelDegS2 = -1.0;
+	};
+
+	/**
+	 * The most a robot travelling along Direction (world, horizontal) may brake at, from what it stands on (Support:
+	 * Wheels are its driven wheels, every one of which brakes; Others bear and do not). Braking throws the weight the
+	 * way it travels: the load-weighted supports ahead of the centre of mass along Direction (lee) take h m a / L off
+	 * those behind it (wind), L the distance between the two, h the centre of mass's height over them; the wind side
+	 * keeps (1 - PitchShare) of its load while a <= PitchShare N_wind L / (m h). With nothing behind bearing it is
+	 * already on its edge: a pitch bound of 0. And the driven wheels' tyres hold while m a <= GripShare sum(friction N)
+	 * (where their friction is known). Turning, a wheel r from the centre of mass slows at alpha r: within GripShare of
+	 * its friction times g.
+	 */
+	FPlanarBrakingBound PlanarBrakingDecel(const FRammsGroundSupport& Support, const FVector& Direction, double GripShare = BrakingGripShare,
+		double PitchShare = BrakingPitchShare, const FVector& Up = FVector::UpVector);
+
 	/** One wheel the robot stands on, for GravityWheelForces. */
 	struct FSupportWheel
 	{

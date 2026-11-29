@@ -421,6 +421,94 @@ namespace RammsDrive
 		return FMath::Max(0.0, (MostForce - Travel * Ground.AlongForceN) / Ground.MassKg * 100.0);
 	}
 
+	FPlanarBrakingBound PlanarBrakingDecel(const FRammsGroundSupport& Support, const FVector& Direction, double GripShare, double PitchShare, const FVector& Up)
+	{
+		FPlanarBrakingBound Out;
+		const FVector		Way = FVector::VectorPlaneProject(Direction, Up).GetSafeNormal();
+		if (Support.MassKg <= 0.0f || Way.IsNearlyZero())
+		{
+			return Out;
+		}
+		const double Mass = Support.MassKg;
+		const double G = 9.81;
+		// Every body that bears, by load: where along the way from the centre of mass, and how high under it.
+		double	   Total = 0.0, Lee = 0.0, LeeAt = 0.0, Wind = 0.0, WindAt = 0.0, Under = 0.0, Grip = 0.0, Far = 0.0;
+		bool	   bFriction = false;
+		const auto Bear = [&](const FRammsWheelGround& Body, bool bDriven) {
+			if (!Body.bBearing || Body.NormalForceN <= 0.0f)
+			{
+				return;
+			}
+			const FVector Off = Body.Point - Support.CentreOfMass;
+			const double  Along = FVector::DotProduct(Off, Way);
+			const double  N = Body.NormalForceN;
+			Total += N;
+			Under += N * FVector::DotProduct(-Off, Up);
+			if (Along > 0.0)
+			{
+				Lee += N;
+				LeeAt += N * Along;
+			}
+			else
+			{
+				Wind += N;
+				WindAt += N * Along;
+			}
+			if (bDriven && Body.Friction > 0.0f)
+			{
+				bFriction = true;
+				Grip += Body.Friction * N;
+				Far = FMath::Max(Far, FVector::VectorPlaneProject(Off, Up).Size());
+			}
+		};
+		for (const FRammsWheelGround& W : Support.Wheels)
+		{
+			Bear(W, /*bDriven=*/true);
+		}
+		for (const FRammsWheelGround& O : Support.Others)
+		{
+			Bear(O, /*bDriven=*/false);
+		}
+		if (Total <= 0.0)
+		{
+			return Out;
+		}
+		const double Height = Under / Total; // cm, the centre of mass over what it stands on
+		double		 Most = -1.0;
+		if (PitchShare > 0.0 && Height > 0.0)
+		{
+			if (Wind <= 0.0 || Lee <= 0.0)
+			{
+				// Nothing behind bears (on its edge already), or nothing ahead takes the weight (it comes off the whole
+				// robot onto nothing): no harder than nothing.
+				Most = Wind <= 0.0 ? 0.0 : -1.0;
+				Out.bByPitch = Wind <= 0.0;
+			}
+			else
+			{
+				const double Span = LeeAt / Lee - WindAt / Wind; // cm
+				Most = PitchShare * Wind * Span / (Mass * Height) * 100.0;
+				Out.bByPitch = true;
+			}
+		}
+		if (bFriction && GripShare > 0.0)
+		{
+			const double ByGrip = GripShare * Grip / Mass * 100.0;
+			if (Most < 0.0 || ByGrip < Most)
+			{
+				Most = ByGrip;
+				Out.bByPitch = false;
+			}
+			if (Far > 0.0)
+			{
+				// (alpha r within the grip the friction gives at that wheel's share: its friction times g.)
+				Out.YawDecelDegS2 = FMath::RadiansToDegrees(GripShare * (Grip / Total) * G * 100.0 / Far);
+			}
+		}
+		Out.DecelCmS2 = Most;
+		return Out;
+	}
+
 	FVector2D ReleaseLoads(const FVector2D& Held, const FVector2D& Model, bool bModelKnown)
 	{
 		if (bModelKnown)

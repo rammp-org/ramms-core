@@ -2885,4 +2885,43 @@ bool FRammsStopDriveChair::RunTest(const FString& Parameters)
 	return true;
 }
 
+// Catches: a holonomic stop's bounds (RammsDrive::PlanarBrakingDecel) that do not follow from what the robot stands
+// on: the supports behind the travel keeping their share of their load, the driven tyres their share of their grip, the
+// turn the grip at the furthest wheel -- in whichever direction it travels -- and none on its edge already.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDrivePlanarStopBounds, "Ramms.Drive.Holonomic.StopBounds", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsDrivePlanarStopBounds::RunTest(const FString& Parameters)
+{
+	// 100 kg, its centre of mass 50 cm up over the middle of four wheels 60 cm apart along it and 50 across, each
+	// bearing a quarter, their tyres' friction 1.
+	FRammsGroundSupport G;
+	G.MassKg = 100.0f;
+	G.CentreOfMass = FVector(0.0, 0.0, 50.0);
+	for (const FVector& At : { FVector(30.0, 25.0, 0.0), FVector(30.0, -25.0, 0.0), FVector(-30.0, 25.0, 0.0), FVector(-30.0, -25.0, 0.0) })
+	{
+		FRammsWheelGround& W = G.Wheels.AddDefaulted_GetRef();
+		W.bBearing = true;
+		W.NormalForceN = 245.25f;
+		W.Point = At;
+		W.Friction = 1.0f;
+	}
+	const RammsDrive::FPlanarBrakingBound Ahead = RammsDrive::PlanarBrakingDecel(G, FVector::ForwardVector, 0.8, 0.8);
+	// 0.8 x 490.5 N behind x 60 cm / (100 kg x 50 cm) = 4.71 m/s^2; the grip 0.8 x 981 / 100 = 7.85.
+	TestTrue(*FString::Printf(TEXT("braking ahead: the supports behind bind (%.1f cm/s^2, 470.9)"), Ahead.DecelCmS2), FMath::IsNearlyEqual(Ahead.DecelCmS2, 470.88, 0.5) && Ahead.bByPitch);
+	const RammsDrive::FPlanarBrakingBound Side = RammsDrive::PlanarBrakingDecel(G, FVector::RightVector, 0.8, 0.8);
+	TestTrue(*FString::Printf(TEXT("braking sideways: across the narrower track (%.1f cm/s^2, 392.4)"), Side.DecelCmS2), FMath::IsNearlyEqual(Side.DecelCmS2, 392.4, 0.5) && Side.bByPitch);
+	TestTrue(*FString::Printf(TEXT("the turn: the grip at the furthest wheel (%.0f deg/s^2)"), Ahead.YawDecelDegS2), FMath::IsNearlyEqual(Ahead.YawDecelDegS2, FMath::RadiansToDegrees(0.8 * 9.81 * 100.0 / FMath::Sqrt(30.0 * 30.0 + 25.0 * 25.0)), 1.0));
+	// Lower down, the grip binds first.
+	G.CentreOfMass.Z = 20.0;
+	const RammsDrive::FPlanarBrakingBound Low = RammsDrive::PlanarBrakingDecel(G, FVector::ForwardVector, 0.8, 0.8);
+	TestTrue(*FString::Printf(TEXT("a low centre of mass: the tyres bind (%.1f cm/s^2, 784.8)"), Low.DecelCmS2), FMath::IsNearlyEqual(Low.DecelCmS2, 784.8, 0.5) && !Low.bByPitch);
+	// Already on its front wheels: nothing behind bears, no braking may throw it further.
+	G.CentreOfMass.Z = 50.0;
+	G.Wheels[2].NormalForceN = G.Wheels[3].NormalForceN = 0.0f;
+	G.Wheels[2].bBearing = G.Wheels[3].bBearing = false;
+	const RammsDrive::FPlanarBrakingBound Edge = RammsDrive::PlanarBrakingDecel(G, FVector::ForwardVector, 0.8, 0.8);
+	TestTrue(*FString::Printf(TEXT("on its edge already: no braking that way (%.1f)"), Edge.DecelCmS2), Edge.DecelCmS2 == 0.0 && Edge.bByPitch);
+	TestTrue(TEXT("nothing to say with no mass"), RammsDrive::PlanarBrakingDecel(FRammsGroundSupport(), FVector::ForwardVector).DecelCmS2 < 0.0);
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

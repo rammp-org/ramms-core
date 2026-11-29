@@ -129,16 +129,35 @@ public:
 
 	/**
 	 * The normal stop (the command let go) in this mode: how fast (cm/s^2) the body velocity is
-	 * ramped to rest. 0: at HandOverAcceleration, as before. Never harder than
-	 * HandOverAcceleration (a larger value is taken as that): this mode has no reading of the
-	 * ground to keep a harder stop within what its wheels grip and what leaves every wheel down.
+	 * ramped to rest -- the dial a power chair's programmer turns: lower lengthens the stop,
+	 * higher shortens it. Kept within two safety bounds read from what the robot stands on as
+	 * the stop begins (where the backend says: MuJoCo), the way it travels: the supports behind
+	 * keep a fifth of their load (the weight thrown forward must not lift them), and the driven
+	 * wheels' tyres keep a fifth of their grip (RammsDrive::PlanarBrakingDecel); never softer
+	 * than HandOverAcceleration for them. GetLastStopBound says which set the last stop. 0: at
+	 * HandOverAcceleration, unbounded, as before this could be set.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Holonomic|Holding", meta = (ClampMin = "0.0"))
 	float StopDeceleration = 0.0f;
 
-	/** The same for the yaw rate, deg/s^2 (0: HandOverYawAcceleration; never above it). */
+	/** The same for the yaw rate, deg/s^2, within the tyres' grip at the wheel furthest from the centre of mass and
+	 *  never softer than HandOverYawAcceleration for it (0: HandOverYawAcceleration, unbounded). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Holonomic|Holding", meta = (ClampMin = "0.0"))
 	float StopYawDeceleration = 0.0f;
+
+	/** How hard (cm/s^2) the last normal stop in this mode braked its motion over the ground at most: StopDeceleration
+	 *  within its bounds (HandOverAcceleration with none set). 0 before any. */
+	UFUNCTION(BlueprintPure, Category = "Holonomic|Holding")
+	float GetLastStopDecelerationCmS2() const { return static_cast<float>(LastStopDecel); }
+
+	/** ...its turning (deg/s^2). */
+	UFUNCTION(BlueprintPure, Category = "Holonomic|Holding")
+	float GetLastStopYawDecelerationDegS2() const { return static_cast<float>(LastStopYawDecel); }
+
+	/** Which of them set its motion over the ground's (Programmed: StopDeceleration, or HandOverAcceleration with none
+	 *  set; Pitch or Grip: the bound). */
+	UFUNCTION(BlueprintPure, Category = "Holonomic|Holding")
+	ERammsStopBound GetLastStopBound() const { return LastStopBound; }
 
 	// --- IRammsDriveMode ------------------------------------------------------
 	virtual FName GetDriveModeId() const override { return FName("holonomic"); }

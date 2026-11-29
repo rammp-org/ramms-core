@@ -417,9 +417,10 @@ bool FRammsDriveSpeedScaleOnTheClock::RunTest(const FString& Parameters)
 }
 
 // Catches: the holonomic mode's own stop setting (StopDeceleration, StopYawDeceleration) not used when its command is
-// let go, used harder than the hand-over rates it must stay within, or left at the hand-over rate whatever is authored.
+// let go, or left at the hand-over rate whatever is authored -- harder too: the setting is the dial (with nothing read of
+// the ground, as here, nothing bounds it; RammsDrive::PlanarBrakingDecel's bounds are Ramms.Drive.Holonomic.StopBounds).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDriveHolonomicStopSetting,
-	"Ramms.Stop.Holonomic.ItsStopIsWhatIsAuthoredWithinTheHandOverRates",
+	"Ramms.Stop.Holonomic.ItsStopIsWhatIsAuthored",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FRammsDriveHolonomicStopSetting::RunTest(const FString& Parameters)
@@ -501,7 +502,8 @@ bool FRammsDriveHolonomicStopSetting::RunTest(const FString& Parameters)
 			continue;
 		}
 		TestTrue(FString::Printf(TEXT("%s: a stop authored at half the hand-over rate brakes half as hard (%.4f against %.4f)"), What, Half, AsBefore), FMath::IsNearlyEqual(Half, 0.5 * AsBefore, 0.02 * AsBefore));
-		TestTrue(FString::Printf(TEXT("%s: one authored harder than the hand-over rate is taken as that rate (%.4f)"), What, Harder), FMath::IsNearlyEqual(Harder, AsBefore, 1.0e-6));
+		TestTrue(FString::Printf(TEXT("%s: one authored at eight times the hand-over rate brakes eight times as hard (%.4f against %.4f)"), What, Harder, AsBefore),
+			FMath::IsNearlyEqual(Harder, FMath::Min(1.0, 8.0 * AsBefore), 0.02 * FMath::Min(1.0, 8.0 * AsBefore)));
 		TestTrue(FString::Printf(TEXT("%s: the other axis' setting does not touch it (%.4f)"), What, Other), FMath::IsNearlyEqual(Other, AsBefore, 1.0e-6));
 	}
 	return true;

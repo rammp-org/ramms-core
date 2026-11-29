@@ -259,23 +259,34 @@ programmed with a deceleration. On `URammsDifferentialDriveController`
 
 | property | default | what it is |
 |---|---|---|
-| `BrakeDeceleration` | 750 cm/s² | the programmed deceleration |
+| `BrakeDeceleration` | 750 cm/s² | the programmed deceleration: the dial (author it at what the robot really stops at) |
 | `BrakeRampInSeconds` | 0.1 s | its soft start (and taper) |
 | `BrakeMotorTorqueShare` | 0.8 | the most of the drive motors' torque the stop's deceleration may ask for; the rest is the loop's that keeps the wheels on it |
 | `BrakePitchShare` | 0.8 | the share of the load on the robot's other wheels that braking may take off them: under 1 every wheel stays on the ground; 0 switches the bound off |
 
-The stop brakes at the least of the four and of what the drive wheels grip (always).
+The stop brakes at the programmed deceleration, unless a safety bound is lower: the
+torque share, the pitch share and what the drive wheels grip (always).
 `GetLastStopDecelerationCmS2()` and `GetLastStopBound()` say what the last stop
-really braked at and which bound set it. The console variables
+really braked at and which bound set it. A robot is authored with its deceleration at
+what it really stops at on level ground (read there with those two); lowering it then
+lengthens the stop and raising it shortens it, up to where a bound takes over -- on
+RAMMP Gen1 the torque share is that bound on the level already, so a harder stop needs a
+larger share too. The default of 750 asks for more than any of these robots' motors give,
+so on a robot authored with it the bounds decide. The console variables
 `ramms.Drive.BrakeTorqueShare` and `ramms.Drive.BrakePitchShare` take the two
 shares' place on every robot, for A/B runs. On a backend without a torque hold or a
 reading of the ground (Chaos) the stop is the brake ramp at `BrakeDeceleration` and
 the two shares do nothing. A robot nobody re-authors stops exactly as before.
 
 The holonomic mode ramps its body velocity to rest; `StopDeceleration` and
-`StopYawDeceleration` (`URammsHolonomicDriveController`, "Holonomic | Holding";
-0: the hand-over rates, as before) set that rate, never above the hand-over rates:
-that mode has no reading of the ground to bound a harder stop.
+`StopYawDeceleration` (`URammsHolonomicDriveController`, "Holonomic | Holding")
+set that rate, as asked, within two bounds it reads from what the robot stands on as
+the stop begins (where the backend says: MuJoCo) for the way it travels: the supports
+behind keep a fifth of their load, and the driven wheels' tyres a fifth of their grip
+(and a turn, the grip at the wheel furthest from the centre of mass); never softer than
+the hand-over rates for them. `GetLastStopDecelerationCmS2()`,
+`GetLastStopYawDecelerationDegS2()` and `GetLastStopBound()` say what the last stop
+braked at. 0: the hand-over rates, unbounded, as before they could be set.
 
 ### The emergency stop and a simulated power loss
 
