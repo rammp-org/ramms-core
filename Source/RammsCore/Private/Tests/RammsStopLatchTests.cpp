@@ -378,6 +378,25 @@ bool FRammsStopRestWatch::RunTest(const FString& Parameters)
 		}
 		TestTrue(TEXT("a paused clock: no rest is counted"), !Paused.IsAtRest(Settings));
 	}
+	{
+		// A simulation reset under a stop that stays: the watch starts over, and its first sample is a pose from before
+		// the reset (unlocked, the poses' clock can be a frame behind the reset), at 8 s; the clock then begins again at
+		// 0. Standing at its start, it is at rest half a second into the clock begun again -- not once that clock has
+		// passed 8 s.
+		FRestWatch W;
+		W.Reset(0.0);
+		W.Sample(8.0, FVector(400.0, 0.0, 0.0), 0.0, 0.0, Settings);
+		double RestAt = -1.0;
+		for (int32 k = 1; k < 40 && RestAt < 0.0; ++k)
+		{
+			W.Sample(0.0333 * k, FVector(100.0, 0.0, 0.0), 0.0, 0.0, Settings);
+			if (W.IsAtRest(Settings))
+			{
+				RestAt = 0.0333 * k;
+			}
+		}
+		TestTrue(*FString::Printf(TEXT("the clock gone back: begun again from it, at rest %.2f s in"), RestAt), RestAt >= 0.5 && RestAt <= 0.6);
+	}
 	return true;
 }
 

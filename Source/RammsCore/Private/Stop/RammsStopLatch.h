@@ -110,7 +110,8 @@ namespace RammsStop
 	{
 		/** Begin watching (a stop begins): not at rest until shown. */
 		void Reset(double Time);
-		/** One sample: the chassis' place (cm), heading (deg) and the fastest position actuator's rate now. */
+		/** One sample: the chassis' place (cm), heading (deg) and the fastest position actuator's rate now. A clock gone
+		 *  back since the last sample (a simulation reset) begins the watch again from this one. */
 		void Sample(double Time, const FVector& Place, double YawDeg, double JointRate, const FRammsStopSettings& Settings);
 		/** At rest over the last Settings.ResetRestSeconds: in that time the chassis moved and turned, and the
 		 *  position actuators travelled, less than their rates allow. Not before that much time has been watched. */

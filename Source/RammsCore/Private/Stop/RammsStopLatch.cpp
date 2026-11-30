@@ -112,6 +112,13 @@ namespace RammsStop
 		// The chassis is judged by how far it went over the rest time, not from one sample to the next: a pose read
 		// with a little noise at a high tick rate is a robot at rest.
 		const double Window = FMath::Max(static_cast<double>(Settings.ResetRestSeconds), 0.05);
+		if (bHasSample && Time < LastTime - 1e-6)
+		{
+			// The clock went back (a simulation reset; or the first sample after the watch began again was a pose from
+			// before the reset, the poses' clock a frame behind it): begun again from this sample. (Else no sample would
+			// count until the clock begun again passed the old one: seconds of "coming to rest" for a robot at rest.)
+			bHasSample = false;
+		}
 		if (!bHasSample)
 		{
 			bHasSample = true;
