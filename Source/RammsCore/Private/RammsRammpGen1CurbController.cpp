@@ -3529,17 +3529,22 @@ const TArray<RammsRammpGen1Curb::FWheelSample>& URammsRammpGen1CurbController::W
 
 FVector URammsRammpGen1CurbController::ComNow() const
 {
-	// The chassis-fixed mass (rider included) at its place ahead of the chassis origin, and each drive assembly at its
-	// hub, or as far ahead of it as its own centre of mass sits.
+	// The chassis-fixed mass (seat, rider and arm included) at its place on the chassis -- ahead of its origin, above it
+	// and to its right -- and each drive assembly at its hub, or as far ahead of it as its own centre of mass sits.
 	const USceneComponent* Chassis = Body(Config.ChassisBody);
 	if (!Chassis)
 	{
 		return FVector::ZeroVector;
 	}
-	const FVector Fixed = Chassis->GetComponentTransform().TransformPosition(FVector(Config.FixedComAheadCm, 0.0, 0.0));
+	const FVector Fixed = Chassis->GetComponentTransform().TransformPosition(FixedComLocal());
 	const FVector Off = Chassis->GetForwardVector() * Config.DriveAssemblyComFromHubCm;
 	return RammsRammpGen1Curb::CentreOfMassAt(Config.FixedMassKg, Fixed, Config.DriveAssemblyMassKg, BodyPos(Config.DriveWheelLeftBody) + Off,
 		BodyPos(Config.DriveWheelRightBody) + Off);
+}
+
+FVector URammsRammpGen1CurbController::FixedComLocal() const
+{
+	return FVector(Config.FixedComAheadCm, Config.FixedComRightCm, Config.FixedComUpCm);
 }
 
 bool URammsRammpGen1CurbController::FrameOverEdge(float& OutClearanceCm) const
@@ -3734,7 +3739,7 @@ float URammsRammpGen1CurbController::ComAheadOfAxleCm() const
 	{
 		return 0.0f;
 	}
-	const float Fixed = Along(Chassis->GetComponentTransform().TransformPosition(FVector(Config.FixedComAheadCm, 0.0, 0.0)));
+	const float Fixed = Along(Chassis->GetComponentTransform().TransformPosition(FixedComLocal()));
 	const float L = Along(BodyPos(Config.DriveWheelLeftBody)), R = Along(BodyPos(Config.DriveWheelRightBody));
 	const float Off = Config.DriveAssemblyComFromHubCm;
 	return RammsRammpGen1Curb::CentreOfMass(Config.FixedMassKg, Fixed, Config.DriveAssemblyMassKg, L + Off, R + Off) - 0.5f * (L + R);

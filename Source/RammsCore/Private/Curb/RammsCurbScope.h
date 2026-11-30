@@ -44,6 +44,8 @@ namespace RammsCurb
 		inline constexpr FColor Measured(0, 220, 255);
 		inline constexpr FColor Planned(230, 90, 255);
 		inline constexpr FColor Rider(150, 240, 110);
+		// The physics' own centre of mass, support and margin, beside the model's (Ramms.Curb.DebugPhysicsCom).
+		inline constexpr FColor Physics(255, 110, 190);
 		// A wheel's state in a crossing: on the ground, going up, clear of it, coming down, pressed down to take load,
 		// held or idle.
 		inline constexpr FColor Planted(90, 210, 120);
@@ -110,7 +112,8 @@ namespace RammsCurb
 		/** The base's inclination measured and planned (deg). */
 		Tilt,
 		TiltPlanned,
-		/** The stability margin measured and planned (cm). */
+		/** The stability margin measured and planned (cm): Gen2's braking or
+		 *  speeding up (the crossing's dynamic margin), Gen1's standing. */
 		Margin,
 		MarginPlanned,
 
@@ -144,6 +147,13 @@ namespace RammsCurb
 		/** The translators' travel (cm, + forward), measured and commanded. */
 		Translator,
 		TranslatorCommand,
+
+		// Either robot's, with Ramms.Curb.DebugPhysicsCom: the same margins from the physics' own centre of mass and
+		// what bears (RammsCurb::FPhysicsStability), to hold the model's against.
+		/** The margin Margin plots, the physics'. */
+		MarginPhysics,
+		/** Gen1's ComAheadOfAxle, the physics' centre of mass's. */
+		ComAheadOfAxlePhysics,
 		Num,
 	};
 	static_assert(static_cast<int32>(EGraphSeries::Num) <= 32, "FDebugGraphSample::Valid has a bit per series");

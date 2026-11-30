@@ -17,6 +17,7 @@
 #include "Curb/RammsCurbSafety.h"
 #include "Curb/RammsCurbScope.h"
 #include "Curb/RammsCurbSpeedLaw.h"
+#include "Curb/RammsCurbStabilityView.h"
 #include "Curb/RammsCurbTerrainFit.h"
 #include "Debug/DebugDrawService.h"
 #include "Engine/World.h"
@@ -975,11 +976,7 @@ bool URammsCurbNegotiationController::ResolveSeat(FString& OutReason)
 		return false;
 	}
 	RammsCurb::FModelSeat& S = Model->Seat;
-	S.bHas = true;
-	S.ZeroPivot = Zero.Pivot;
-	S.MechanismMassKg = Seat.MechanismMassKg;
-	S.PayloadMassKg = Seat.PayloadMassKg;
-	S.PayloadOffset = Seat.PayloadOffsetCm;
+	RammsCurb::ModelSeatLumps(Seat, Zero.Pivot, S);
 	S.HeightCm = SeatState.HeightCm;
 	S.XRange = SeatState.XRange;
 	S.MaxPitchRad = FMath::DegreesToRadians(static_cast<double>(Seat.MaxPitchDeg));
@@ -1493,7 +1490,10 @@ float URammsCurbNegotiationController::PlannedMargin(const FAxleGoal Goals[3], f
 		P.bSupport = Goal.Goal == ELegGoal::Support || (Goal.Goal == ELegGoal::Hold && !bStartsLifted[A]);
 		P.Gradient = Local(Goal.bFar ? ActiveTerrain.Far : ActiveTerrain.Near);
 	}
-	const RammsCurb::FPoseMargin M = RammsCurb::PoseMargin(*Model, Pose, Tuning.Acceleration, Tuning.Deceleration);
+	// The seat where it stands: the per-axle gait never moves it (its centre of mass is not the seat's zero pose's).
+	RammsCurb::FMeasuredSeat SeatNow;
+	MeasuredSeat(SeatNow);
+	const RammsCurb::FPoseMargin M = RammsCurb::PoseMargin(*Model, Pose, SeatNow, Tuning.Acceleration, Tuning.Deceleration);
 	return static_cast<float>(bStanding ? M.StaticCm : M.DynamicCm);
 }
 
@@ -8009,20 +8009,33 @@ bool URammsCurbNegotiationController::MeasureSwingClearance(float& OutCm) const
 
 bool URammsCurbNegotiationController::MeasureStabilityMargin(float& OutCm) const
 {
+	RammsCurb::FStabilityReading Reading;
+	if (!MeasureStability(Reading))
+	{
+		return false;
+	}
+	OutCm = static_cast<float>(Reading.Margin.DynamicCm);
+	return true;
+}
+
+bool URammsCurbNegotiationController::MeasureStability(RammsCurb::FStabilityReading& Out, bool bSeatAtZero) const
+{
 	// Two-dimensional, in the world: the robot model's centre of mass at the
-	// legs as measured, through the chassis as measured, straight down; the
-	// contacts of the wheels planted, each where its tread, as the chassis
-	// tilts it, meets the surface it stands on; braking or speeding up along
-	// the chassis' heading.
+	// legs as measured and the seat as measured (its mechanism and its rider
+	// move with its pivot, the rider turns with its platform), through the
+	// chassis as measured, straight down; the contacts of the wheels planted,
+	// each where its tread, as the chassis tilts it, meets the surface it
+	// stands on; braking or speeding up along the chassis' heading.
+	Out = RammsCurb::FStabilityReading();
 	if (!Model || Model->Legs.Num() != Legs.Num() || LegState.Num() != Legs.Num())
 	{
 		return false;
 	}
-	RammsCurb::FChassisFrame Frame;
-	Frame.Origin = ChassisOriginWorld;
-	Frame.X = ChassisAxisX;
-	Frame.Y = ChassisAxisY;
-	Frame.Z = ChassisAxisZ;
+	Out.bCrossing = true;
+	Out.Frame.Origin = ChassisOriginWorld;
+	Out.Frame.X = ChassisAxisX;
+	Out.Frame.Y = ChassisAxisY;
+	Out.Frame.Z = ChassisAxisZ;
 	TArray<FVector2D, TInlineAllocator<8>>				   XZ;
 	TArray<RammsCurb::FMeasuredWheel, TInlineAllocator<8>> Wheels;
 	for (int32 i = 0; i < Legs.Num(); ++i)
@@ -8033,9 +8046,9 @@ bool URammsCurbNegotiationController::MeasureStabilityMargin(float& OutCm) const
 		W.Centre = State.WheelWorld;
 		W.bSupport = State.bHasWorld && IsLegPlanted(i);
 		W.Gradient = (State.bOnFar ? ActiveTerrain.Far : ActiveTerrain.Near).Gradient;
+		Out.Support.Add(W.bSupport);
 	}
-	RammsCurb::FMeasuredSeat SeatNow;
-	MeasuredSeat(SeatNow);
+	MeasuredSeat(Out.Seat);
 	// (The running crossing's, as its plan and executor take them -- the
 	// slider moved since shapes the next crossing.)
 	FVector2D MarginDyn = RammsCurb::MarginDynamics(Tuning, IsNegotiating() ? (bPerWheelCrossing ? CrossingTuning() : Tuning) : GetCrossingTuning());
@@ -8045,14 +8058,155 @@ bool URammsCurbNegotiationController::MeasureStabilityMargin(float& OutCm) const
 		MarginDyn = FVector2D(FMath::Max(static_cast<double>(EIn.Tuning.Acceleration), EIn.MarginAcceleration),
 			FMath::Max(static_cast<double>(EIn.Tuning.Deceleration), EIn.MarginDeceleration));
 	}
-	const RammsCurb::FPoseMargin M = RammsCurb::MeasuredMargin(*Model, Frame, XZ, Wheels, SeatNow, FVector2D(ChassisForward.X, ChassisForward.Y),
-		MarginDyn.X, MarginDyn.Y);
-	if (M.Support == 0)
+	Out.Heading = FVector2D(ChassisForward.X, ChassisForward.Y);
+	Out.Acceleration = MarginDyn.X;
+	Out.Deceleration = MarginDyn.Y;
+	Out.Margin = RammsCurb::MeasuredMargin(*Model, Out.Frame, XZ, Wheels, Out.Seat, Out.Heading, Out.Acceleration, Out.Deceleration, &Out.Contacts);
+	if (bSeatAtZero)
+	{
+		Out.MarginSeatAtZero =
+			RammsCurb::MeasuredMargin(*Model, Out.Frame, XZ, Wheels, RammsCurb::FMeasuredSeat(), Out.Heading, Out.Acceleration, Out.Deceleration);
+	}
+	Out.bValid = Out.Margin.Support > 0;
+	return Out.bValid;
+}
+
+bool URammsCurbNegotiationController::MeasureIdleStability(RammsCurb::FStabilityReading& Out, TConstArrayView<FVector> Normals, bool bSeatAtZero)
+{
+	Out = RammsCurb::FStabilityReading();
+	const URammsRobotBaseComponent* Base = EnsureBase();
+	const AActor*					Owner = GetOwner();
+	if (!DebugState || !Base || !Owner)
 	{
 		return false;
 	}
-	OutCm = static_cast<float>(M.DynamicCm);
-	return true;
+	RammsCurb::FDebugViewState& S = *DebugState;
+	if (!S.bIdleModelTried)
+	{
+		// The model as the crossing builds its own (ResolveLegs, ResolveSeat), built here once, apart from it: each
+		// 5-bar's zero pose from its controller, the seat's lumps at its zero pose.
+		S.bIdleModelTried = true;
+		S.IdleFiveBars.Init(nullptr, Legs.Num());
+		TArray<FVector2D> ZeroPoses;
+		ZeroPoses.Init(FVector2D::ZeroVector, Legs.Num());
+		for (int32 i = 0; i < Legs.Num(); ++i)
+		{
+			if (Legs[i].Kind != ERammsCurbLegKind::FiveBar)
+			{
+				continue;
+			}
+			for (UActorComponent* Component : Owner->GetComponents())
+			{
+				const URamms5BarLinkageController* FiveBar = Cast<URamms5BarLinkageController>(Component);
+				if (FiveBar && FiveBar->GetFName() == Legs[i].FiveBarComponent)
+				{
+					S.IdleFiveBars[i] = FiveBar;
+					RammsCurb::FiveBarZeroPose(*FiveBar, ZeroPoses[i]);
+					break;
+				}
+			}
+			if (!S.IdleFiveBars[i].IsValid())
+			{
+				S.IdleModelWhy = FString::Printf(TEXT("leg '%s': no 5-bar controller named '%s'"), *Legs[i].Name.ToString(), *Legs[i].FiveBarComponent.ToString());
+				return false;
+			}
+		}
+		if (!RammsCurb::BuildRobotModel(Legs, Tuning, ZeroPoses, S.IdleModel, S.IdleModelWhy))
+		{
+			return false;
+		}
+		if (Seat.IsSet())
+		{
+			const RammsCurb::FSeatPose Zero = RammsCurb::SeatForward(Seat, FVector2D::ZeroVector);
+			if (Zero.bValid)
+			{
+				RammsCurb::ModelSeatLumps(Seat, Zero.Pivot, S.IdleModel.Seat);
+				S.IdleSeatLinkAngle0 = Zero.LinkAngle;
+			}
+		}
+		S.bIdleModel = true;
+	}
+	if (!S.bIdleModel || S.IdleModel.Legs.Num() != Legs.Num())
+	{
+		return false;
+	}
+
+	// The chassis from its crank pivots, as Measure has it.
+	TArray<RammsCurb::FPivotSample, TInlineAllocator<4>> Pivots;
+	RammsCurb::FPivotAttitude							 A;
+	if (!RammsCurb::GatherPivots(*Base, Legs, Pivots) || !RammsCurb::AttitudeFromPivots(Pivots, A) || A.Count <= 0)
+	{
+		return false;
+	}
+	Out.Frame = RammsCurb::ChassisFrameFrom(A.Forward, A.PitchRad, A.RollRad, A.SumWorld / A.Count,
+		FVector(A.MeanLocal.X, A.SumWheelY / A.Count, A.MeanLocal.Y));
+
+	// Each leg where its motors put it, its wheel where it is, on the ground where it stands on it.
+	TArray<FVector2D, TInlineAllocator<8>>				   XZ;
+	TArray<RammsCurb::FMeasuredWheel, TInlineAllocator<8>> Wheels;
+	for (int32 i = 0; i < Legs.Num(); ++i)
+	{
+		const FRammsCurbLeg& Leg = Legs[i];
+		FVector2D			 At = FVector2D::ZeroVector;
+		if (Leg.Kind == ERammsCurbLegKind::FourBar)
+		{
+			FString Unused;
+			if (!MeasureFourBar(*Base, Leg, At, Unused))
+			{
+				return false;
+			}
+		}
+		else
+		{
+			const URamms5BarLinkageController* FiveBar = S.IdleFiveBars.IsValidIndex(i) ? S.IdleFiveBars[i].Get() : nullptr;
+			bool							   bClosed = false;
+			At = FiveBar ? FiveBar->GetCurrentEndpointChecked(bClosed) : FVector2D::ZeroVector;
+			if (!bClosed)
+			{
+				return false;
+			}
+		}
+		FTransform Wheel;
+		if (!Base->GetMotorTransform(Leg.Wheel.MotorId, Wheel))
+		{
+			return false;
+		}
+		XZ.Add(At);
+		RammsCurb::FMeasuredWheel& W = Wheels.AddDefaulted_GetRef();
+		W.Centre = Wheel.GetLocation();
+		double Ground = 0.0;
+		W.bSupport = TraceSurface(W.Centre, W.Centre.Z + Leg.WheelRadiusCm, W.Centre.Z - Leg.WheelRadiusCm - 100.0, Ground)
+			&& W.Centre.Z - Leg.WheelRadiusCm - Ground <= ContactToleranceCm;
+		const FVector N = Normals.IsValidIndex(i) ? Normals[i] : FVector::ZeroVector;
+		W.Gradient = N.Z > 0.1 ? FVector2D(-N.X / N.Z, -N.Y / N.Z) : FVector2D::ZeroVector;
+		Out.Support.Add(W.bSupport);
+	}
+
+	// The seat, as MeasuredSeat reads it.
+	if (S.IdleModel.Seat.bHas)
+	{
+		const FVector2D			   Angles(Base->GetMotorValue(Seat.Linkage.ProximalMotorA), Base->GetMotorValue(Seat.Linkage.ProximalMotorB));
+		const RammsCurb::FSeatPose P = RammsCurb::SeatForward(Seat, Angles);
+		if (P.bValid)
+		{
+			Out.Seat.bValid = true;
+			Out.Seat.Pivot = P.Pivot;
+			Out.Seat.PitchRad = RammsCurb::SeatPlatformPitch(Seat, P.LinkAngle, S.IdleSeatLinkAngle0,
+				Seat.TiltMotor.IsNone() ? 0.0 : static_cast<double>(Base->GetMotorValue(Seat.TiltMotor)));
+		}
+	}
+	const FVector2D MarginDyn = RammsCurb::MarginDynamics(Tuning, GetCrossingTuning());
+	Out.Heading = FVector2D(A.Forward.X, A.Forward.Y).GetSafeNormal();
+	Out.Acceleration = MarginDyn.X;
+	Out.Deceleration = MarginDyn.Y;
+	Out.Margin = RammsCurb::MeasuredMargin(S.IdleModel, Out.Frame, XZ, Wheels, Out.Seat, Out.Heading, Out.Acceleration, Out.Deceleration, &Out.Contacts);
+	if (bSeatAtZero)
+	{
+		Out.MarginSeatAtZero = RammsCurb::MeasuredMargin(S.IdleModel, Out.Frame, XZ, Wheels, RammsCurb::FMeasuredSeat(), Out.Heading,
+			Out.Acceleration, Out.Deceleration);
+	}
+	Out.bValid = Out.Margin.Support > 0;
+	return Out.bValid;
 }
 
 void URammsCurbNegotiationController::RecordRunTick(float DeltaTime, float LegErrorCm)

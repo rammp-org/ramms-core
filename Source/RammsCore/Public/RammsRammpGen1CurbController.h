@@ -152,6 +152,13 @@ struct RAMMSCORE_API FRammsRammpGen1CurbConfig
 	float FixedMassKg = 133.0f;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb|Mass")
 	float FixedComAheadCm = 30.0f;
+	/** The chassis-fixed mass's centre of mass above the chassis origin (cm), at the reference pose: pitched or rolled, its
+	 *  ground point is not under the chassis origin's line (the seat and its rider sit well above it). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb|Mass")
+	float FixedComUpCm = 0.0f;
+	/** The chassis-fixed mass's centre of mass to the right (+Y) of the chassis origin (cm), at the reference pose. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb|Mass")
+	float FixedComRightCm = 0.0f;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb|Mass", meta = (ClampMin = "0.0"))
 	float DriveAssemblyMassKg = 14.5f;
 	/** A drive assembly's centre of mass ahead of its wheel's hub (cm; negative behind), at the reference pose. */
@@ -638,8 +645,16 @@ private:
 	/** SampleWheels' wheels, measured once a tick (at the first call in it) and kept for the rest of it: the crossing's
 	 *  measurements, the graphs and the robot layer each want them. */
 	const TArray<RammsRammpGen1Curb::FWheelSample>& WheelsThisTick() const;
-	/** The centre of mass of the config's mass model (world): the chassis-fixed mass, and each drive assembly at its hub. */
+	/** The centre of mass of the config's mass model (world): the chassis-fixed mass at its place on the chassis
+	 *  (FixedComLocal), and each drive assembly at its hub. */
 	FVector ComNow() const;
+	/** The chassis-fixed mass's centre of mass in the chassis's frame (cm): FixedComAheadCm, FixedComRightCm, FixedComUpCm. */
+	FVector FixedComLocal() const;
+	/** The physics' own centre of mass and what bears, where the backend reports them and Ramms.Curb.DebugPhysicsCom or the
+	 *  stability trace asks (RammsRammpGen1CurbDebug.cpp): kept in DebugState for the robot layer and the graphs. */
+	void ReadDebugPhysics();
+	/** One line of the stability trace (RammsCurb::StabilityTracePath). */
+	void WriteStabilityTrace(const FString& Path) const;
 	/** Where the frame's underside (Config.Frame*) crosses the edge's line, its least height over the upper level (cm,
 	 *  negative: into the curb); false while it is not over the edge. */
 	bool FrameOverEdge(float& OutClearanceCm) const;
@@ -672,8 +687,9 @@ private:
 	/** A layer drawn in the world wants its colour key. */
 	bool WantsDebugKey() const;
 	/** The rear-lift rule's centre of mass ahead of the drive axle (cm), Com the centre of mass: in a crossing as the rule
-	 *  measures it, along the edge's normal; along the chassis's heading otherwise. */
-	float ComAheadForView(const FVector& Com) const;
+	 *  measures it, along the edge's normal (bAsModelled: the rule's own figure, from the mass model; else Com's, against
+	 *  the drive hubs); along the chassis's heading otherwise. */
+	float ComAheadForView(const FVector& Com, bool bAsModelled = true) const;
 
 	// The rolling crossing (Style Blended). Each pair's state, by ESupport.
 	enum class EPair : uint8

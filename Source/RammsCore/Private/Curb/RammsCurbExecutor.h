@@ -742,8 +742,14 @@ namespace RammsCurb
 		/** The chassis off its commanded height (cm, the steady offset taken out). */
 		double ChassisOffCm = 0.0;
 		/** The margin the plan has here, and the one measured (cm); the centre
-		 *  wheels' fore/aft, planned and measured (cm; -Y side, +Y side). */
+		 *  wheels' fore/aft, planned and measured (cm; -Y side, +Y side). The
+		 *  plan has no margin of its own in the level-in (its samples there are
+		 *  the drive stance's, not planned poses: PlanMarginCm 0 and bPlanMargin
+		 *  false). Both are the dynamic margin, braking or speeding up as the
+		 *  plan's MarginAccel and MarginDecel have it, the seat where it is
+		 *  planned and where it is measured. */
 		double	  PlanMarginCm = 0.0;
+		bool	  bPlanMargin = false;
 		double	  LiveMarginCm = 0.0;
 		FVector2D PlanX = FVector2D::ZeroVector;
 		FVector2D LiveX = FVector2D::ZeroVector;
@@ -1450,6 +1456,10 @@ namespace RammsCurb
 		double CanFinishFromCm = -1.0;
 		/** The least measured dynamic margin over the run (cm). */
 		double MinMarginCm = TNumericLimits<double>::Max();
+		/** Ticks the plan had a margin of its own where the robot was (FExecDiag::bPlanMargin): in the approach (the
+		 *  drive stance, not a planned pose: none), and after it. */
+		int32 PlanMarginTicksInApproach = 0;
+		int32 PlanMarginTicksAfterApproach = 0;
 		/** The largest base tilt (deg) the support legs' errors give. */
 		double MaxTiltDeg = 0.0;
 		/** The fastest the base turned (deg/s, pitch and roll together, over

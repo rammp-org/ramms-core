@@ -82,6 +82,9 @@ struct FRammsRammpGen1CurbTestAccess
 	static constexpr int32 ElevatorR = URammsRammpGen1CurbController::ElevatorR;
 	static constexpr int32 FrontArmLift = URammsRammpGen1CurbController::FrontArmLift;
 	static constexpr int32 RearLiftLift = URammsRammpGen1CurbController::RearLiftLift;
+	/** The mass model's centre of mass (world), and ahead of the drive axle as the rear-lift rule reads it (cm). */
+	static FVector ComNow(const URammsRammpGen1CurbController& Curb) { return Curb.ComNow(); }
+	static float   ComAheadOfAxle(const URammsRammpGen1CurbController& Curb) { return Curb.ComAheadOfAxleCm(); }
 };
 
 namespace RammsLevelGen1Tests
@@ -2888,6 +2891,41 @@ bool FRammsCurbGen1BegunOnTheMove::RunTest(const FString& Parameters)
 		}
 	}
 	TestEqual(TEXT("every stepped case was run"), Stepped, 12);
+	return true;
+}
+
+// Catches: a mass model that puts the chassis-fixed mass -- the seat, the rider and the arm -- at the chassis origin's
+// height and on its middle line: pitched, its ground point is then where a centre of mass 30 cm up is not, and the
+// rear-lift rule, the margin and the debug view's sphere read it there.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsRammpGen1CurbFixedMassHeight,
+	"Ramms.Curb.RammpGen1.FixedMassHeight",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsRammpGen1CurbFixedMassHeight::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelGen1Tests;
+	FGen1Rig R(/*bWithLevel=*/false);
+	if (!TestTrue(TEXT("the made-up Gen1"), R.IsReady()))
+	{
+		return false;
+	}
+	// Pitched 10 deg nose up, the drive axle square to the edge (Along's normal, +X).
+	R.PoseAt(FVector2D(10.0, 0.0));
+	const FVector Low = FRammsRammpGen1CurbTestAccess::ComNow(*R.Curb);
+	const float	  LowAhead = FRammsRammpGen1CurbTestAccess::ComAheadOfAxle(*R.Curb);
+	R.Curb->Config.FixedComUpCm = 30.0f;
+	R.Curb->Config.FixedComRightCm = 2.0f;
+	const FVector High = FRammsRammpGen1CurbTestAccess::ComNow(*R.Curb);
+	const float	  HighAhead = FRammsRammpGen1CurbTestAccess::ComAheadOfAxle(*R.Curb);
+	// The fixed 100 kg of 120 moved 30 up and 2 right on the chassis.
+	const double  Share = 100.0 / 120.0;
+	const FVector Expected = R.Bodies.FindRef(TEXT("chassis"))->GetComponentTransform().TransformVector(FVector(0.0, 2.0, 30.0)) * Share;
+	TestTrue(*FString::Printf(TEXT("the centre of mass moved %s with the fixed mass's height and place across (%s expected)"), *(High - Low).ToString(), *Expected.ToString()),
+		(High - Low).Equals(Expected, 1e-3));
+	TestTrue(*FString::Printf(TEXT("... its ground point %.2f cm further aft, as 30 cm up pitched 10 deg nose up puts it"), Low.X - High.X),
+		FMath::IsNearlyEqual(Low.X - High.X, Share * 30.0 * FMath::Sin(FMath::DegreesToRadians(10.0)), 1e-3));
+	TestTrue(*FString::Printf(TEXT("the rear-lift rule reads it %.2f cm less ahead of the drive axle"), LowAhead - HighAhead),
+		FMath::IsNearlyEqual(static_cast<double>(LowAhead - HighAhead), Low.X - High.X, 1e-3));
 	return true;
 }
 

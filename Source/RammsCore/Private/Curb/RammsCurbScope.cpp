@@ -200,11 +200,14 @@ namespace RammsCurb
 			{
 				continue;
 			}
+			// Its value now: none where the newest sample has none (a series that has stopped -- the plan's margin once
+			// the crossing is over -- is not read as holding its last value), though it is still keyed while drawn.
 			for (int32 k = Samples.Num() - 1; k >= 0; --k)
 			{
 				if (Samples[k].Has(L.Series))
 				{
-					Tx += P.Text(Tx, Y, FString::Printf(TEXT("%s %.1f"), L.Name, Samples[k].Get(L.Series)), L.Colour) + 12.0f;
+					const FString Value = k == Samples.Num() - 1 ? FString::Printf(TEXT("%.1f"), Samples[k].Get(L.Series)) : FString(TEXT("-"));
+					Tx += P.Text(Tx, Y, FString::Printf(TEXT("%s %s"), L.Name, *Value), L.Colour) + 12.0f;
 					break;
 				}
 			}

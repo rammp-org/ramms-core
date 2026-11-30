@@ -505,6 +505,21 @@ namespace RammsCurb
 
 	FPoseMargin PoseMargin(const FRobotModel& Model, TConstArrayView<FPoseLeg> Pose, double Acceleration, double Deceleration)
 	{
+		return PoseMargin(Model, Pose, FMeasuredSeat(), Acceleration, Deceleration);
+	}
+
+	void ModelSeatLumps(const FRammsCurbSeat& Seat, const FVector2D& ZeroPivot, FModelSeat& Out)
+	{
+		Out.bHas = true;
+		Out.ZeroPivot = ZeroPivot;
+		Out.MechanismMassKg = Seat.MechanismMassKg;
+		Out.PayloadMassKg = Seat.PayloadMassKg;
+		Out.PayloadOffset = Seat.PayloadOffsetCm;
+	}
+
+	FPoseMargin PoseMargin(const FRobotModel& Model, TConstArrayView<FPoseLeg> Pose, const FMeasuredSeat& Seat, double Acceleration,
+		double Deceleration)
+	{
 		FPoseMargin							   Out;
 		TArray<FVector2D, TInlineAllocator<8>> XZ;
 		TArray<FVector2D, TInlineAllocator<8>> Contacts;
@@ -522,7 +537,7 @@ namespace RammsCurb
 			Contacts.Add(FVector2D(C.X, C.Y));
 			Ground += C.Z;
 		}
-		Out.CenterOfMass = Model.CenterOfMassAt(XZ);
+		Out.CenterOfMass = Seat.bValid && Model.Seat.bHas ? Model.CenterOfMassAt(XZ, Seat.Pivot, Seat.PitchRad) : Model.CenterOfMassAt(XZ);
 		Out.Support = Contacts.Num();
 		if (Contacts.Num() == 0)
 		{
@@ -558,11 +573,16 @@ namespace RammsCurb
 	}
 
 	FPoseMargin MeasuredMargin(const FRobotModel& Model, const FChassisFrame& Frame, TConstArrayView<FVector2D> LegXZ,
-		TConstArrayView<FMeasuredWheel> Wheels, const FMeasuredSeat& Seat, const FVector2D& Heading, double Acceleration, double Deceleration)
+		TConstArrayView<FMeasuredWheel> Wheels, const FMeasuredSeat& Seat, const FVector2D& Heading, double Acceleration, double Deceleration,
+		TArray<FVector, TInlineAllocator<8>>* OutContacts)
 	{
 		FPoseMargin							 Out;
 		TArray<FVector, TInlineAllocator<8>> All;
 		MeasuredContacts(Model, Frame, LegXZ, Wheels, Seat, Out.CenterOfMass, All);
+		if (OutContacts)
+		{
+			*OutContacts = All;
+		}
 		TArray<FVector2D, TInlineAllocator<8>> Contacts;
 		double								   Ground = 0.0;
 		for (int32 i = 0; i < All.Num(); ++i)

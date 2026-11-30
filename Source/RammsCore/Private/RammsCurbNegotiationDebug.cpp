@@ -18,10 +18,12 @@
 #include "Curb/RammsCurbRunStats.h"
 #include "Curb/RammsCurbSafety.h"
 #include "Curb/RammsCurbSchedule.h"
+#include "Curb/RammsCurbStabilityView.h"
 #include "Curb/RammsCurbScope.h"
 #include "DrawDebugHelpers.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "RammsActuationBackend.h"
 #include "RammsRobotBaseComponent.h"
 
 // --- the sums the view draws from (tested in RammsCurbDebugViewTests) -----------
@@ -215,6 +217,88 @@ void URammsCurbNegotiationController::RecordDebugProbes(const RammsCurb::FExecMe
 	}
 }
 
+void URammsCurbNegotiationController::ReadDebugStability(bool bPhysics)
+{
+	RammsCurb::FDebugViewState& S = *DebugState;
+	const bool					bTrace = !RammsCurb::StabilityTracePath().IsEmpty();
+	S.Physics = RammsCurb::FPhysicsStability();
+	// The physics: where its mass is now (the shortest window: one step), what bears over 50 ms.
+	const URammsRobotBaseComponent*	   Base = EnsureBase();
+	TArray<FName, TInlineAllocator<8>> Wheels;
+	for (const FRammsCurbLeg& Leg : Legs)
+	{
+		Wheels.Add(Leg.Wheel.MotorId);
+	}
+	FRammsGroundSupport Now, Over;
+	const bool			bGround = bPhysics && Base && Base->GetGroundSupport(Wheels, 0.0f, Now) && Base->GetGroundSupport(Wheels, 0.05f, Over)
+		&& Over.Wheels.Num() == Legs.Num();
+	// The crossing's own while it measures; afresh while none runs -- and on the tick a crossing is asked for, before
+	// its first step has measured where its wheels stand (each reads as on the ground until then).
+	if (((IsNegotiating() && Elapsed > 0.0) || bStopping) && LegState.Num() == Legs.Num())
+	{
+		MeasureStability(S.Stability, bTrace);
+	}
+	else
+	{
+		TArray<FVector, TInlineAllocator<8>> Normals;
+		for (int32 i = 0; bGround && i < Over.Wheels.Num(); ++i)
+		{
+			Normals.Add(Over.Wheels[i].bBearing ? Over.Wheels[i].Normal : FVector::ZeroVector);
+		}
+		MeasureIdleStability(S.Stability, Normals, bTrace);
+	}
+	if (bGround)
+	{
+		const FVector2D Dyn = RammsCurb::MarginDynamics(Tuning, GetCrossingTuning());
+		const bool		bR = S.Stability.bValid;
+		RammsCurb::PhysicsStabilityOf(Now, Over, bR ? S.Stability.Heading : FVector2D(ChassisForward.X, ChassisForward.Y).GetSafeNormal(),
+			bR ? S.Stability.Acceleration : Dyn.X, bR ? S.Stability.Deceleration : Dyn.Y, S.Physics);
+	}
+}
+
+void URammsCurbNegotiationController::WriteStabilityTrace(const FString& Path) const
+{
+	const RammsCurb::FStabilityReading& R = DebugState->Stability;
+	const RammsCurb::FPhysicsStability& P = DebugState->Physics;
+	const URammsRobotBaseComponent*		Base = EnsureBase();
+	const bool							bRunning = bPerWheelCrossing && Executor && Executor->IsRunning();
+	FString								Line = FString::Printf(TEXT("{\"robot\":\"%s\",\"kind\":\"gen2\",\"t\":%.4f,\"phase\":\"%s\",\"crossing\":%s,\"live\":%.3f"),
+									*GetNameSafe(GetOwner()), Base ? Base->GetSimulationTime() : -1.0, *StaticEnum<ERammsCurbPhase>()->GetNameStringByValue(static_cast<int64>(Phase)),
+		R.bCrossing ? TEXT("true") : TEXT("false"), LiveMarginCm);
+	if (bRunning)
+	{
+		const RammsCurb::FExecDiag& D = Executor->GetDiag();
+		Line += FString::Printf(TEXT(",\"plan\":%s"), D.bPlanMargin ? *FString::Printf(TEXT("%.3f"), D.PlanMarginCm) : TEXT("null"));
+	}
+	if (R.bValid)
+	{
+		Line += FString::Printf(TEXT(",\"frame\":%s,\"accel\":[%.1f,%.1f],\"heading\":[%.5f,%.5f]"), *RammsCurb::TraceFrame(R.Frame), R.Acceleration, R.Deceleration,
+			R.Heading.X, R.Heading.Y);
+		if (R.Seat.bValid)
+		{
+			Line += FString::Printf(TEXT(",\"seat\":[%.2f,%.2f,%.3f]"), R.Seat.Pivot.X, R.Seat.Pivot.Y, FMath::RadiansToDegrees(R.Seat.PitchRad));
+		}
+		Line += FString::Printf(TEXT(",\"model\":%s,\"model_seat0\":%s"), *RammsCurb::TraceMargin(R.Margin), *RammsCurb::TraceMargin(R.MarginSeatAtZero));
+		FString Support, Contacts;
+		for (int32 i = 0; i < R.Support.Num() && i < R.Contacts.Num(); ++i)
+		{
+			Support += FString::Printf(TEXT("%s%d"), i ? TEXT(",") : TEXT(""), R.Support[i] ? 1 : 0);
+			Contacts += FString::Printf(TEXT("%s%s"), i ? TEXT(",") : TEXT(""), *RammsCurb::TraceVector(R.Contacts[i]));
+		}
+		Line += FString::Printf(TEXT(",\"support\":[%s],\"contacts\":[%s]"), *Support, *Contacts);
+	}
+	if (P.bValid)
+	{
+		FString Points;
+		for (int32 k = 0; k < P.Points.Num(); ++k)
+		{
+			Points += FString::Printf(TEXT("%s[%.2f,%.2f,%.2f,%d]"), k ? TEXT(",") : TEXT(""), P.Points[k].X, P.Points[k].Y, P.Points[k].Z, P.Wheel[k]);
+		}
+		Line += FString::Printf(TEXT(",\"physics\":%s,\"mass\":%.2f,\"bearing\":[%s]"), *RammsCurb::TraceMargin(P.Margin), P.MassKg, *Points);
+	}
+	RammsCurb::AppendStabilityTrace(Path, Line + TEXT("}"));
+}
+
 void URammsCurbNegotiationController::TickDebugView(float DeltaTime)
 {
 	if (!DebugState)
@@ -223,6 +307,22 @@ void URammsCurbNegotiationController::TickDebugView(float DeltaTime)
 	}
 	RammsCurb::FDebugViewState& S = *DebugState;
 	const UWorld*				World = GetWorld();
+	// This tick's stability, for the robot layer and the graphs -- and for the
+	// development trace, which writes it with the view off too.
+	const FString TracePath = World && World->IsGameWorld() ? RammsCurb::StabilityTracePath() : FString();
+	if (World && (DebugView.bRobot || DebugView.bGraphs || !TracePath.IsEmpty()))
+	{
+		ReadDebugStability(RammsCurb::WantsPhysicsCentreOfMass() || !TracePath.IsEmpty());
+		if (!TracePath.IsEmpty())
+		{
+			WriteStabilityTrace(TracePath);
+		}
+	}
+	else
+	{
+		S.Stability = RammsCurb::FStabilityReading();
+		S.Physics = RammsCurb::FPhysicsStability();
+	}
 	if (!World || !DebugView.AnyOn())
 	{
 		S.Probes.Reset();
@@ -297,8 +397,21 @@ void URammsCurbNegotiationController::TickDebugView(float DeltaTime)
 		{
 			const FVector2D Planned = Executor->GetPlannedAttitude();
 			G.Set(EGraphSeries::TiltPlanned, static_cast<float>(Inclination(Planned.X, Planned.Y)));
-			G.Set(EGraphSeries::Margin, LiveMarginCm);
-			G.Set(EGraphSeries::MarginPlanned, static_cast<float>(Executor->GetDiag().PlanMarginCm));
+			// (None in the level-in: the plan's samples there are the drive stance's, not planned poses.)
+			if (Executor->GetDiag().bPlanMargin)
+			{
+				G.Set(EGraphSeries::MarginPlanned, static_cast<float>(Executor->GetDiag().PlanMarginCm));
+			}
+		}
+		// The margin the crossing measures while one runs (GetStabilityMargin's), the same measured afresh while none
+		// does; the physics' own beside it where asked for -- each braking or speeding up as the plan's is.
+		if (S.Stability.bValid)
+		{
+			G.Set(EGraphSeries::Margin, static_cast<float>(S.Stability.Margin.DynamicCm));
+		}
+		if (S.Physics.bValid && S.Physics.Margin.Support > 0 && RammsCurb::WantsPhysicsCentreOfMass())
+		{
+			G.Set(EGraphSeries::MarginPhysics, static_cast<float>(S.Physics.Margin.DynamicCm));
 		}
 		RammsCurb::AddGraphSample(S.Graph, G, DebugView.GraphSeconds);
 	}
@@ -757,74 +870,90 @@ void URammsCurbNegotiationController::DrawDebugRobot(const UWorld* World) const
 		}
 	}
 
-	// Stability, while crossing: the support polygon -- the contacts of the
-	// wheels carrying the robot -- and the centre of mass over it.
-	if (bFresh && Model && Model->Legs.Num() == Legs.Num())
+	// Stability: the support polygon -- the contacts of the wheels carrying the
+	// robot -- and the centre of mass over it, as the crossing measures them
+	// (seat and rider where the seat is), or measured afresh while none runs
+	// (ReadDebugStability); and, where asked, the physics' own beside them.
+	const RammsCurb::FStabilityReading& R = DebugState->Stability;
+	if (R.bValid && R.Contacts.Num() == Legs.Num() && R.Support.Num() == Legs.Num())
 	{
-		TArray<FVector2D, TInlineAllocator<8>>				   XZ;
-		TArray<RammsCurb::FMeasuredWheel, TInlineAllocator<8>> Measured;
-		TArray<FVector>										   Contacts;
+		TArray<FVector>	  Contacts;
+		TArray<FVector2D> Flat;
+		double			  MeanZ = 0.0;
 		for (int32 i = 0; i < Legs.Num(); ++i)
 		{
-			const FLegState& L = LegState[i];
-			XZ.Add(FVector2D(L.MeasuredX, L.MeasuredZ));
-			RammsCurb::FMeasuredWheel& W = Measured.AddDefaulted_GetRef();
-			W.Centre = L.WheelWorld;
-			W.bSupport = L.bHasWorld && (bRunning ? Executor->IsSupport(i) : IsLegPlanted(i));
-			W.Gradient = (L.bOnFar ? ActiveTerrain.Far : ActiveTerrain.Near).Gradient;
-			if (W.bSupport)
+			if (R.Support[i])
 			{
-				const FVector2D F = Model->Legs[i].RollDirection;
-				const FVector	A = Frame.X * (-F.Y) + Frame.Y * F.X;
-				Contacts.Add(RammsCurb::WheelContact(W.Centre, A, W.Gradient, Legs[i].WheelRadiusCm,
-					RammsCurb::ContactWidth(Legs[i].TyreWidthCm, Legs[i].ContactWidthCm)));
+				Contacts.Add(R.Contacts[i]);
+				Flat.Add(FVector2D(R.Contacts[i].X, R.Contacts[i].Y));
+				MeanZ += R.Contacts[i].Z;
 			}
 		}
-		// (The running crossing's, as its plan and executor take them -- the
-		// slider moved since shapes the next crossing.)
-		FVector2D MarginDyn = RammsCurb::MarginDynamics(Tuning, GetCrossingTuning());
-		if (bPerWheelCrossing && Executor && Executor->IsRunning())
+		MeanZ /= FMath::Max(1, Contacts.Num());
+		const TArray<int32> Hull = RammsCurb::ConvexHull2D(Flat);
+		for (int32 k = 0; k < Hull.Num(); ++k)
 		{
-			const RammsCurb::FPlannerInput& EIn = Executor->GetInput();
-			MarginDyn = FVector2D(FMath::Max(static_cast<double>(EIn.Tuning.Acceleration), EIn.MarginAcceleration),
-				FMath::Max(static_cast<double>(EIn.Tuning.Deceleration), EIn.MarginDeceleration));
+			const FVector& A = Contacts[Hull[k]];
+			const FVector& B = Contacts[Hull[(k + 1) % Hull.Num()]];
+			DrawDebugLine(World, A + FVector(0, 0, 1), B + FVector(0, 0, 1), FColor::White, false, -1.0f, OnTop, 2.0f);
 		}
-		const RammsCurb::FPoseMargin M = RammsCurb::MeasuredMargin(*Model, Frame, XZ, Measured,
-			FVector2D(ChassisForward.X, ChassisForward.Y), MarginDyn.X, MarginDyn.Y);
-		if (Contacts.Num() > 0)
+		for (const FVector& C : Contacts)
 		{
-			TArray<FVector2D> Flat;
-			double			  MeanZ = 0.0;
-			for (const FVector& C : Contacts)
+			DrawDebugPoint(World, C + FVector(0, 0, 1), 8.0f, FColor::White, false, -1.0f, OnTop);
+		}
+		const RammsCurb::FPoseMargin& M = R.Margin;
+		const float					  Margin = static_cast<float>(M.DynamicCm);
+		const FColor				  MarginColour = Margin > 5.0f ? GoodColour : (Margin > 0.0f ? WarnColour : BadColour);
+		const FVector				  Com = M.CenterOfMass;
+		DrawDebugSphere(World, Com, 4.0f, 10, MarginColour, false, -1.0f, OnTop, 1.5f);
+		DrawDebugLine(World, Com, FVector(Com.X, Com.Y, MeanZ + 1.0), MarginColour, false, -1.0f, OnTop, 1.0f);
+		DrawDebugPoint(World, FVector(Com.X, Com.Y, MeanZ + 1.0), 10.0f, MarginColour, false, -1.0f, OnTop);
+		if (DebugView.bLabels)
+		{
+			const RammsCurb::FExecDiag* D = bRunning ? &Executor->GetDiag() : nullptr;
+			FString						Text = FString::Printf(TEXT("centre of mass (model%s): margin %.1f cm standing, %.1f braking or speeding up at %.0f / %.0f cm/s^2"),
+				R.Seat.bValid ? *FString::Printf(TEXT(", seat at %+.0f, %.0f cm"), R.Seat.Pivot.X, R.Seat.Pivot.Y) : TEXT(""), M.StaticCm, M.DynamicCm,
+									R.Deceleration, R.Acceleration);
+			if (D)
 			{
-				Flat.Add(FVector2D(C.X, C.Y));
-				MeanZ += C.Z;
+				Text += D->bPlanMargin ? FString::Printf(TEXT(" (plan %.1f)"), D->PlanMarginCm) : FString(TEXT(" (plan: none in the level-in)"));
 			}
-			MeanZ /= Contacts.Num();
-			const TArray<int32> Hull = RammsCurb::ConvexHull2D(Flat);
-			for (int32 k = 0; k < Hull.Num(); ++k)
+			Label(*DebugState, Com + FVector(0.0, 0.0, 18.0), Text, MarginColour);
+		}
+	}
+	const RammsCurb::FPhysicsStability& P = DebugState->Physics;
+	if (P.bValid && RammsCurb::WantsPhysicsCentreOfMass())
+	{
+		const FColor	  PhysicsColour = RammsCurb::ViewColours::Physics;
+		TArray<FVector2D> Flat;
+		double			  MeanZ = 0.0;
+		for (const FVector& Pt : P.Points)
+		{
+			Flat.Add(FVector2D(Pt.X, Pt.Y));
+			MeanZ += Pt.Z;
+			DrawDebugPoint(World, Pt + FVector(0, 0, 1.5), 6.0f, PhysicsColour, false, -1.0f, OnTop);
+		}
+		MeanZ /= FMath::Max(1, P.Points.Num());
+		const TArray<int32> Hull = RammsCurb::ConvexHull2D(Flat);
+		for (int32 k = 0; k < Hull.Num(); ++k)
+		{
+			DrawDebugLine(World, P.Points[Hull[k]] + FVector(0, 0, 1.5), P.Points[Hull[(k + 1) % Hull.Num()]] + FVector(0, 0, 1.5), PhysicsColour, false, -1.0f, OnTop,
+				1.0f);
+		}
+		const FVector Com = P.CentreOfMass;
+		DrawDebugSphere(World, Com, 3.0f, 8, PhysicsColour, false, -1.0f, OnTop, 1.0f);
+		DrawDebugLine(World, Com, FVector(Com.X, Com.Y, MeanZ + 1.5), PhysicsColour, false, -1.0f, OnTop, 1.0f);
+		DrawDebugPoint(World, FVector(Com.X, Com.Y, MeanZ + 1.5), 8.0f, PhysicsColour, false, -1.0f, OnTop);
+		if (DebugView.bLabels)
+		{
+			FString Text = FString::Printf(TEXT("centre of mass (physics, %.0f kg): margin %.1f cm standing, %.1f braking or speeding up, over %d bearing"), P.MassKg,
+				P.Margin.StaticCm, P.Margin.DynamicCm, P.Margin.Support);
+			if (R.bValid)
 			{
-				const FVector& A = Contacts[Hull[k]];
-				const FVector& B = Contacts[Hull[(k + 1) % Hull.Num()]];
-				DrawDebugLine(World, A + FVector(0, 0, 1), B + FVector(0, 0, 1), FColor::White, false, -1.0f, OnTop, 2.0f);
+				const FVector Off = RammsCurb::ToChassis(R.Frame, R.Margin.CenterOfMass) - RammsCurb::ToChassis(R.Frame, Com);
+				Text += FString::Printf(TEXT("\nthe model's is %+.1f fore, %+.1f right, %+.1f up of it (cm)"), Off.X, Off.Y, Off.Z);
 			}
-			for (const FVector& C : Contacts)
-			{
-				DrawDebugPoint(World, C + FVector(0, 0, 1), 8.0f, FColor::White, false, -1.0f, OnTop);
-			}
-			const float	  Margin = static_cast<float>(M.DynamicCm);
-			const FColor  MarginColour = Margin > 5.0f ? GoodColour : (Margin > 0.0f ? WarnColour : BadColour);
-			const FVector Com = M.CenterOfMass;
-			DrawDebugSphere(World, Com, 4.0f, 10, MarginColour, false, -1.0f, OnTop, 1.5f);
-			DrawDebugLine(World, Com, FVector(Com.X, Com.Y, MeanZ + 1.0), MarginColour, false, -1.0f, OnTop, 1.0f);
-			DrawDebugPoint(World, FVector(Com.X, Com.Y, MeanZ + 1.0), 10.0f, MarginColour, false, -1.0f, OnTop);
-			if (DebugView.bLabels)
-			{
-				Label(*DebugState, Com + FVector(0.0, 0.0, 18.0),
-					FString::Printf(TEXT("centre of mass: margin %.1f cm standing, %.1f braking%s"), M.StaticCm, M.DynamicCm,
-						bRunning ? *FString::Printf(TEXT(" (plan %.1f)"), Executor->GetDiag().PlanMarginCm) : TEXT("")),
-					MarginColour);
-			}
+			Label(*DebugState, Com - FVector(0.0, 0.0, 14.0), Text, PhysicsColour);
 		}
 	}
 
@@ -928,6 +1057,12 @@ float URammsCurbNegotiationController::PaintDebugPanel(const RammsCurb::FDebugPa
 		{
 			Rows.Add({ TEXT("wheels"), { { StateColour(ERammsCurbWheelState::Planted), TEXT("planted") }, { StateColour(ERammsCurbWheelState::Lifting), TEXT("lifting") }, { StateColour(ERammsCurbWheelState::Clear), TEXT("clear") }, { StateColour(ERammsCurbWheelState::Planting), TEXT("planting") }, { StateColour(ERammsCurbWheelState::Loading), TEXT("loading") }, { StateColour(ERammsCurbWheelState::Held), TEXT("held/idle") } } });
 			Rows.Add({ TEXT("up"), { { MeasuredColour, TEXT("measured") }, { PlannedColour, TEXT("planned") }, { FColor::White, TEXT("commanded wheel, support") } } });
+			TArray<RammsCurb::FKeyChip> Com = { { GoodColour, TEXT("model, margin 5 cm on") }, { WarnColour, TEXT("0-5") }, { BadColour, TEXT("outside") } };
+			if (RammsCurb::WantsPhysicsCentreOfMass())
+			{
+				Com.Add({ RammsCurb::ViewColours::Physics, TEXT("physics, what bears") });
+			}
+			Rows.Add({ TEXT("centre of mass"), Com });
 		}
 		Y += RammsCurb::DrawKey(P, X, Y, Width, Rows, bDraw) + 4.0f;
 	}
@@ -955,9 +1090,15 @@ float URammsCurbNegotiationController::PaintDebugPanel(const RammsCurb::FDebugPa
 			const FGraphLine TiltLines[] = { { EGraphSeries::Tilt, Meas, TEXT("measured") }, { EGraphSeries::TiltPlanned, Planned, TEXT("planned") } };
 			const FGraphMark TiltMarks[] = { { 0.0f, FLinearColor(0.4f, 0.4f, 0.45f) }, { Tuning.MaxPlannedTiltDeg, Lim } };
 			G = RammsCurb::DrawGraph(P, X, G, Width, H, TEXT("base tilt (deg, limit dashed)"), Samples, TFrom, Span, TiltLines, TiltMarks, 2.0f, TEXT("deg")) + Gap;
-			const FGraphLine MarginLines[] = { { EGraphSeries::Margin, Meas, TEXT("measured") }, { EGraphSeries::MarginPlanned, Planned, TEXT("planned") } };
+			// (Braking or speeding up at the crossing's accelerations, the measured from the model with the seat where it
+			// is, the planned with it where it is planned; the physics' from its own centre of mass and what bears.)
+			const FGraphLine					MarginLines[] = { { EGraphSeries::Margin, Meas, TEXT("measured") }, { EGraphSeries::MarginPlanned, Planned, TEXT("planned") },
+								   { EGraphSeries::MarginPhysics, FLinearColor(RammsCurb::ViewColours::Physics), TEXT("physics") } };
 			const FGraphMark MarginMarks[] = { { 0.0f, Lim } };
-			RammsCurb::DrawGraph(P, X, G, Width, H, TEXT("stability margin (cm, crossing)"), Samples, TFrom, Span, MarginLines, MarginMarks, 10.0f, TEXT("cm"));
+			const RammsCurb::FStabilityReading& R = DebugState->Stability;
+			const FString						MarginTitle = R.bValid ? FString::Printf(TEXT("stability margin, braking / speeding up at %.0f / %.0f cm/s^2 (cm)"), R.Deceleration, R.Acceleration)
+																	   : FString(TEXT("stability margin, braking or speeding up (cm)"));
+			RammsCurb::DrawGraph(P, X, G, Width, H, *MarginTitle, Samples, TFrom, Span, MarginLines, MarginMarks, 10.0f, TEXT("cm"));
 		}
 		Y += 3.0f * (Row + H + Gap);
 	}

@@ -15,8 +15,11 @@
 #include "HAL/IConsoleManager.h"
 #include "Misc/AutomationTest.h"
 
+#include "Curb/RammsCurbDebugView.h"
 #include "Curb/RammsCurbMeasure.h"
+#include "Curb/RammsCurbRobotModel.h"
 #include "Curb/RammsCurbSeat.h"
+#include "Curb/RammsCurbStabilityView.h"
 #include "Level/RammsLevelAttitude.h"
 #include "Level/RammsLevelControls.h"
 #include "Level/RammsLevelLaw.h"
@@ -3065,6 +3068,60 @@ struct FRammsCurbControllerTestAccess
 	}
 	static void	 CommandWheels(URammsCurbNegotiationController& Curb, float SpeedCmS, float YawRate) { Curb.CommandWheels(SpeedCmS, YawRate); }
 	static int32 WheelsFollowingLegs(const URammsCurbNegotiationController& Curb) { return Curb.WheelsFollowingLegs; }
+
+	// The stability the crossing measures and the debug view draws (MeasureStability, ReadDebugStability).
+	static bool ResolveLegs(URammsCurbNegotiationController& Curb, FString& OutWhy) { return Curb.ResolveLegs(OutWhy); }
+	static bool Measure(URammsCurbNegotiationController& Curb, FString& OutWhy) { return Curb.Measure(OutWhy); }
+	/** As a per-wheel crossing stands before its plan has come, every wheel on the ground: each where its leg puts it in
+	 *  the chassis frame Measure found, and where it began. */
+	static void PlantWheelsAtLegs(URammsCurbNegotiationController& Curb)
+	{
+		const RammsCurb::FChassisFrame Frame = ChassisFrame(Curb);
+		for (int32 i = 0; i < Curb.LegState.Num() && i < Curb.Legs.Num(); ++i)
+		{
+			URammsCurbNegotiationController::FLegState& State = Curb.LegState[i];
+			State.WheelWorld = Frame.ToWorld(FVector(State.MeasuredX, Curb.Legs[i].Wheel.Position.Y, State.MeasuredZ));
+			State.bHasWorld = true;
+			State.WheelBottom = 0.0f;
+			State.InitialX = State.MeasuredX;
+			State.InitialZ = State.MeasuredZ;
+		}
+		Curb.bPerWheelCrossing = true;
+	}
+	/** The crossing's own clock (s): 0 on the tick it is asked for, before its first step. */
+	static void						SetElapsed(URammsCurbNegotiationController& Curb, double Seconds) { Curb.Elapsed = Seconds; }
+	static RammsCurb::FChassisFrame ChassisFrame(const URammsCurbNegotiationController& Curb)
+	{
+		return RammsCurb::FChassisFrame{ Curb.ChassisOriginWorld, Curb.ChassisAxisX, Curb.ChassisAxisY, Curb.ChassisAxisZ };
+	}
+	static TArray<FVector2D> LegXZ(const URammsCurbNegotiationController& Curb)
+	{
+		TArray<FVector2D> Out;
+		for (const URammsCurbNegotiationController::FLegState& State : Curb.LegState)
+		{
+			Out.Add(FVector2D(State.MeasuredX, State.MeasuredZ));
+		}
+		return Out;
+	}
+	static const RammsCurb::FRobotModel&	   ModelOf(const URammsCurbNegotiationController& Curb) { return *Curb.Model; }
+	static void								   MeasuredSeat(const URammsCurbNegotiationController& Curb, RammsCurb::FMeasuredSeat& Out) { Curb.MeasuredSeat(Out); }
+	static bool								   MeasureStabilityMargin(const URammsCurbNegotiationController& Curb, float& OutCm) { return Curb.MeasureStabilityMargin(OutCm); }
+	static void								   ReadDebugStability(URammsCurbNegotiationController& Curb) { Curb.ReadDebugStability(/*bPhysics=*/false); }
+	static const RammsCurb::FStabilityReading& DebugStability(const URammsCurbNegotiationController& Curb) { return Curb.DebugState->Stability; }
+	static bool								   MeasureIdleStability(URammsCurbNegotiationController& Curb, RammsCurb::FStabilityReading& Out)
+	{
+		return Curb.MeasureIdleStability(Out, TConstArrayView<FVector>(), /*bSeatAtZero=*/true);
+	}
+	/** The per-axle gait's margin standing (PlannedMargin) with every axle held where it began, on the ground. */
+	static float StandingPlannedMargin(const URammsCurbNegotiationController& Curb)
+	{
+		URammsCurbNegotiationController::FAxleGoal Goals[3];
+		for (URammsCurbNegotiationController::FAxleGoal& Goal : Goals)
+		{
+			Goal.Goal = URammsCurbNegotiationController::ELegGoal::Hold;
+		}
+		return Curb.PlannedMargin(Goals, 0.0f, TArray<float>(), nullptr, /*bStanding=*/true);
+	}
 };
 
 namespace RammsLevelAssistTests
@@ -5033,6 +5090,204 @@ bool FRammsStopGen2AstrideForgotten::RunTest(const FString& Parameters)
 			TestTrue(TEXT("a crossing done since: not said"), FRammsCurbControllerTestAccess::AstrideWords(*R.Curb).IsEmpty());
 		}
 	}
+	return true;
+}
+
+namespace RammsLevelAssistTests
+{
+	/** The made-up robot with a seat set up for its stability: the whole robot 150 kg, its centre of mass at Com at the
+	 *  zero poses, the seat's mechanism 12 kg and its rider 60 kg 35 cm over the platform's pivot; its legs and seat
+	 *  resolved and measured as a crossing does, every wheel on the ground. */
+	bool StabilityRig(FAutomationTestBase& Test, FLevelRig& R, const FVector& Com)
+	{
+		if (!Test.TestTrue(TEXT("the made-up robot with a seat"), R.IsReady() && R.Curb != nullptr))
+		{
+			return false;
+		}
+		R.Curb->Tuning.RobotMassKg = 150.0f;
+		R.Curb->Tuning.CenterOfMass = Com;
+		R.Curb->Seat.MechanismMassKg = 12.0f;
+		R.Curb->Seat.PayloadMassKg = 60.0f;
+		R.Curb->Seat.PayloadOffsetCm = FVector2D(0.0, 35.0);
+		R.StandSeat(0.0f, 0.0f, 0.0f);
+		FString Why;
+		if (!Test.TestTrue(TEXT("the legs and the seat resolve"), FRammsCurbControllerTestAccess::ResolveLegs(*R.Curb, Why))
+			|| !Test.TestTrue(TEXT("the robot is measured"), FRammsCurbControllerTestAccess::Measure(*R.Curb, Why)))
+		{
+			Test.AddError(Why);
+			return false;
+		}
+		FRammsCurbControllerTestAccess::PlantWheelsAtLegs(*R.Curb);
+		return true;
+	}
+
+	/** The seat's motors that put its pivot at Offset (cm) from its zero pose, the platform pitched PitchDeg (nose up)
+	 *  against the chassis; false where it does not reach. */
+	bool SeatMotorsFor(const FRammsCurbSeat& Seat, const FVector2D& Offset, double PitchDeg, FVector& OutMotors)
+	{
+		const RammsCurb::FSeatPose Zero = RammsCurb::SeatForward(Seat, FVector2D::ZeroVector);
+		FVector2D				   Angles;
+		RammsCurb::FSeatPose	   Pose;
+		if (!Zero.bValid || !RammsCurb::SeatSolve(Seat, Zero.Pivot + Offset, FVector2D::ZeroVector, Angles, &Pose))
+		{
+			return false;
+		}
+		OutMotors = FVector(Angles.X, Angles.Y, RammsCurb::SeatTiltFor(Seat, Pose.LinkAngle, Zero.LinkAngle, FMath::DegreesToRadians(PitchDeg)));
+		return true;
+	}
+
+	/** The model's centre of mass in the world with the seat as measured now (or at its zero pose). */
+	FVector ModelCom(const URammsCurbNegotiationController& Curb, bool bWithSeat)
+	{
+		const RammsCurb::FRobotModel& Model = FRammsCurbControllerTestAccess::ModelOf(Curb);
+		const TArray<FVector2D>		  XZ = FRammsCurbControllerTestAccess::LegXZ(Curb);
+		RammsCurb::FMeasuredSeat	  Seat;
+		FRammsCurbControllerTestAccess::MeasuredSeat(Curb, Seat);
+		const FVector Local = bWithSeat && Seat.bValid ? Model.CenterOfMassAt(XZ, Seat.Pivot, Seat.PitchRad) : Model.CenterOfMassAt(XZ);
+		return FRammsCurbControllerTestAccess::ChassisFrame(Curb).ToWorld(Local);
+	}
+} // namespace RammsLevelAssistTests
+
+// Catches: a debug view that draws the centre of mass (its sphere, its ground point, the margin it labels and graphs)
+// without the seat -- at the seat's zero pose, level, whatever the seat does, the rider's mass as if it never moved --
+// where the crossing's own margin has it where the seat is; or one that measures differently from the crossing.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbStabilityDebugViewSeat,
+	"Ramms.Curb.Stability.DebugViewTakesTheSeat",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbStabilityDebugViewSeat::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelAssistTests;
+	FLevelRig R(/*bWithCurb=*/true, /*bWithLevel=*/false, /*bStartOn=*/false, /*bWithSeat=*/true);
+	if (!StabilityRig(*this, R, FVector(2.0, 0.0, 20.0)))
+	{
+		return false;
+	}
+	FRammsCurbControllerTestAccess::BeginAsCrossing(*R.Curb, NAME_None);
+	// On the tick the crossing is asked for, before its first step has measured where its wheels stand, the view
+	// measures afresh: the crossing's own would count every wheel as down.
+	FRammsCurbControllerTestAccess::SetElapsed(*R.Curb, 0.0);
+	FRammsCurbControllerTestAccess::ReadDebugStability(*R.Curb);
+	TestFalse(TEXT("the tick a crossing is asked for: the view's own measure"), FRammsCurbControllerTestAccess::DebugStability(*R.Curb).bCrossing);
+	FRammsCurbControllerTestAccess::SetElapsed(*R.Curb, 0.5);
+
+	// The seat at its zero pose: the reading is the model's with the seat there.
+	FRammsCurbControllerTestAccess::ReadDebugStability(*R.Curb);
+	const RammsCurb::FStabilityReading AtZero = FRammsCurbControllerTestAccess::DebugStability(*R.Curb);
+	TestTrue(TEXT("the view reads the crossing's measure, the seat measured, every wheel down"),
+		AtZero.bValid && AtZero.bCrossing && AtZero.Seat.bValid && AtZero.Margin.Support == 6);
+	TestTrue(TEXT("... the centre of mass the model has with the seat as measured"), AtZero.Margin.CenterOfMass.Equals(ModelCom(*R.Curb, true), 1e-6));
+
+	// The seat moved 12 cm aft and 6 up by hand and the platform pitched 10 deg back: the centre of mass goes with it.
+	FVector Motors;
+	if (!TestTrue(TEXT("the seat reaches 12 cm aft, 6 up"), SeatMotorsFor(R.Curb->Seat, FVector2D(-12.0, 6.0), 10.0, Motors)))
+	{
+		return false;
+	}
+	R.StandSeat(Motors.X, Motors.Y, Motors.Z);
+	FRammsCurbControllerTestAccess::ReadDebugStability(*R.Curb);
+	const RammsCurb::FStabilityReading Moved = FRammsCurbControllerTestAccess::DebugStability(*R.Curb);
+	TestTrue(*FString::Printf(TEXT("measured with the seat moved: pivot %+.2f, %+.2f cm from its zero pose, pitched %.2f deg"),
+				 Moved.Seat.Pivot.X - AtZero.Seat.Pivot.X, Moved.Seat.Pivot.Y - AtZero.Seat.Pivot.Y, FMath::RadiansToDegrees(Moved.Seat.PitchRad)),
+		Moved.Seat.bValid && FMath::IsNearlyEqual(Moved.Seat.Pivot.X - AtZero.Seat.Pivot.X, -12.0, 0.05)
+			&& FMath::IsNearlyEqual(FMath::RadiansToDegrees(Moved.Seat.PitchRad), 10.0, 0.05));
+	TestTrue(TEXT("... the centre of mass the model has with the seat there"), Moved.Margin.CenterOfMass.Equals(ModelCom(*R.Curb, true), 1e-6));
+	const FVector Shift = RammsCurb::ToChassis(Moved.Frame, Moved.Margin.CenterOfMass) - RammsCurb::ToChassis(AtZero.Frame, AtZero.Margin.CenterOfMass);
+	// The mechanism and the rider with the pivot, and the rider round it: 35 cm up turned 10 deg back is 6.1 cm aft and
+	// 0.5 down of where it was.
+	const double Aft = -12.0 - 35.0 * FMath::Sin(FMath::DegreesToRadians(10.0));
+	const double Expected = (12.0 * -12.0 + 60.0 * Aft) / 150.0;
+	TestTrue(*FString::Printf(TEXT("... %.2f cm aft of where it was (the seat's lumps move it %.2f)"), Shift.X, Expected),
+		FMath::IsNearlyEqual(Shift.X, Expected, 0.05) && Shift.X < -5.0);
+	TestFalse(TEXT("... not the seat's zero pose's"), Moved.Margin.CenterOfMass.Equals(ModelCom(*R.Curb, false), 2.0));
+	// The graphs' measured series and GetStabilityMargin are the same figure.
+	float Live = 0.0f;
+	TestTrue(TEXT("the crossing measures a margin"), FRammsCurbControllerTestAccess::MeasureStabilityMargin(*R.Curb, Live));
+	TestEqual(TEXT("... the view's braking or speeding-up margin"), static_cast<double>(Live), Moved.Margin.DynamicCm, 1e-4);
+	return true;
+}
+
+// Catches: the view's own measure while no crossing runs (driving, the level assist, the seat moved by hand) that puts
+// the centre of mass anywhere but where the crossing's measure would: without the seat, or with other legs or another
+// chassis frame.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbStabilityIdleReading,
+	"Ramms.Curb.Stability.IdleReadingIsTheCrossings",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbStabilityIdleReading::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelAssistTests;
+	FLevelRig R(/*bWithCurb=*/true, /*bWithLevel=*/false, /*bStartOn=*/false, /*bWithSeat=*/true);
+	R.GroundDeg = FVector2D(3.0, -2.0);
+	if (!StabilityRig(*this, R, FVector(2.0, 1.0, 20.0)))
+	{
+		return false;
+	}
+	FVector Motors;
+	if (!TestTrue(TEXT("the seat reaches 8 cm aft, 4 up"), SeatMotorsFor(R.Curb->Seat, FVector2D(-8.0, 4.0), -5.0, Motors)))
+	{
+		return false;
+	}
+	R.StandSeat(Motors.X, Motors.Y, Motors.Z);
+	R.PoseChassis(R.GroundDeg);
+	FString Why;
+	TestTrue(TEXT("measured again"), FRammsCurbControllerTestAccess::Measure(*R.Curb, Why));
+	FRammsCurbControllerTestAccess::PlantWheelsAtLegs(*R.Curb);
+	FRammsCurbControllerTestAccess::BeginAsCrossing(*R.Curb, NAME_None);
+	FRammsCurbControllerTestAccess::SetElapsed(*R.Curb, 0.5);
+	FRammsCurbControllerTestAccess::ReadDebugStability(*R.Curb);
+	const RammsCurb::FStabilityReading Crossing = FRammsCurbControllerTestAccess::DebugStability(*R.Curb);
+	TestTrue(TEXT("the crossing's measure"), Crossing.bValid && Crossing.bCrossing && Crossing.Seat.bValid);
+
+	// No crossing: the view measures afresh, with its own model of the robot.
+	FRammsCurbControllerTestAccess::SetPhase(*R.Curb, ERammsCurbPhase::Idle);
+	FRammsCurbControllerTestAccess::ReadDebugStability(*R.Curb);
+	const RammsCurb::FStabilityReading Idle = FRammsCurbControllerTestAccess::DebugStability(*R.Curb);
+	TestFalse(TEXT("measured afresh, not the crossing's"), Idle.bCrossing);
+	TestTrue(*FString::Printf(TEXT("the seat as the crossing measures it (%+.2f, %+.2f cm, %.2f deg)"), Idle.Seat.Pivot.X, Idle.Seat.Pivot.Y,
+				 FMath::RadiansToDegrees(Idle.Seat.PitchRad)),
+		Idle.Seat.bValid && Idle.Seat.Pivot.Equals(Crossing.Seat.Pivot, 1e-6) && FMath::IsNearlyEqual(Idle.Seat.PitchRad, Crossing.Seat.PitchRad, 1e-9));
+	TestTrue(TEXT("the chassis frame"), Idle.Frame.Origin.Equals(Crossing.Frame.Origin, 1e-6) && Idle.Frame.X.Equals(Crossing.Frame.X, 1e-9) && Idle.Frame.Z.Equals(Crossing.Frame.Z, 1e-9));
+	TestTrue(*FString::Printf(TEXT("the centre of mass (%s against %s)"), *Idle.Margin.CenterOfMass.ToString(), *Crossing.Margin.CenterOfMass.ToString()),
+		Idle.Margin.CenterOfMass.Equals(Crossing.Margin.CenterOfMass, 1e-6));
+	RammsCurb::FStabilityReading Direct;
+	FRammsCurbControllerTestAccess::MeasureIdleStability(*R.Curb, Direct);
+	TestFalse(TEXT("... with the seat: not the seat's zero pose's"), Direct.Margin.CenterOfMass.Equals(Direct.MarginSeatAtZero.CenterOfMass, 1.0));
+	return true;
+}
+
+// Catches: the per-axle gait planning its margins with the seat at its zero pose: it never moves the seat, so the
+// centre of mass it plans with is where the seat stands.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbStabilityPlannedMarginSeat,
+	"Ramms.Curb.Stability.PerAxlePlanTakesTheSeat",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbStabilityPlannedMarginSeat::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelAssistTests;
+	// The centre of mass 8 cm inside the rear wheels: the rear edge of the support binds, square to the seat's travel.
+	FLevelRig R(/*bWithCurb=*/true, /*bWithLevel=*/false, /*bStartOn=*/false, /*bWithSeat=*/true);
+	if (!StabilityRig(*this, R, FVector(-CornerX + 8.0, 0.0, 20.0)))
+	{
+		return false;
+	}
+	RammsCurb::FMeasuredSeat Seat0;
+	FRammsCurbControllerTestAccess::MeasuredSeat(*R.Curb, Seat0);
+	const float AtZero = FRammsCurbControllerTestAccess::StandingPlannedMargin(*R.Curb);
+	TestTrue(*FString::Printf(TEXT("the seat at its zero pose: the rear wheels 8 cm behind the centre of mass (%.3f)"), AtZero), FMath::IsNearlyEqual(AtZero, 8.0f, 0.05f));
+
+	FVector Motors;
+	if (!TestTrue(TEXT("the seat reaches 10 cm aft"), SeatMotorsFor(R.Curb->Seat, FVector2D(-10.0, 0.0), 0.0, Motors)))
+	{
+		return false;
+	}
+	R.StandSeat(Motors.X, Motors.Y, Motors.Z);
+	RammsCurb::FMeasuredSeat Seat1;
+	FRammsCurbControllerTestAccess::MeasuredSeat(*R.Curb, Seat1);
+	const float	 Aft = FRammsCurbControllerTestAccess::StandingPlannedMargin(*R.Curb);
+	const double Expected = AtZero + (12.0 + 60.0) / 150.0 * (Seat1.Pivot.X - Seat0.Pivot.X);
+	TestTrue(*FString::Printf(TEXT("the seat 10 cm aft, level: the plan's margin %.3f, the seat's mass %.3f cm nearer the rear wheels"), Aft, AtZero - Expected),
+		FMath::IsNearlyEqual(static_cast<double>(Aft), Expected, 0.01) && Aft < AtZero - 3.0f);
 	return true;
 }
 

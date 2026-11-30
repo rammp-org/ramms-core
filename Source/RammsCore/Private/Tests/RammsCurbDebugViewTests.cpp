@@ -264,6 +264,15 @@ bool FRammsCurbDebugViewDrawing::RunTest(const FString& Parameters)
 	TestEqual(TEXT("a gap breaks the line in two"), G.Polylines, 2);
 	TestEqual(TEXT("...two segments before it, six after"), G.Lines, 2 + 6);
 
+	// A series that has stopped (the plan's margin once a crossing is over) is keyed, but not read as holding its last
+	// value: none now.
+	TArray<RammsCurb::FDebugGraphSample> Stopped = Samples;
+	Stopped.Last().Valid &= ~(1u << static_cast<uint32>(EGraphSeries::Speed));
+	FCurbScopeTestPainter Q;
+	Q.LineHeight = 10.0f;
+	RammsCurb::DrawGraph(Q, 0.0f, 0.0f, 200.0f, 40.0f, TEXT("speed"), Stopped, 0.0, 1.0, SpeedOnly, {}, 5.0f, TEXT("cm/s"));
+	TestTrue(TEXT("a stopped series: its name, no value"), Q.Texts.Contains(FString(TEXT("chassis -"))) && !Q.Texts.Contains(FString(TEXT("chassis 9.0"))));
+
 	// Many more samples than the chart is pixels wide: no more points than pixels.
 	TArray<RammsCurb::FDebugGraphSample> Dense;
 	for (int32 k = 0; k < 1000; ++k)

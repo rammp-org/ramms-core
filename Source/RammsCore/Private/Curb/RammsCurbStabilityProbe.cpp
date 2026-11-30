@@ -11,6 +11,7 @@
 #if !UE_BUILD_SHIPPING
 
 	#include "Curb/RammsCurbRobotModel.h"
+	#include "Curb/RammsCurbSeat.h"
 	#include "Dom/JsonObject.h"
 	#include "Engine/World.h"
 	#include "EngineUtils.h"
@@ -50,8 +51,12 @@ namespace
 	 * In: { "accel": cm/s^2, "decel": cm/s^2 (both optional: the controller's
 	 * tuning), "poses": [ { "id": any, "legs": { "<leg name>": { "z": cm,
 	 * "x": cm (a 5-bar's; a 4-bar's comes from its table at z), "support":
-	 * bool, "gradient": [dz/dx, dz/dy] (chassis frame, optional) }, ... } } ] }.
-	 * A leg not named stays at its zero pose, off the ground.
+	 * bool, "gradient": [dz/dx, dz/dy] (chassis frame, optional) }, ... },
+	 * "seat": [pivot x cm, pivot z cm, platform pitch deg (nose up)] or
+	 * "seat_motors": [motor A, motor B, tilt] (rad, as the motors read them;
+	 * both optional: the seat, with its rider, at its zero pose, level) } ] }.
+	 * A leg not named stays at its zero pose, off the ground. Each pose's
+	 * result says where the seat was taken ("seat").
 	 */
 	void RunStabilityProbe(const TArray<FString>& Args, UWorld* World, FOutputDevice& Ar)
 	{
@@ -116,6 +121,18 @@ namespace
 			Ar.Logf(TEXT("ramms.Curb.StabilityProbe: %s"), *Why);
 			return;
 		}
+		// The seat's lumps, as the controller's model carries them (ResolveSeat), and its link's angle at its zero pose.
+		const FRammsCurbSeat& SeatSpec = Curb->Seat;
+		double				  LinkAngle0 = 0.0;
+		if (SeatSpec.IsSet())
+		{
+			const RammsCurb::FSeatPose Zero = RammsCurb::SeatForward(SeatSpec, FVector2D::ZeroVector);
+			if (Zero.bValid)
+			{
+				RammsCurb::ModelSeatLumps(SeatSpec, Zero.Pivot, Model.Seat);
+				LinkAngle0 = Zero.LinkAngle;
+			}
+		}
 		double Accel = Curb->Tuning.Acceleration;
 		double Decel = Curb->Tuning.Deceleration;
 		In->TryGetNumberField(TEXT("accel"), Accel);
@@ -173,6 +190,15 @@ namespace
 		}
 		M->SetArrayField(TEXT("legs"), ModelLegs);
 		M->SetNumberField(TEXT("mass_kg"), Model.MassKg);
+		if (Model.Seat.bHas)
+		{
+			TSharedRef<FJsonObject> Seat = MakeShared<FJsonObject>();
+			Seat->SetArrayField(TEXT("zero_pivot"), Numbers({ Model.Seat.ZeroPivot.X, Model.Seat.ZeroPivot.Y }));
+			Seat->SetNumberField(TEXT("mechanism_mass_kg"), Model.Seat.MechanismMassKg);
+			Seat->SetNumberField(TEXT("payload_mass_kg"), Model.Seat.PayloadMassKg);
+			Seat->SetArrayField(TEXT("payload_offset"), Numbers({ Model.Seat.PayloadOffset.X, Model.Seat.PayloadOffset.Y }));
+			M->SetObjectField(TEXT("seat"), Seat);
+		}
 		M->SetArrayField(TEXT("center_of_mass"), Numbers({ Model.CenterOfMass.X, Model.CenterOfMass.Y, Model.CenterOfMass.Z }));
 		M->SetArrayField(TEXT("belly"), Numbers({ Model.BellyHalfExtent.X, Model.BellyHalfExtent.Y, Model.BellyUndersideCm }));
 		M->SetNumberField(TEXT("accel"), Accel);
@@ -215,7 +241,25 @@ namespace
 						P.Gradient = FVector2D((*Gradient)[0]->AsNumber(), (*Gradient)[1]->AsNumber());
 					}
 				}
-				const RammsCurb::FPoseMargin R = RammsCurb::PoseMargin(Model, Legged, Accel, Decel);
+				RammsCurb::FMeasuredSeat			  SeatAt;
+				const TArray<TSharedPtr<FJsonValue>>* SeatIn = nullptr;
+				if (Model.Seat.bHas && Pose->TryGetArrayField(TEXT("seat"), SeatIn) && SeatIn->Num() == 3)
+				{
+					SeatAt.bValid = true;
+					SeatAt.Pivot = FVector2D((*SeatIn)[0]->AsNumber(), (*SeatIn)[1]->AsNumber());
+					SeatAt.PitchRad = FMath::DegreesToRadians((*SeatIn)[2]->AsNumber());
+				}
+				else if (Model.Seat.bHas && Pose->TryGetArrayField(TEXT("seat_motors"), SeatIn) && SeatIn->Num() == 3)
+				{
+					const RammsCurb::FSeatPose S = RammsCurb::SeatForward(SeatSpec, FVector2D((*SeatIn)[0]->AsNumber(), (*SeatIn)[1]->AsNumber()));
+					if (S.bValid)
+					{
+						SeatAt.bValid = true;
+						SeatAt.Pivot = S.Pivot;
+						SeatAt.PitchRad = RammsCurb::SeatPlatformPitch(SeatSpec, S.LinkAngle, LinkAngle0, (*SeatIn)[2]->AsNumber());
+					}
+				}
+				const RammsCurb::FPoseMargin R = RammsCurb::PoseMargin(Model, Legged, SeatAt, Accel, Decel);
 				TSharedRef<FJsonObject>		 J = MakeShared<FJsonObject>();
 				if (const TSharedPtr<FJsonValue> Id = Pose->TryGetField(TEXT("id")))
 				{
@@ -226,6 +270,11 @@ namespace
 				J->SetNumberField(TEXT("static"), R.Support ? R.StaticCm : -1e9);
 				J->SetNumberField(TEXT("dynamic"), R.Support ? R.DynamicCm : -1e9);
 				J->SetNumberField(TEXT("support"), R.Support);
+				if (Model.Seat.bHas)
+				{
+					const FVector2D Pivot = SeatAt.bValid ? SeatAt.Pivot : Model.Seat.ZeroPivot;
+					J->SetArrayField(TEXT("seat"), Numbers({ Pivot.X, Pivot.Y, SeatAt.bValid ? FMath::RadiansToDegrees(SeatAt.PitchRad) : 0.0 }));
+				}
 				TArray<TSharedPtr<FJsonValue>> Xs;
 				for (const RammsCurb::FPoseLeg& P : Legged)
 				{

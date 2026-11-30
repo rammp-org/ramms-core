@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "Curb/RammsCurbScope.h"
+#include "Curb/RammsCurbStabilityView.h"
 #include "Curb/RammsCurbTerrainFit.h"
 #include "RammsCurbTerrain.h"
 
@@ -112,5 +113,18 @@ namespace RammsCurb
 		/** This tick's probes, and the trail of older hits (game time). */
 		TArray<FDebugProbe> Probes;
 		TArray<FDebugProbe> Trail;
+
+		/** This tick's stability (URammsCurbNegotiationController::ReadDebugStability): the model's, as the crossing
+		 *  measures it or measured afresh while none runs, and the physics' own where asked for and reported. */
+		FStabilityReading Stability;
+		FPhysicsStability Physics;
+		/** The model the fresh measure is made with, built once (bIdleModelTried): bIdleModel where it could be,
+		 *  else why not; the 5-bar legs' controllers, by leg; the seat's link angle at its zero pose (rad). */
+		bool													  bIdleModelTried = false;
+		bool													  bIdleModel = false;
+		FString													  IdleModelWhy;
+		FRobotModel												  IdleModel;
+		TArray<TWeakObjectPtr<const URamms5BarLinkageController>> IdleFiveBars;
+		double													  IdleSeatLinkAngle0 = 0.0;
 	};
 } // namespace RammsCurb

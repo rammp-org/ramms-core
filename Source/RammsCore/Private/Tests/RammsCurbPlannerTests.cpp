@@ -2983,6 +2983,14 @@ namespace
 		Test.TestEqual(FString::Printf(TEXT("%s: lifts before the wheels they wait on had landed"), *What), R.EarlyLifts, 0);
 		Test.TestTrue(FString::Printf(TEXT("%s: the robot stands (least margin %.2f cm)"), *What, R.MinMarginCm),
 			R.MinMarginCm >= In.Tuning.MinLiveStabilityMarginCm);
+		// The plan's margin where the robot is (the debug view's planned series): none in the approach, whose samples are
+		// the drive stance's and carry no margin of their own; the plan's from then on.
+		Test.TestEqual(FString::Printf(TEXT("%s: ticks of the approach with a planned margin"), *What), R.PlanMarginTicksInApproach, 0);
+		if (R.bDone)
+		{
+			Test.TestTrue(FString::Printf(TEXT("%s: a planned margin after the approach (%d ticks)"), *What, R.PlanMarginTicksAfterApproach),
+				R.PlanMarginTicksAfterApproach > 0);
+		}
 		if (bExpectFluid)
 		{
 			Test.TestTrue(FString::Printf(TEXT("%s: done (%.1f s, ended %s)"), *What, R.Seconds, RammsCurb::ExecPhaseName(R.EndPhase)), R.bDone);
