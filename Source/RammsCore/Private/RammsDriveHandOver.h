@@ -873,10 +873,14 @@ namespace RammsDrive
 	 * keeps (1 - PitchShare) of its load while a <= PitchShare N_wind L / (m h). With nothing behind bearing it is
 	 * already on its edge: a pitch bound of 0. And the driven wheels' tyres hold while m a <= GripShare sum(friction N)
 	 * (where their friction is known). Turning, a wheel r from the centre of mass slows at alpha r: within GripShare of
-	 * its friction times g.
+	 * its friction times g -- with Direction zero too (a turn on the spot: no linear bound, DecelCmS2 negative).
+	 * RollDirections (world, one per Support.Wheels entry, in its order; none: grip alike in every direction): the way
+	 * each wheel can push, an omni wheel's rollers turning freely across it, so that its grip counts only by the share
+	 * of it that way gives along Direction (|roll . way|; 45 deg rollers: 0.71) and, turning, along its contact's way
+	 * about the centre of mass.
 	 */
 	FPlanarBrakingBound PlanarBrakingDecel(const FRammsGroundSupport& Support, const FVector& Direction, double GripShare = BrakingGripShare,
-		double PitchShare = BrakingPitchShare, const FVector& Up = FVector::UpVector);
+		double PitchShare = BrakingPitchShare, const FVector& Up = FVector::UpVector, TConstArrayView<FVector> RollDirections = TConstArrayView<FVector>());
 
 	/** One wheel the robot stands on, for GravityWheelForces. */
 	struct FSupportWheel

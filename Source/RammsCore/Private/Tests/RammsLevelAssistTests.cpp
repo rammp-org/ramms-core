@@ -3020,6 +3020,17 @@ struct FRammsCurbControllerTestAccess
 		Curb.bHandBackPending = false;
 	}
 	static void	  Finish(URammsCurbNegotiationController& Curb, ERammsCurbPhase EndPhase, const TCHAR* Why) { Curb.Finish(EndPhase, Why); }
+	/** As a per-axle crossing stands once its first axle has gone up for the curb (CrossingBegun). */
+	static void BeginAcross(URammsCurbNegotiationController& Curb)
+	{
+		BeginAsCrossing(Curb, NAME_None);
+		Curb.bPerWheelCrossing = false;
+		Curb.Steps.SetNum(1);
+		Curb.Steps[0].Phase = ERammsCurbPhase::Lift;
+		Curb.StepIndex = 0;
+	}
+	static FString AstrideWords(const URammsCurbNegotiationController& Curb) { return Curb.AstrideWords(); }
+	static void	   SetPhase(URammsCurbNegotiationController& Curb, ERammsCurbPhase Phase) { Curb.Phase = Phase; }
 	static void	  CancelByRider(URammsCurbNegotiationController& Curb) { Curb.CancelByRider(TEXT("the test's rider let the stick go")); }
 	static void	  HandLegsBackFor(URammsCurbNegotiationController& Curb, FName Next) { Curb.HandLegsBackFor(Next); }
 	static bool	  ResolveSeat(URammsCurbNegotiationController& Curb, FString& OutWhy) { return Curb.ResolveSeat(OutWhy); }
@@ -4974,6 +4985,54 @@ bool FRammsCurbCommandWheelsFollow::RunTest(const FString& Parameters)
 	TestTrue(TEXT("the switch off: none is followed"), A.Times > 0 && !A.bFollowLeg && !B.bFollowLeg && Following == 0);
 	Run(true, false, 1, A, B, Following);
 	TestTrue(TEXT("a backend that cannot follow a leg: none is asked"), A.Times > 0 && !A.bFollowLeg && !B.bFollowLeg && Following == 0);
+	return true;
+}
+
+// Catches: Gen2's "Stopped astride the curb" kept after the robot is no longer astride it: back at its start after a
+// simulation reset (the stop a person set stays through one, and the robot may start within half a metre of the old
+// spot), or a crossing finished since; and astride words that tell the rider sim.reset undoes the stop.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopGen2AstrideForgotten, "Ramms.Stop.Curb.StoppedAstrideIsForgottenOnceNotSo", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopGen2AstrideForgotten::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelAssistTests;
+	for (const bool bByReset : { true, false })
+	{
+		FLevelRig R(/*bWithCurb=*/true, /*bWithLevel=*/false);
+		if (!TestTrue(TEXT("the made-up robot of the lift-drive kind"), R.IsReady() && R.Curb != nullptr))
+		{
+			return false;
+		}
+		// Where the chassis is: its front cranks ahead of its rear ones.
+		for (const FName& Crank : { CrankFL, CrankFR })
+		{
+			R.Log->Transforms.Add(Crank, FTransform(FVector(40.0, Crank == CrankFL ? -20.0 : 20.0, 20.0)));
+		}
+		for (const FName& Crank : { CrankRL, CrankRR })
+		{
+			R.Log->Transforms.Add(Crank, FTransform(FVector(-40.0, Crank == CrankRL ? -20.0 : 20.0, 20.0)));
+		}
+		R.Log->SimTime = 100.0;
+		FRammsCurbControllerTestAccess::BeginAcross(*R.Curb);
+		static_cast<IRammsStopParticipant*>(R.Curb)->OnRobotStopped(ERammsStopCause::EmergencyStop);
+		const FString Words = FRammsCurbControllerTestAccess::AstrideWords(*R.Curb);
+		if (!TestTrue(*FString::Printf(TEXT("stopped with an axle across: astride, said (%s)"), *Words), Words.Contains(TEXT("Stopped astride the curb"))))
+		{
+			return false;
+		}
+		TestTrue(*FString::Printf(TEXT("...the words say a reset in the simulator keeps a stop set at the robot's own controls (%s)"), *Words),
+			Words.Contains(TEXT("still stopped where the stop was set at the robot's own controls")));
+		if (bByReset)
+		{
+			R.Log->SimTime = 0.5; // reset: back at its start, here within half a metre of where it stood
+			TestTrue(*FString::Printf(TEXT("after a simulation reset: not said (%s)"), *FRammsCurbControllerTestAccess::AstrideWords(*R.Curb)),
+				FRammsCurbControllerTestAccess::AstrideWords(*R.Curb).IsEmpty());
+		}
+		else
+		{
+			FRammsCurbControllerTestAccess::SetPhase(*R.Curb, ERammsCurbPhase::Done);
+			TestTrue(TEXT("a crossing done since: not said"), FRammsCurbControllerTestAccess::AstrideWords(*R.Curb).IsEmpty());
+		}
+	}
 	return true;
 }
 

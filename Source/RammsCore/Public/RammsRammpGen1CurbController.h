@@ -828,10 +828,13 @@ private:
 	 * A crossing the robot's stop ended (its emergency stop, a power loss) with a wheel already gone up for the curb, as
 	 * it stood. It is never taken up by itself; asked again where it stopped (curb.negotiate, the curb mode selected, curb
 	 * assist with the stick pushed forward) it is taken up from there, in the direction it was going: every pair, lift and
-	 * touchdown as the stop left it, paused until the stick goes on as a crossing the stick paused is. Not where the robot
-	 * has been moved off, nor once a lift has been moved since (the rider backing off by hand): then a crossing is planned
-	 * afresh, or refused as ever. Kept through a power restore; forgotten at a simulation reset, and once the robot has been
-	 * driven more than StoppedCrossingLeftCm off where it stopped (it is no longer astride the curb).
+	 * touchdown as the stop left it, paused until the stick goes on as a crossing the stick paused is. Only where the robot
+	 * stands as it stopped -- within TakeUpLeftCm and TakeUpTurnedDeg, each pair on the level it stood on (its hubs within
+	 * TakeUpPairCm of their height) -- with every lift where the stop left it (not after the rider has moved it, backed it
+	 * off or turned it by hand): else a crossing is planned afresh, or refused as ever. Kept through a power restore, and
+	 * while the take-up asked for is on its way (until it has gone on from where it stopped); forgotten at a simulation
+	 * reset, and once the robot has been driven more than StoppedCrossingLeftCm off where it stopped (it is no longer
+	 * astride the curb).
 	 */
 	struct FStoppedCrossing
 	{
@@ -848,14 +851,33 @@ private:
 		FString					 CancelWhy, CrossingStatus;
 		FVector					 ChassisAt = FVector::ZeroVector;
 		double					 StoppedAt = -1.0;
+		/** The chassis' heading (deg, world yaw) and each pair's hubs' height (cm, world: drive, front, rear) as it stopped. */
+		float YawDeg = 0.0f;
+		float PairZ[3] = {};
+		bool  bPairZ = false;
+		/** Taken up: kept until the crossing has gone on from where it stopped (a phase on, a lift moved, the robot moved),
+		 *  so that one ended before that -- another stop, a mode selected by hand -- is still there to take up. */
+		bool bTakenUp = false;
 	};
 	FStoppedCrossing	   Stopped;
 	static constexpr float StoppedCrossingLeftCm = 50.0f;
+	static constexpr float TakeUpLeftCm = 5.0f;
+	static constexpr float TakeUpTurnedDeg = 3.0f;
+	static constexpr float TakeUpPairCm = 3.0f;
 	bool				   bTakeUpPending = false; // asked to take it up; done as the mode begins (Begin)
-	/** The stopped crossing can be taken up now; else why not (empty: there is none). */
-	bool CanTakeUpStopped(FString& OutWhy) const;
+	/** The stopped crossing can be taken up now; else why not (empty: there is none). bOutLiftsMoved: why not is a lift
+	 *  moved since (put back, it can). */
+	bool CanTakeUpStopped(FString& OutWhy, bool* bOutLiftsMoved = nullptr) const;
 	/** Begin, for a stopped crossing taken up. */
 	void TakeUpStopped();
+	/** The crossing as the stop finds it, kept to be taken up (OnRobotStopped). */
+	void RecordStoppedCrossing();
+	/** Each pair's hubs' height (cm, world: drive, front, rear). False: a body is missing. */
+	bool PairHeights(float OutZ[3]) const;
+	/** The chassis' heading (deg, world yaw). */
+	float ChassisYawDeg() const;
+	/** Every pair on the far level, only the lifts on their way back to the starting pose (Recentre, Restore). */
+	bool IsAcrossButForTheLifts() const;
 
 	EEnd	LastEnd = EEnd::None;
 	EEnd	PendingEnd = EEnd::None; // set by an Abort before its Finish: a stop, not a fault

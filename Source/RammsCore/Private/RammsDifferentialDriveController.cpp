@@ -518,7 +518,7 @@ void URammsDifferentialDriveController::ApplyDriveInputInternal(FVector2D Input,
 		// it reached this drive.)
 		const URammsRobotBaseComponent* Governing = BaseComponent ? BaseComponent : URammsRobotBaseComponent::FindGoverningBase(this);
 		LastOffCentreSeconds = Governing ? Governing->GetStopClockSeconds() : FPlatformTime::Seconds();
-		LastOffCentreFrame = GFrameCounter;
+		LastOffCentreFrame = Governing ? Governing->GetStopFrameCounter() : GFrameCounter;
 	}
 
 	if (bEnableDebugLogging)
@@ -2319,10 +2319,9 @@ void URammsDifferentialDriveController::OnRobotStopCleared()
 
 bool URammsDifferentialDriveController::IsStopClearBlocked(FString& OutWhy) const
 {
-	if (!bDriveModeActive)
-	{
-		return false;
-	}
+	// Whether or not this mode has the robot now: an input held to it while another mode has it (a crossing stopped with
+	// the curb mode active) is kept, and the robot would be driven on it the moment this mode is handed the robot back
+	// after the reset.
 	if (IsOperatorCommanding())
 	{
 		OutWhy = TEXT("the drive input");

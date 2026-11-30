@@ -160,6 +160,8 @@ namespace RammsStop
 	 *    physics -- a translator at 13 cm/s ran on 0.96 cm frame-locked -- which is not giving way, so they are not
 	 *    judged. A judged one that holds runs on by that frame and its brake's stop: a few hundredths at most. Joints
 	 *    that had no brake, or one too weak for their load, fell by 0.18 to 1.9 rad within a second or so.)
+	 *    Each in its own units (SetLinear): a hinge's figures are rad, a slide's cm (EarlyGiveWayCm ...): a slide is
+	 *    not judged 57 times tighter than a hinge.
 	 */
 	struct FHoldWatch
 	{
@@ -171,6 +173,11 @@ namespace RammsStop
 		static constexpr double EarlyGiveWay = 0.3;
 		static constexpr double MovingGiveWay = 0.1;
 		static constexpr double SettledGiveWay = 0.25;
+		/** A slide's (cm): over what Gen1's translators, sprung on their servos and held through a hard stop, swing by
+		 *  and come back from (stop_review_fixes.md); a slide that falls goes on past them. */
+		static constexpr double EarlyGiveWayCm = 3.0;
+		static constexpr double MovingGiveWayCm = 1.0;
+		static constexpr double SettledGiveWayCm = 2.5;
 
 		/** A latch is set at Time: the watch starts over. */
 		void Reset(double Time);
@@ -178,6 +185,8 @@ namespace RammsStop
 		void Sample(double Time, const FVector& Place, TConstArrayView<float> Values);
 		/** Which actuators (in the order sampled) are judged for giving way; none given: all. */
 		void SetJudged(TConstArrayView<bool> InJudged) { Judged = TArray<bool, TInlineAllocator<16>>(InJudged); }
+		/** Which actuators (in the order sampled) are slides, their values in cm; none given: every one a hinge (rad). */
+		void SetLinear(TConstArrayView<bool> InLinear) { Linear = TArray<bool, TInlineAllocator<16>>(InLinear); }
 
 		/** The chassis' speed over the last quarter-second (cm/s), and whether it is lower than over the one before. */
 		double SpeedCmS = 0.0;
@@ -213,6 +222,7 @@ namespace RammsStop
 		FVector							   TravelDir = FVector::ZeroVector;
 		bool							   bTravelTaken = false;
 		TArray<bool, TInlineAllocator<16>> Judged;
+		TArray<bool, TInlineAllocator<16>> Linear;
 		/** The latest sample at or before Time (the first one kept, where none is). */
 		const FEntry& At(double Time) const;
 	};
@@ -254,6 +264,11 @@ namespace RammsStop
 		FString Unbraked;
 		/** The robot waits for a drive mode to be selected (stopped out of its stance). */
 		bool bStancePending = false;
+		/** The emergency stop / the power loss was set by a person at the robot's own controls: undone only there. */
+		bool bEStopAtControls = false;
+		bool bPowerLossAtControls = false;
+		/** A simulation reset kept the stop: the robot is back at its start, still stopped. */
+		bool bKeptThroughReset = false;
 	};
 	FString StatusLine(const FStatus& Status, ERammsControlTextSeverity& OutSeverity);
 } // namespace RammsStop

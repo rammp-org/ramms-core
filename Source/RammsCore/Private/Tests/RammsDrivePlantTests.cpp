@@ -2910,6 +2910,46 @@ bool FRammsDrivePlanarStopBounds::RunTest(const FString& Parameters)
 	const RammsDrive::FPlanarBrakingBound Side = RammsDrive::PlanarBrakingDecel(G, FVector::RightVector, 0.8, 0.8);
 	TestTrue(*FString::Printf(TEXT("braking sideways: across the narrower track (%.1f cm/s^2, 392.4)"), Side.DecelCmS2), FMath::IsNearlyEqual(Side.DecelCmS2, 392.4, 0.5) && Side.bByPitch);
 	TestTrue(*FString::Printf(TEXT("the turn: the grip at the furthest wheel (%.0f deg/s^2)"), Ahead.YawDecelDegS2), FMath::IsNearlyEqual(Ahead.YawDecelDegS2, FMath::RadiansToDegrees(0.8 * 9.81 * 100.0 / FMath::Sqrt(30.0 * 30.0 + 25.0 * 25.0)), 1.0));
+	// A turn on the spot: no way over the ground, the same yaw bound all the same, and no linear one.
+	{
+		const RammsDrive::FPlanarBrakingBound Spot = RammsDrive::PlanarBrakingDecel(G, FVector::ZeroVector, 0.8, 0.8);
+		TestTrue(*FString::Printf(TEXT("turning on the spot: the yaw bound as moving (%.0f deg/s^2 against %.0f)"), Spot.YawDecelDegS2, Ahead.YawDecelDegS2),
+			FMath::IsNearlyEqual(Spot.YawDecelDegS2, Ahead.YawDecelDegS2, 1e-6) && Spot.YawDecelDegS2 > 0.0);
+		TestTrue(TEXT("...and no linear bound"), Spot.DecelCmS2 < 0.0);
+	}
+	// Omni wheels push only along their roll directions: rollers at 45 deg to the chassis (an X), braking along a body
+	// axis, each wheel's grip counts by cos 45 deg (0.71 of sum(mu N)); turning, by how its roll direction lies along its
+	// contact's way about the centre of mass.
+	{
+		TArray<FVector> Rolls;
+		for (const FRammsWheelGround& W : G.Wheels)
+		{
+			// (Each roll direction at 45 deg to forward, tangent-ish in an X: (1, -1) at front right and back left, (1, 1) else.)
+			Rolls.Add(FVector(1.0, (W.Point.X > 0.0) == (W.Point.Y > 0.0) ? -1.0 : 1.0, 0.0).GetSafeNormal());
+		}
+		FRammsGroundSupport GLow = G;
+		GLow.CentreOfMass.Z = 20.0; // the grip binds (784.8 cm/s^2 with grip alike every way)
+		const RammsDrive::FPlanarBrakingBound Omni = RammsDrive::PlanarBrakingDecel(GLow, FVector::ForwardVector, 0.8, 0.8, FVector::UpVector, Rolls);
+		TestTrue(*FString::Printf(TEXT("45 deg rollers, braking ahead: the grip x cos 45 (%.1f cm/s^2, 554.9)"), Omni.DecelCmS2),
+			FMath::IsNearlyEqual(Omni.DecelCmS2, 784.8 * UE_INV_SQRT_2, 0.5) && !Omni.bByPitch);
+		const RammsDrive::FPlanarBrakingBound Diagonal = RammsDrive::PlanarBrakingDecel(GLow, FVector(1.0, 1.0, 0.0), 0.8, 0.8, FVector::UpVector, Rolls);
+		TestTrue(*FString::Printf(TEXT("...along a roll direction: half the wheels push fully, half not at all (%.1f cm/s^2, 392.4)"), Diagonal.DecelCmS2),
+			FMath::IsNearlyEqual(Diagonal.DecelCmS2, 0.5 * 784.8, 0.5));
+		// The turn: each wheel's contact goes about the centre of mass at right angles to its offset; its roll direction
+		// lies along that by |roll . (up x offset)|.
+		double Share = 0.0;
+		for (int32 i = 0; i < G.Wheels.Num(); ++i)
+		{
+			const FVector Flat(G.Wheels[i].Point.X, G.Wheels[i].Point.Y, 0.0);
+			Share += 0.25 * FMath::Abs(FVector::DotProduct(Rolls[i], FVector::CrossProduct(FVector::UpVector, Flat.GetSafeNormal())));
+		}
+		const RammsDrive::FPlanarBrakingBound OmniSpot = RammsDrive::PlanarBrakingDecel(GLow, FVector::ZeroVector, 0.8, 0.8, FVector::UpVector, Rolls);
+		TestTrue(*FString::Printf(TEXT("...turning on the spot: the grip by each roll direction's share of the turn (%.0f deg/s^2, %.0f)"), OmniSpot.YawDecelDegS2,
+					 Share * Ahead.YawDecelDegS2),
+			FMath::IsNearlyEqual(OmniSpot.YawDecelDegS2, Share * Ahead.YawDecelDegS2, 0.5) && Share < 0.999);
+		TestTrue(TEXT("roll directions not one per wheel: the grip alike every way"),
+			FMath::IsNearlyEqual(RammsDrive::PlanarBrakingDecel(GLow, FVector::ForwardVector, 0.8, 0.8, FVector::UpVector, TArray<FVector>{ FVector::ForwardVector }).DecelCmS2, 784.8, 0.5));
+	}
 	// Lower down, the grip binds first.
 	G.CentreOfMass.Z = 20.0;
 	const RammsDrive::FPlanarBrakingBound Low = RammsDrive::PlanarBrakingDecel(G, FVector::ForwardVector, 0.8, 0.8);

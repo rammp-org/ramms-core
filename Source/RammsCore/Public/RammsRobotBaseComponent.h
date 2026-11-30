@@ -562,9 +562,17 @@ public:
 	double GetStopClockSeconds() const;
 	/** A test's clock for the quiet time (null: the simulation's). (Plain C++.) */
 	void SetStopClockForTesting(TFunction<double()> Clock);
+	/** The frame count the quiet time also waits on: this component's own ticks (once a frame in play), or a test's. A
+	 *  controller notes it with its input's time. (Plain C++.) */
+	uint64 GetStopFrameCounter() const;
+	/** A test's frame count for the quiet time (null: this component's ticks). With a test's clock and no test's frame
+	 *  count, the frames are not counted. (Plain C++.) */
+	void SetStopFrameForTesting(TFunction<uint64()> Frame);
 	/** For a controller whose own input does not pass the control surface (IRammsStopParticipant::IsStopClearBlocked):
 	 *  the quiet time has not yet passed since that input was last off centre, at LastOffCentreSeconds on
-	 *  GetStopClockSeconds' clock (LastOffCentreFrame, GFrameCounter then, for the log). (Plain C++.) */
+	 *  GetStopClockSeconds' clock and in frame LastOffCentreFrame (GetStopFrameCounter then): within ResetQuietSeconds
+	 *  of it, or within three frames of it (a frame slower than the quiet time is not a quiet time gone by), as the
+	 *  control surface judges its own inputs. (Plain C++.) */
 	bool IsWithinStopQuietTime(double LastOffCentreSeconds, uint64 LastOffCentreFrame) const;
 
 private:
@@ -594,8 +602,9 @@ private:
 	void SampleRest();
 	/** The clock the rest and hold watches go by: the poses', else the simulation's, else the world's. */
 	double StopWatchClock() const;
-	/** A latch has just been set: the hold watch starts over (its first sample now), the wheels it bears on are noted. */
-	void BeginHoldWatch();
+	/** A latch has just been set: the hold watch starts over (its first sample now), the wheels it bears on are noted.
+	 *  bLimitsInForce: the motors held within a torque limit (Standing) are judged for giving way. */
+	void BeginHoldWatch(bool bLimitsInForce = true);
 	/** One sample of the hold watch. */
 	void SampleHold(double Time);
 	/** After a stop, until the robot bears on the wheels it stopped on again: which of them bear nothing. */
@@ -612,6 +621,12 @@ private:
 	void GatherStopParticipants(TArray<UObject*>& Out) const;
 	/** A simulation reset seen while a stop is latched or its brakes linger (the physics clock ran backwards). */
 	void ClearStopsForSimulationReset();
+	/** A simulation reset under a latch that stays (a person's, set at the robot's own controls; or every latch where
+	 *  FRammsStopSettings::bClearOnSimulationReset is off): the robot back at its start, still stopped, everything held
+	 *  where it now stands. A latch not kept goes as the reset clears it. */
+	void KeepStopThroughSimulationReset(bool bKeepEStop, bool bKeepPower);
+	/** A refusal on the status line goes once what it was refused for no longer holds. */
+	void StepRefusalNote();
 
 	/** Load MotorTable into Motors once (idempotent; safe from any accessor, so
 	 *  callers that arrive before BeginPlay still see the configured specs). */

@@ -7483,6 +7483,17 @@ void URammsCurbNegotiationController::TickComponent(float DeltaTime, ELevelTick 
 	FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+	if (bStoppedAstride)
+	{
+		// No longer astride the curb where the stop left it: back at its start after a simulation reset (a person's stop
+		// stays through one), or a crossing begun or finished since.
+		const URammsRobotBaseComponent* AstrideBase = EnsureBase();
+		const double					AstrideNow = AstrideBase ? AstrideBase->GetSimulationTime() : -1.0;
+		if ((AstrideNow >= 0.0 && StoppedAstrideAt >= 0.0 && AstrideNow < StoppedAstrideAt - 1e-9) || (IsNegotiating() && CrossingBegun()) || Phase == ERammsCurbPhase::Done)
+		{
+			bStoppedAstride = false;
+		}
+	}
 	// The frames' interval and jitter, as the robot base's follower measures
 	// its commands' (a frame longer than its longest line -- the first after a
 	// level loads, a hitch -- is no interval there, and none here): on the
@@ -8670,9 +8681,18 @@ bool URammsCurbNegotiationController::CrossingBegun() const
 FString URammsCurbNegotiationController::AstrideWords() const
 {
 	FVector2D Centre, Forward;
-	if (!bStoppedAstride || IsNegotiating() || !LocateChassis(Centre, Forward) || FVector2D::Distance(Centre, StoppedAstrideXY) > 50.0)
+	if (!bStoppedAstride || IsNegotiating() || Phase == ERammsCurbPhase::Done || !LocateChassis(Centre, Forward) || FVector2D::Distance(Centre, StoppedAstrideXY) > 50.0)
 	{
 		return FString();
+	}
+	{
+		// Back at its start since (a simulation reset): astride nothing.
+		const URammsRobotBaseComponent* Base = EnsureBase();
+		const double					Now = Base ? Base->GetSimulationTime() : -1.0;
+		if (Now >= 0.0 && StoppedAstrideAt >= 0.0 && Now < StoppedAstrideAt - 1e-9)
+		{
+			return FString();
+		}
 	}
 	// What is so, and what is not yet: this crossing is not taken up again, and the planner needs every wheel on one
 	// level to begin one -- a drive stance only sets the raised wheels down on whichever level is under each.
@@ -8680,8 +8700,9 @@ FString URammsCurbNegotiationController::AstrideWords() const
 	// that can roll the robot off the curb and pitch the rider sharply.)
 	return FString::Printf(TEXT("Stopped astride the curb (%s): this crossing is not taken up again, and none can be planned from here (the planner "
 								"needs every wheel on one level). Nothing moves unless asked. Neither going on nor backing off is in the rider's "
-								"controls yet: it has to be lifted clear (in the simulator, sim.reset). Selecting a drive mode here sets each raised "
-								"wheel down on whatever is under it, which can roll the robot and pitch it sharply."),
+								"controls yet: it has to be lifted clear (in the simulator, sim.reset puts it back at its start -- still stopped where "
+								"the stop was set at the robot's own controls: reset it there). Selecting a drive mode here sets each raised wheel "
+								"down on whatever is under it, which can roll the robot and pitch it sharply."),
 		*StoppedAstrideWhy);
 }
 
@@ -9255,6 +9276,8 @@ void URammsCurbNegotiationController::OnRobotStopped(ERammsStopCause Cause)
 			bStoppedAstride = true;
 			StoppedAstrideXY = Centre;
 			StoppedAstrideWhy = Why;
+			const URammsRobotBaseComponent* AstrideBase = EnsureBase();
+			StoppedAstrideAt = AstrideBase ? AstrideBase->GetSimulationTime() : -1.0;
 		}
 		else if (IsNegotiating())
 		{

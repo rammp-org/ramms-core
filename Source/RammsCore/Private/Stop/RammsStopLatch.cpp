@@ -256,8 +256,10 @@ namespace RammsStop
 		{
 			// The latch's own sample (or the clock ran back, or another set of actuators): where each was as it stopped.
 			const TArray<bool, TInlineAllocator<16>> KeptJudged = Judged;
+			const TArray<bool, TInlineAllocator<16>> KeptLinear = Linear;
 			*this = FHoldWatch();
 			Judged = KeptJudged;
+			Linear = KeptLinear;
 			bHasStart = true;
 			Start = Time;
 			StartPlace = Place;
@@ -354,11 +356,13 @@ namespace RammsStop
 			{
 				continue; // held where it cannot slip: not judged
 			}
-			bool bGave = FromLatch[i] > EarlyGiveWay;
+			// (In its own units: a slide's in cm, a hinge's in rad.)
+			const bool bSlide = Linear.IsValidIndex(i) && Linear[i];
+			bool	   bGave = FromLatch[i] > (bSlide ? EarlyGiveWayCm : EarlyGiveWay);
 			if (bSettleTaken)
 			{
-				bGave |= FMath::Abs(Values[i] - AtSettle[i]) > SettledGiveWay;
-				bGave |= bQuarterSettled && FMath::Abs(Values[i] - Ago.Values[i]) > MovingGiveWay;
+				bGave |= FMath::Abs(Values[i] - AtSettle[i]) > (bSlide ? SettledGiveWayCm : SettledGiveWay);
+				bGave |= bQuarterSettled && FMath::Abs(Values[i] - Ago.Values[i]) > (bSlide ? MovingGiveWayCm : MovingGiveWay);
 			}
 			GaveWay[i] = GaveWay[i] || bGave;
 		}
@@ -427,6 +431,14 @@ namespace RammsStop
 			Motion = Join({ Motion, FString::Printf(TEXT("It went %.0f cm since the stop."), S.GoneCm) });
 		}
 		const FString Refusal = S.bNoteIsRefusal && !S.Note.IsEmpty() ? S.Note : FString();
+		// A simulation reset that kept the stop, and who may undo it: said for as long as it stands. (Only then: a stop
+		// set at the robot's own controls is otherwise said to be so by a refusal, to whoever asks elsewhere.)
+		const FString Kept = S.bKeptThroughReset ? FString(TEXT("Back at its start (the simulation was reset), still stopped.")) : FString();
+		const FString There = !S.bKeptThroughReset						  ? FString()
+			: S.bEStopAtControls && S.bPowerLossAtControls				  ? FString(TEXT("Both were set at the robot's own controls: undo them there."))
+			: S.bEStopAtControls && S.State != ERammsStopState::PowerLost ? FString(TEXT("It was set at the robot's own controls: reset it there."))
+			: S.bPowerLossAtControls									  ? FString(TEXT("The power was cut at the robot's own controls: restore it there."))
+																		  : FString();
 		switch (S.State)
 		{
 			case ERammsStopState::Running:
@@ -459,7 +471,7 @@ namespace RammsStop
 					Main = S.bInputHeld ? TEXT("At rest now. Let go of the stick, then reset.") : TEXT("At rest now. Reset to go on.");
 				}
 				const FString Waiver = S.bSlipWaived ? FString(TEXT("Reset to let the drive hold it.")) : FString();
-				return TEXT("EMERGENCY STOP: ") + Join({ Warn, Motion, Main, Waiver, Refusal });
+				return TEXT("EMERGENCY STOP: ") + Join({ Warn, Kept, Motion, Main, There, Waiver, Refusal });
 			}
 			case ERammsStopState::PowerLost:
 			case ERammsStopState::PowerLostEmergencyStop:
@@ -471,7 +483,7 @@ namespace RammsStop
 				if (S.bRestoreAsked)
 				{
 					const FString Waiting = FString::Printf(TEXT("Power back: waiting: %s"), S.Waiting.IsEmpty() ? TEXT("for the robot to come to rest") : *S.Waiting);
-					return Warn.IsEmpty() && Motion.IsEmpty() ? Waiting : Head + Join({ Warn, Motion, Waiting });
+					return Warn.IsEmpty() && Motion.IsEmpty() && Kept.IsEmpty() ? Waiting : Head + Join({ Warn, Kept, Motion, Waiting });
 				}
 				FString Main;
 				if (Warn.IsEmpty() && S.bStill)
@@ -482,7 +494,7 @@ namespace RammsStop
 				{
 					Main = bBoth ? TEXT("Restore power, then reset.") : TEXT("Restore power.");
 				}
-				return Head + Join({ Warn, Motion, Main, Refusal });
+				return Head + Join({ Warn, Kept, Motion, Main, There, Refusal });
 			}
 		}
 	}

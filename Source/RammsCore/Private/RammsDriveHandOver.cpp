@@ -421,26 +421,33 @@ namespace RammsDrive
 		return FMath::Max(0.0, (MostForce - Travel * Ground.AlongForceN) / Ground.MassKg * 100.0);
 	}
 
-	FPlanarBrakingBound PlanarBrakingDecel(const FRammsGroundSupport& Support, const FVector& Direction, double GripShare, double PitchShare, const FVector& Up)
+	FPlanarBrakingBound PlanarBrakingDecel(const FRammsGroundSupport& Support, const FVector& Direction, double GripShare, double PitchShare, const FVector& Up,
+		TConstArrayView<FVector> RollDirections)
 	{
 		FPlanarBrakingBound Out;
-		const FVector		Way = FVector::VectorPlaneProject(Direction, Up).GetSafeNormal();
-		if (Support.MassKg <= 0.0f || Way.IsNearlyZero())
+		if (Support.MassKg <= 0.0f)
 		{
 			return Out;
 		}
-		const double Mass = Support.MassKg;
-		const double G = 9.81;
-		// Every body that bears, by load: where along the way from the centre of mass, and how high under it.
-		double	   Total = 0.0, Lee = 0.0, LeeAt = 0.0, Wind = 0.0, WindAt = 0.0, Under = 0.0, Grip = 0.0, Far = 0.0;
+		// (No way over the ground: a turn on the spot, which has its yaw bound all the same.)
+		const FVector Way = FVector::VectorPlaneProject(Direction, Up).GetSafeNormal();
+		const bool	  bTravels = !Way.IsNearlyZero();
+		const bool	  bRolls = RollDirections.Num() == Support.Wheels.Num() && RollDirections.Num() > 0;
+		const double  Mass = Support.MassKg;
+		const double  G = 9.81;
+		// Every body that bears, by load: where along the way from the centre of mass, and how high under it. A driven
+		// wheel's grip is its friction times its load -- along its roll direction only, where that is given (an omni
+		// wheel's rollers turn freely across it): along the way, the share of it that roll direction makes; turning,
+		// the share the way its contact goes about the centre of mass makes.
+		double	   Total = 0.0, Lee = 0.0, LeeAt = 0.0, Wind = 0.0, WindAt = 0.0, Under = 0.0, Grip = 0.0, TurnGrip = 0.0, Far = 0.0;
 		bool	   bFriction = false;
-		const auto Bear = [&](const FRammsWheelGround& Body, bool bDriven) {
+		const auto Bear = [&](const FRammsWheelGround& Body, bool bDriven, const FVector* Roll) {
 			if (!Body.bBearing || Body.NormalForceN <= 0.0f)
 			{
 				return;
 			}
 			const FVector Off = Body.Point - Support.CentreOfMass;
-			const double  Along = FVector::DotProduct(Off, Way);
+			const double  Along = bTravels ? FVector::DotProduct(Off, Way) : 0.0;
 			const double  N = Body.NormalForceN;
 			Total += N;
 			Under += N * FVector::DotProduct(-Off, Up);
@@ -457,21 +464,38 @@ namespace RammsDrive
 			if (bDriven && Body.Friction > 0.0f)
 			{
 				bFriction = true;
-				Grip += Body.Friction * N;
-				Far = FMath::Max(Far, FVector::VectorPlaneProject(Off, Up).Size());
+				const FVector Flat = FVector::VectorPlaneProject(Off, Up);
+				const double  Radius = Flat.Size();
+				const FVector RollFlat = Roll ? FVector::VectorPlaneProject(*Roll, Up).GetSafeNormal() : FVector::ZeroVector;
+				const bool	  bOwnWay = Roll && !RollFlat.IsNearlyZero();
+				const double  AlongShare = bOwnWay && bTravels ? FMath::Abs(FVector::DotProduct(RollFlat, Way)) : 1.0;
+				const double  TurnShare = bOwnWay && Radius > 1e-6 ? FMath::Abs(FVector::DotProduct(RollFlat, FVector::CrossProduct(Up, Flat / Radius))) : 1.0;
+				Grip += Body.Friction * N * AlongShare;
+				TurnGrip += Body.Friction * N * TurnShare;
+				Far = FMath::Max(Far, Radius);
 			}
 		};
-		for (const FRammsWheelGround& W : Support.Wheels)
+		for (int32 i = 0; i < Support.Wheels.Num(); ++i)
 		{
-			Bear(W, /*bDriven=*/true);
+			Bear(Support.Wheels[i], /*bDriven=*/true, bRolls ? &RollDirections[i] : nullptr);
 		}
 		for (const FRammsWheelGround& O : Support.Others)
 		{
-			Bear(O, /*bDriven=*/false);
+			Bear(O, /*bDriven=*/false, nullptr);
 		}
 		if (Total <= 0.0)
 		{
 			return Out;
+		}
+		if (bFriction && GripShare > 0.0 && Far > 0.0)
+		{
+			// Turning, a wheel r from the centre of mass slows at alpha r: within GripShare of the friction its grip gives
+			// about the centre of mass, times g. (With or without a way over the ground: a turn on the spot too.)
+			Out.YawDecelDegS2 = FMath::RadiansToDegrees(GripShare * (TurnGrip / Total) * G * 100.0 / Far);
+		}
+		if (!bTravels)
+		{
+			return Out; // nothing to brake along: no linear bound
 		}
 		const double Height = Under / Total; // cm, the centre of mass over what it stands on
 		double		 Most = -1.0;
@@ -498,11 +522,6 @@ namespace RammsDrive
 			{
 				Most = ByGrip;
 				Out.bByPitch = false;
-			}
-			if (Far > 0.0)
-			{
-				// (alpha r within the grip the friction gives at that wheel's share: its friction times g.)
-				Out.YawDecelDegS2 = FMath::RadiansToDegrees(GripShare * (Grip / Total) * G * 100.0 / Far);
 			}
 		}
 		Out.DecelCmS2 = Most;

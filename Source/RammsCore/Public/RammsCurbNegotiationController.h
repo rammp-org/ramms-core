@@ -1641,10 +1641,12 @@ private:
 	FVector2D RetryAtXY = FVector2D::ZeroVector;
 	/** The robot's stop (its emergency stop, a power loss) ended a crossing with a wheel already across: the robot stands
 	 *  astride the curb where the chassis stood (XY), for the reason given. The crossing is not taken up again, and the
-	 *  planner cannot begin one there: the status says so (AstrideWords) while the robot stands within 50 cm of it. */
+	 *  planner cannot begin one there: the status says so (AstrideWords) while the robot stands within 50 cm of it --
+	 *  until a simulation reset since (StoppedAstrideAt, on the simulation's clock), or a crossing begun or done. */
 	bool	  bStoppedAstride = false;
 	FVector2D StoppedAstrideXY = FVector2D::ZeroVector;
 	FString	  StoppedAstrideWhy;
+	double	  StoppedAstrideAt = -1.0;
 	/** Stopped astride the curb, and still there: what the status says of it (empty: not). */
 	FString	  AstrideWords() const;
 	FString	  FirstFaultWhy;

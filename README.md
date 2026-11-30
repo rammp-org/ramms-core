@@ -372,8 +372,10 @@ RAMMS project's input map (`Scripts/pie_tests/base_component/make_input_assets.p
 every robot family's map) **F** (or the left stick's click) is the emergency stop,
 **=** held for a second resets it, **Page Down** cuts the power and **Page Up** held
 for a second restores it, all reported as `Keyboard` (the stick's click as `Gamepad`).
-The RAMMS control HUD (RammsUI, Sim look) puts the four on its panel tray and the stop
-state on its status strip; its buttons act as `Touch`. A stop set at either is undone
+The RAMMS control HUD (RammsUI, Sim look) puts them on its panel tray in two places (each
+the one of its pair the stop state allows: E-stop or Reset E-stop, Power loss or Restore
+power), all four on its Safety tab, and the stop state on its status strip; its buttons
+act as `Touch`. A stop set at either is undone
 at the other.
 
 Either stop may be set by any source. A stop set by a person at the robot's own
@@ -410,12 +412,14 @@ over 3 cm/s that do not slow by 5 cm/s, going on the way it was going or downhil
 robot braking from speed slows by tens of cm/s a quarter-second, and one rocking back on
 its springs goes back the other way), and whether it gains speed; a joint that gives way
 ("NOT HOLDING: ... moved ... since the stop"; only one that can: with no power, one with
-no power-off brake or a rated one, as an emergency stop holds the rest under power), from
-0.3 s after the latch going more than 0.1 (rad, or cm on a slide) in a quarter-second or
-standing 0.25 from where it settled, before that more than 0.3 from where the latch
-found it (a joint held where it cannot slip is not judged: a fast one runs on by what it
-covers in the frame before the stop reaches the physics, a translator at 13 cm/s by
-0.96 cm, and sprung ones swing), said for as long as the latch stands; and
+no power-off brake or a rated one; under an emergency stop, one held within the torque
+limit it had as the stop latched, as the rest are held under power), from 0.3 s after
+the latch going more than 0.1 rad in a quarter-second or standing 0.25 rad from where it
+settled, before that more than 0.3 rad from where the latch found it -- a slide in its
+own units, 1 cm, 2.5 cm and 3 cm (a joint held where it cannot slip is not judged: a fast
+one runs on by what it covers in the frame before the stop reaches the physics, a
+translator at 13 cm/s by 0.96 cm, and sprung ones swing), said for as long as the latch
+stands; and
 a robot resting tipped off wheels that bore it as it stopped (off for half a second),
 said after the reset too, until it stands on them again. "braking" only while its speed
 falls by 20 cm/s^2 or more; "moving" else; "It went N cm since the stop" once it has gone 10.
@@ -440,7 +444,8 @@ can apply). The rest is the robot's `StopSettings` (`FRammsStopSettings`): the b
 of an actuator with no figure, actuators without a row that have no brake, what a
 reset waits for (0.3 s of quiet inputs, 0.5 s at rest under 2 cm/s, 2 deg/s and
 0.2 rad/s, or cm/s on a slide; allowed all the same after 5 s of brakes slipping, so that the drive can
-hold the robot), and whether a simulation reset clears the latches (yes). Each of
+hold the robot), and whether a simulation reset clears the latches (yes, but for one a person set at the
+robot's own controls: below). Each of
 those rates is read as how far the chassis or the actuator went over the rest time,
 not from one sample to the next: a held joint that trembles where it stands, or a
 pose read with a little noise at a high tick rate, is at rest.
@@ -459,6 +464,16 @@ at every power cycle). There a wheel's brake is a lock with no
 torque figure, a servo's drive is both its motor and its brake, and nothing is
 enforced at the physics rate; a wheel whose row says it has a brake and the backend
 has none for it is free, and the stop status names it. A robot without a robot base has no stop.
+
+**A simulation reset** (sim.reset, a script's or a remote client's call to the MuJoCo manager) puts the robot
+back at its start. A stop a script, a remote tool or the console set goes with it; one a person set at the
+robot's own controls stays, whoever asked for the reset: the robot comes back at its start still stopped,
+every actuator held afresh where it stands there (not where it was held before the reset, which it would be
+driven back to), and the status says so and to undo it at the robot's own controls. A reset or restore
+refused is said on the status line until what it was refused for has passed (the stick let go and quiet,
+the robot at rest, power back), not for its five seconds regardless. The quiet time counts three of the
+robot base's ticks besides its 0.3 s, as the surface counts frames, on every input path: a frame slower
+than the quiet time is not a quiet time gone by.
 
 RAMMP Gen1 stopped in a curb crossing with its drive wheels up stands on its front omni
 wheels. Once the stop is left their hubs are held at rest until the lifts have the drive

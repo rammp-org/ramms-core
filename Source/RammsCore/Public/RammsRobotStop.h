@@ -96,7 +96,9 @@ struct RAMMSCORE_API FRammsStopSettings
 	float SlipResetSeconds = 5.0f;
 
 	/** A simulation reset (the physics clock running backwards) clears both latches and lifts the stop: the robot
-	 *  is back at its start and every controller starts over, as after a respawn. */
+	 *  is back at its start and every controller starts over, as after a respawn. Not a latch a person set at the
+	 *  robot's own controls, whoever asked for the reset: that stays, every actuator held afresh where it stands at
+	 *  the start (as every latch does with this off). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stop")
 	bool bClearOnSimulationReset = true;
 

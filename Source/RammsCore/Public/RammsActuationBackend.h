@@ -217,6 +217,10 @@ struct FRammsStopRequest
 	/** Of those, the ones a power loss leaves free: switched off and not braked (by the backend's own name for
 	 *  the actuator). */
 	TArray<FName> OthersWithoutBrake;
+	/** Every actuator held, the others' included, pinned afresh where its joint stands as the stop is next applied:
+	 *  each Command and whatever it was held at before is not where it is now (a simulation reset under a stop puts
+	 *  the robot back at its start). Sent once; the requests after it name their places again as ever. */
+	bool bWhereTheyStand = false;
 
 	bool IsEmpty() const { return Motors.Num() == 0 && Others.Stop == ERammsMotorStop::None && !Others.bBrake; }
 };
@@ -275,6 +279,10 @@ public:
 	 * is the legacy x100 acceleration change).
 	 */
 	virtual bool SimulatesMotorJoint(FName MotorId) const { return true; }
+
+	/** The motor's joint is a slide: GetValue in cm (cm/s), not a hinge's rad. Default false (a hinge, or not
+	 *  known). */
+	virtual bool IsMotorLinear(FName MotorId) const { return false; }
 
 	/** Stop actively driving a motor: a Position/Velocity servo lets go of its
 	 *  joint (a Chaos constraint drive is disabled; a MuJoCo position actuator

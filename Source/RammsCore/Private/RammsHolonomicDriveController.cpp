@@ -152,7 +152,7 @@ void URammsHolonomicDriveController::NoteCommand()
 		// way it reached this mode -- IsStopClearBlocked.)
 		const URammsRobotBaseComponent* Base = EnsureBase();
 		LastOffCentreSeconds = Base ? Base->GetStopClockSeconds() : FPlatformTime::Seconds();
-		LastOffCentreFrame = GFrameCounter;
+		LastOffCentreFrame = Base ? Base->GetStopFrameCounter() : GFrameCounter;
 	}
 }
 
@@ -427,8 +427,19 @@ void URammsHolonomicDriveController::ReadStopBounds(URammsRobotBaseComponent& Ba
 	const FVector						  Forward(FMath::Cos(Yaw), FMath::Sin(Yaw), 0.0);
 	const FVector						  Right(-Forward.Y, Forward.X, 0.0);
 	const FVector						  Way = Forward * Motion.ForwardCmPerSecond + Right * Motion.RightCmPerSecond;
-	const RammsDrive::FPlanarBrakingBound Bound =
-		RammsDrive::PlanarBrakingDecel(Ground, Way, RammsDrive::BrakingGripShare, RammsDrive::BrakingPitchShareNow(RammsDrive::BrakingPitchShare));
+	// The way each wheel can push over the ground (its roll direction on the chassis, turned by the heading), in the order
+	// the ground was read in: an omni wheel's grip counts only along it.
+	TArray<FVector, TInlineAllocator<8>> Rolls;
+	for (const FRammsOmniWheelSpec& Wheel : Resolved.Wheels)
+	{
+		if (!Wheel.MotorId.IsNone())
+		{
+			const double Theta = FMath::DegreesToRadians(static_cast<double>(Wheel.RollDirectionDeg));
+			Rolls.Add(Forward * FMath::Cos(Theta) + Right * FMath::Sin(Theta));
+		}
+	}
+	const RammsDrive::FPlanarBrakingBound Bound = RammsDrive::PlanarBrakingDecel(Ground, Way, RammsDrive::BrakingGripShare,
+		RammsDrive::BrakingPitchShareNow(RammsDrive::BrakingPitchShare), FVector::UpVector, Rolls);
 	StopLinearBound = Way.IsNearlyZero() ? -1.0 : Bound.DecelCmS2;
 	bStopBoundByPitch = Bound.bByPitch;
 	StopYawBound = Bound.YawDecelDegS2;
@@ -784,14 +795,16 @@ void URammsHolonomicDriveController::OnRobotStopCleared()
 
 bool URammsHolonomicDriveController::IsStopClearBlocked(FString& OutWhy) const
 {
-	if (bDriveModeActive && !Command.IsNearlyZero(1e-3))
+	// Whether or not this mode has the robot now: a command held to it while another mode has it is someone driving all
+	// the same, who would drive the robot on it once this mode has the robot again after the reset.
+	if (!Command.IsNearlyZero(1e-3))
 	{
 		OutWhy = TEXT("the drive command");
 		return true;
 	}
 	// Let go within the quiet time, as the control surface judges its own inputs: on SetDriveCommand too.
 	const URammsRobotBaseComponent* Base = EnsureBase();
-	if (bDriveModeActive && Base && LastOffCentreSeconds >= 0.0 && Base->IsWithinStopQuietTime(LastOffCentreSeconds, LastOffCentreFrame))
+	if (Base && LastOffCentreSeconds >= 0.0 && Base->IsWithinStopQuietTime(LastOffCentreSeconds, LastOffCentreFrame))
 	{
 		OutWhy = TEXT("the drive command (just let go)");
 		return true;

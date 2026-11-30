@@ -62,6 +62,12 @@ struct FRammsRammpGen1CurbTestAccess
 	static void						SetLiftGoal(URammsRammpGen1CurbController& Curb, int32 Lift, float Goal) { Curb.Lifts[Lift].Goal = Goal; }
 	static FName					LiftMotor(const URammsRammpGen1CurbController& Curb, int32 Lift) { return Curb.Lifts[Lift].Motor; }
 	static bool						HasStoppedCrossing(const URammsRammpGen1CurbController& Curb) { return Curb.Stopped.bValid; }
+	/** As a crossing the stick cancelled stands, its lifts going back where they were (Restore). */
+	static void SetCancelling(URammsRammpGen1CurbController& Curb, bool bCancelling) { Curb.bCancelling = bCancelling; }
+	/** As a crossing in the stop-and-step style runs (its phases say where it is; the rolling style's pairs do). */
+	static void						SetStepped(URammsRammpGen1CurbController& Curb) { Curb.bBlended = false; }
+	static bool						IsStickPaused(const URammsRammpGen1CurbController& Curb) { return Curb.bStickPaused; }
+	static bool						IsTakeUpPending(const URammsRammpGen1CurbController& Curb) { return Curb.bTakeUpPending; }
 	static bool						IsClimb(const URammsRammpGen1CurbController& Curb) { return Curb.bClimb; }
 	/** The debug view's commanded height of the drive wheels (cm, the table's). */
 	static bool DriveCommandedHeight(const URammsRammpGen1CurbController& Curb, float& OutCm)
@@ -1795,7 +1801,199 @@ bool FRammsStopGen1TakeUp::RunTest(const FString& Parameters)
 		TestTrue(*FString::Printf(TEXT("%s: ...where it stopped, in the phase it was in"), Kind), FAccess::IsCrossing(*R.Curb) && FAccess::GetPhase(*R.Curb) == ERammsRammpGen1CurbPhase::DriveOver);
 		TestTrue(*FString::Printf(TEXT("%s: ...each lift on its way where it was going (%.3f for %.3f)"), Kind, FAccess::LiftGoal(*R.Curb, FAccess::ElevatorL), Goal),
 			FMath::IsNearlyEqual(FAccess::LiftGoal(*R.Curb, FAccess::ElevatorL), Goal, 1.0e-5f));
-		TestFalse(*FString::Printf(TEXT("%s: ...and it is taken up once only"), Kind), FAccess::HasStoppedCrossing(*R.Curb));
+		// Taken up once: asked again while it runs, nothing; kept until it has gone on from where it stopped (a stop or a
+		// mode selected before that finds it still there to take up), then forgotten.
+		TestFalse(*FString::Printf(TEXT("%s: ...asked again while it runs, it is not taken up a second time"), Kind), R.Curb->StartCrossing(Why));
+		TestTrue(*FString::Printf(TEXT("%s: ...kept while it has not gone on from where it stopped"), Kind), FAccess::HasStoppedCrossing(*R.Curb) && FAccess::IsCrossing(*R.Curb));
+		FAccess::SetPhase(*R.Curb, ERammsRammpGen1CurbPhase::DriveDown);
+		Run(1);
+		TestFalse(*FString::Printf(TEXT("%s: ...and forgotten once it has (a phase on)"), Kind), FAccess::HasStoppedCrossing(*R.Curb));
+	}
+	return true;
+}
+
+// Catches: a stopped crossing taken up with the robot turned on the spot since (a fresh plan would refuse it beyond its
+// approach angle), moved a few centimetres more than a stop leaves it, or with a pair dropped off the curb's top; a hint
+// that says "put the lifts back" whatever is wrong; an emergency stop between asking for the take-up and its start (the
+// curb mode's stance still being taken) that forgets the crossing; a taken-up crossing ended before it went on that
+// forgets it; a cancel's or a finished crossing's last restore kept as "astride the curb"; a take-up said to be paused for
+// the stick where the stick does not gate a crossing.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopGen1TakeUpAsItStood, "Ramms.Stop.Curb.ATakeUpNeedsTheRobotAsItStopped", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopGen1TakeUpAsItStood::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelGen1Tests;
+	using FAccess = FRammsRammpGen1CurbTestAccess;
+	AddExpectedError(TEXT("the stop cannot brake wheel motor"), EAutomationExpectedErrorFlags::Contains, 0);
+	AddExpectedMessagePlain(TEXT("another drive mode was selected"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 0);
+	// 0: turned 25 deg on the spot; 1: moved 10 cm; 2: the rear omni wheels 15 cm lower (off the curb's top); 3: moved 2 cm
+	// and turned 1 deg (as a stop and its reset leave it): taken up; 4: the e-stop lands between the ask and the start;
+	// 5: taken up, then another mode selected before it went on; 6: the stick does not gate a crossing.
+	for (int32 Case = 0; Case < 7; ++Case)
+	{
+		FGen1Rig R(/*bWithLevel=*/false);
+		if (!TestTrue(TEXT("the made-up robot of the Gen1 kind"), R.IsReady()))
+		{
+			return false;
+		}
+		R.Log->SimTime = 100.0;
+		const auto Run = [&R](int32 Frames) {
+			for (int32 Index = 0; Index < Frames; ++Index)
+			{
+				R.Log->SimTime += 1.0 / 30.0;
+				R.CurbTick();
+				R.Tick(1.0f / 30.0f);
+			}
+		};
+		const auto Leave = [&R, &Run]() {
+			FString Why;
+			for (int32 Index = 0; Index < 120; ++Index)
+			{
+				Run(1);
+				if (R.Base->ResetEmergencyStop(Why))
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+		if (Case == 6)
+		{
+			R.Curb->Stick.bRequired = false;
+		}
+		FString Why;
+		if (!TestTrue(*FString::Printf(TEXT("a crossing is committed (%s)"), *Why), FAccess::Commit(*R.Curb, Why)))
+		{
+			return false;
+		}
+		Run(3);
+		FAccess::SetDriveWheelsUp(*R.Curb);
+		FAccess::SetPhase(*R.Curb, ERammsRammpGen1CurbPhase::DriveOver);
+		R.Base->TriggerEmergencyStop();
+		Run(30);
+		if (!TestTrue(TEXT("the stop is left"), Leave()) || !TestTrue(TEXT("...the crossing kept"), FAccess::HasStoppedCrossing(*R.Curb)))
+		{
+			return false;
+		}
+		ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
+		if (Case <= 3)
+		{
+			const TCHAR* const Kind = Case == 0 ? TEXT("turned 25 deg") : Case == 1 ? TEXT("moved 10 cm")
+				: Case == 2															? TEXT("a pair off the curb's top")
+																					: TEXT("moved 2 cm, turned 1 deg");
+			if (Case == 0 || Case == 3)
+			{
+				R.YawDeg += Case == 0 ? 25.0 : 1.0;
+			}
+			if (Case == 1 || Case == 3)
+			{
+				R.Origin.X += Case == 1 ? 10.0 : 2.0;
+			}
+			R.Pose();
+			if (Case == 2)
+			{
+				for (const TCHAR* Name : { TEXT("rear_omni_l"), TEXT("rear_omni_r") })
+				{
+					USceneComponent* Body = R.Bodies.FindRef(Name);
+					Body->SetWorldLocation(Body->GetComponentLocation() - FVector(0.0, 0.0, 15.0));
+				}
+			}
+			Run(2);
+			const FString Status = R.Curb->GetStatusLine(Severity);
+			if (Case == 3)
+			{
+				TestTrue(*FString::Printf(TEXT("%s: the status says it can go on (%s)"), Kind, *Status), Status.Contains(TEXT("To go on")));
+				TestTrue(*FString::Printf(TEXT("%s: asked, it is taken up (%s)"), Kind, *Why), R.Curb->StartCrossing(Why));
+				Run(2);
+				TestTrue(*FString::Printf(TEXT("%s: ...in the phase it stopped in"), Kind), FAccess::IsCrossing(*R.Curb) && FAccess::GetPhase(*R.Curb) == ERammsRammpGen1CurbPhase::DriveOver);
+				continue;
+			}
+			TestTrue(*FString::Printf(TEXT("%s: the status says it is not taken up, and why -- not 'put the lifts back' (%s)"), Kind, *Status),
+				Status.Contains(TEXT("not taken up")) && !Status.Contains(TEXT("put the lifts back"))
+					&& Status.Contains(Case == 0 ? TEXT("turned") : Case == 1 ? TEXT("moved")
+																			  : TEXT("rear omni wheels")));
+			R.Curb->StartCrossing(Why);
+			Run(2);
+			TestFalse(*FString::Printf(TEXT("%s: asked, it is not taken up (%s)"), Kind, *Why), FAccess::IsCrossing(*R.Curb) && FAccess::GetPhase(*R.Curb) == ERammsRammpGen1CurbPhase::DriveOver);
+			continue;
+		}
+		if (Case == 4)
+		{
+			// Asked, and stopped again before the take-up began (its tick not yet run): the crossing is still there.
+			TestTrue(*FString::Printf(TEXT("the take-up is asked (%s)"), *Why), R.Curb->StartCrossing(Why) && FAccess::IsTakeUpPending(*R.Curb));
+			R.Base->TriggerEmergencyStop();
+			TestTrue(TEXT("an e-stop before it began: the stopped crossing is kept"), FAccess::HasStoppedCrossing(*R.Curb));
+			Run(30);
+			if (!TestTrue(TEXT("...the stop is left"), Leave()))
+			{
+				return false;
+			}
+			const FString Status = R.Curb->GetStatusLine(Severity);
+			TestTrue(*FString::Printf(TEXT("...the status says astride, and how to go on (%s)"), *Status), Status.Contains(TEXT("Astride the curb")) && Status.Contains(TEXT("To go on")));
+			TestTrue(*FString::Printf(TEXT("...asked again, it is taken up (%s)"), *Why), R.Curb->StartCrossing(Why));
+			Run(2);
+			TestTrue(TEXT("...in the phase it stopped in"), FAccess::IsCrossing(*R.Curb) && FAccess::GetPhase(*R.Curb) == ERammsRammpGen1CurbPhase::DriveOver);
+			continue;
+		}
+		TestTrue(*FString::Printf(TEXT("asked, it is taken up (%s)"), *Why), R.Curb->StartCrossing(Why));
+		Run(2);
+		if (!TestTrue(TEXT("...in the phase it stopped in"), FAccess::IsCrossing(*R.Curb) && FAccess::GetPhase(*R.Curb) == ERammsRammpGen1CurbPhase::DriveOver))
+		{
+			return false;
+		}
+		const FString Status = R.Curb->GetStatusLine(Severity);
+		if (Case == 6)
+		{
+			TestFalse(*FString::Printf(TEXT("the stick does not gate it: not said to be paused for the stick (%s)"), *Status), Status.Contains(TEXT("Paused")) || FAccess::IsStickPaused(*R.Curb));
+			continue;
+		}
+		TestTrue(*FString::Printf(TEXT("paused for the stick (%s)"), *Status), Status.Contains(TEXT("Paused")));
+		// Another mode selected by hand before it went on: the crossing it was taken up from is still there.
+		static_cast<IRammsDriveMode*>(R.Curb)->SetDriveModeActive(false);
+		Run(2);
+		TestTrue(TEXT("ended before it went on: still there to take up"), FAccess::HasStoppedCrossing(*R.Curb) && !FAccess::IsCrossing(*R.Curb));
+	}
+	// The restore of a crossing: a cancel's (nothing went up for the curb) is not astride anything; a finished crossing's
+	// last one (every pair on the far level) is not astride the curb either, and nothing to back off from.
+	for (const bool bCancel : { true, false })
+	{
+		FGen1Rig R(/*bWithLevel=*/false);
+		R.Log->SimTime = 100.0;
+		const auto Run = [&R](int32 Frames) {
+			for (int32 Index = 0; Index < Frames; ++Index)
+			{
+				R.Log->SimTime += 1.0 / 30.0;
+				R.CurbTick();
+				R.Tick(1.0f / 30.0f);
+			}
+		};
+		FString Why;
+		if (!TestTrue(TEXT("a crossing is committed"), R.IsReady() && FAccess::Commit(*R.Curb, Why)))
+		{
+			return false;
+		}
+		Run(3);
+		FAccess::SetStepped(*R.Curb);
+		FAccess::SetPhase(*R.Curb, ERammsRammpGen1CurbPhase::Restore);
+		FAccess::SetCancelling(*R.Curb, bCancel);
+		R.Base->TriggerEmergencyStop();
+		bool bLeft = false;
+		for (int32 Index = 0; Index < 150 && !bLeft; ++Index)
+		{
+			Run(1);
+			bLeft = Index > 30 && R.Base->ResetEmergencyStop(Why);
+		}
+		ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
+		const FString			  Status = R.Curb->GetStatusLine(Severity);
+		if (bCancel)
+		{
+			TestTrue(*FString::Printf(TEXT("stopped in a cancel's restore: no crossing kept, not astride (%s)"), *Status),
+				bLeft && !FAccess::HasStoppedCrossing(*R.Curb) && !Status.Contains(TEXT("Astride")));
+		}
+		else
+		{
+			TestTrue(*FString::Printf(TEXT("stopped in a finished crossing's restore: across, not astride, nothing to back off (%s)"), *Status),
+				bLeft && Status.Contains(TEXT("Across the curb")) && !Status.Contains(TEXT("Astride")) && !Status.Contains(TEXT("back off")));
+		}
 	}
 	return true;
 }

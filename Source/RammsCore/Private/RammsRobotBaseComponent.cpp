@@ -79,6 +79,34 @@ namespace RammsStop
 		bool bPowerLossByPerson = false;
 		/** The clock the quiet time runs on (null: real time); a test's. */
 		TFunction<double()> Clock;
+		/** The frame count the quiet time waits on too: this component's own ticks (once a frame in play), or a test's. */
+		TFunction<uint64()> Frame;
+		uint64				Ticks = 0;
+		/** The simulation's clock as this component last saw it, every tick, and the frame (GetStopFrameCounter) it last
+		 *  saw it go back in (a simulation reset): an input noted before that is from before the reset, however its
+		 *  time compares with the clock begun again. */
+		double LastSeenClock = -1.0;
+		bool   bResetSeen = false;
+		uint64 ResetFrame = 0;
+		/** A simulation reset kept the stop: the hold watch begins once the robot has come to rest at its start (it is put
+		 *  down there, and drops onto its wheels: not a slide, nor "it went N cm since the stop"). */
+		bool bHoldWatchAfterRest = false;
+		/** What the refusal on the status line was refused for, so that it goes once that no longer holds. */
+		enum class ERefusal : uint8
+		{
+			None,
+			/** No power. */
+			NoPower,
+			/** A motion input off centre (or just let go). */
+			Input,
+			/** The robot not yet at rest. */
+			Moving,
+			/** Anything else (a person's stop asked by another): said for its time. */
+			Other
+		};
+		ERefusal Refusal = ERefusal::None;
+		/** A simulation reset kept the latches (a person's): the robot is back at its start, still stopped. */
+		bool bKeptThroughReset = false;
 
 		bool NeedsStep() const { return Latch.IsActive() || bBrakesLinger || bTipWatch; }
 	};
@@ -655,6 +683,17 @@ void URammsRobotBaseComponent::TickComponent(float DeltaTime, ELevelTick TickTyp
 	FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+	++StopState->Ticks; // (the frames a stop's quiet time counts: GetStopFrameCounter)
+	{
+		// The simulation's clock watched every tick, a stop or none: a reset since an input was noted makes it old.
+		const double Sim = GetSimulationTime();
+		if (Sim >= 0.0 && StopState->LastSeenClock >= 0.0 && Sim < StopState->LastSeenClock - 1e-9)
+		{
+			StopState->bResetSeen = true;
+			StopState->ResetFrame = GetStopFrameCounter();
+		}
+		StopState->LastSeenClock = Sim;
+	}
 	if (StopState->NeedsStep())
 	{
 		// A stop latched (or its brakes still closed): no loop, no profile, no offset is stepped; the stop is kept.
@@ -1557,6 +1596,37 @@ void URammsRobotBaseComponent::SetStopNote(const FString& Note, bool bRefusal)
 	StopState->Note = Note;
 	StopState->bNoteIsRefusal = bRefusal;
 	StopState->NoteUntil = FPlatformTime::Seconds() + StopSettings.StatusNoteSeconds;
+	// (A refusal for something that passes -- the stick held, the robot still moving, no power -- is told so by whoever
+	// refused it, and goes once it has passed: StepRefusalNote.)
+	StopState->Refusal = bRefusal ? RammsStop::FBaseState::ERefusal::Other : RammsStop::FBaseState::ERefusal::None;
+}
+
+void URammsRobotBaseComponent::StepRefusalNote()
+{
+	using ERefusal = RammsStop::FBaseState::ERefusal;
+	RammsStop::FBaseState& S = *StopState;
+	if (!S.bNoteIsRefusal || S.Note.IsEmpty() || S.Refusal == ERefusal::None || S.Refusal == ERefusal::Other || FPlatformTime::Seconds() >= S.NoteUntil)
+	{
+		return;
+	}
+	bool bGone = false;
+	if (S.Refusal == ERefusal::NoPower)
+	{
+		bGone = !S.Latch.bPowerLost;
+	}
+	else
+	{
+		RammsStop::FLeaveConditions Conditions;
+		FillLeaveConditions(Conditions);
+		bGone = S.Refusal == ERefusal::Input ? Conditions.bInputsCentred : (Conditions.bAtRest || Conditions.bSlipWaived);
+	}
+	if (bGone)
+	{
+		// (Let go of the stick, or at rest now: "Not reset: drive.forward is held" is no longer so, and not said.)
+		S.Note.Reset();
+		S.bNoteIsRefusal = false;
+		S.Refusal = ERefusal::None;
+	}
 }
 
 void URammsRobotBaseComponent::NotifyStopState(ERammsStopState Before)
@@ -1594,6 +1664,10 @@ void URammsRobotBaseComponent::TriggerEmergencyStopBy(ERammsControlSource Source
 	{
 		return; // fired twice: once
 	}
+	if (Before == ERammsStopState::Running)
+	{
+		StopState->bKeptThroughReset = false; // (a stop of its own, not one a simulation reset kept)
+	}
 	if (Action == RammsStop::EAction::ApplyEStop)
 	{
 		ApplyEmergencyStop();
@@ -1620,6 +1694,10 @@ void URammsRobotBaseComponent::SimulatePowerLossBy(ERammsControlSource Source)
 {
 	StopState->bPowerLossByPerson = IsPersonSource(Source) || (StopState->bPowerLossByPerson && StopState->Latch.bPowerLost);
 	const ERammsStopState	 Before = StopState->Latch.State();
+	if (Before == ERammsStopState::Running)
+	{
+		StopState->bKeptThroughReset = false;
+	}
 	const RammsStop::EAction Action = StopState->Latch.LosePower();
 	if (Action == RammsStop::EAction::ApplyPowerLoss)
 	{
@@ -1722,6 +1800,12 @@ bool URammsRobotBaseComponent::ResetEmergencyStopOverride(FString& OutRefusal)
 	{
 		OutRefusal = FString::Printf(TEXT("Not reset: %s"), *Why);
 		SetStopNote(OutRefusal, /*bRefusal=*/true);
+		// (What it was refused for, as WhyNotLeave orders the reasons: the note goes once that has passed.)
+		using ERefusal = RammsStop::FBaseState::ERefusal;
+		StopState->Refusal = StopState->Latch.bPowerLost ? ERefusal::NoPower
+			: !Conditions.bInputsCentred				 ? ERefusal::Input
+			: !Conditions.bAtRest						 ? ERefusal::Moving
+														 : ERefusal::Other;
 		return false;
 	}
 	StopState->bEStopByPerson = false;
@@ -1886,9 +1970,10 @@ double URammsRobotBaseComponent::StopWatchClock() const
 	return Time;
 }
 
-void URammsRobotBaseComponent::BeginHoldWatch()
+void URammsRobotBaseComponent::BeginHoldWatch(bool bLimitsInForce)
 {
 	RammsStop::FBaseState& S = *StopState;
+	S.bHoldWatchAfterRest = false;
 	// What does not hold is said from the latch on (the status line): the watch starts over, its first sample now.
 	S.Hold = RammsStop::FHoldWatch();
 	S.HoldOrder.Reset();
@@ -1913,20 +1998,26 @@ void URammsRobotBaseComponent::BeginHoldWatch()
 	}
 	// The position actuators whose stop can let them move, judged for giving way: without power, one with no brake or
 	// with a rated one (a friction brake slips past its figure); a brake that does not slip is its joint pinned where it
-	// stands, and an emergency stop holds every one under power. (A pinned joint still swings on its own springs in a
-	// hard stop -- Gen1's sprung translators by over a centimetre and back -- which is not giving way.)
+	// stands. An emergency stop holds each under power -- one whose torque was limited as it latched (a crossing's
+	// capped landing leg) only as hard as that limit lets it press where it stands, so that one is judged too. Each in
+	// its own units: a slide's in cm, a hinge's in rad (FHoldWatch). (A pinned joint still swings on its own springs in
+	// a hard stop -- Gen1's sprung translators by over a centimetre and back -- which is not giving way.)
 	{
 		TArray<bool, TInlineAllocator<16>> Judged;
+		TArray<bool, TInlineAllocator<16>> Linear;
 		for (const FName& MotorId : MotorOrder)
 		{
 			const FRammsMotorSpec* Spec = Motors.Find(MotorId);
 			if (Spec && !IsWheelMotor(*Spec))
 			{
 				const bool bRated = Spec->BrakeTorque > 0.0f || StopSettings.UnratedActuatorBrakeTorque > 0.0f;
-				Judged.Add(S.Latch.bPowerLost && (!Spec->bHasPowerLossBrake || bRated));
+				const bool bLimited = bLimitsInForce && !S.Latch.bPowerLost && S.Standing.Contains(MotorId);
+				Judged.Add((S.Latch.bPowerLost && (!Spec->bHasPowerLossBrake || bRated)) || bLimited);
+				Linear.Add(Backend_ && Backend_->IsMotorLinear(MotorId));
 			}
 		}
 		S.Hold.SetJudged(Judged);
+		S.Hold.SetLinear(Linear);
 	}
 	SampleHold(StopWatchClock());
 	// The wheels that bear the robot as it stops: one that bears nothing once it is at rest has tipped off it.
@@ -2469,8 +2560,17 @@ void URammsRobotBaseComponent::SampleRest()
 	}
 	const double JointRate = StopState->Travel.Sample(Time, Joints, StopSettings.ResetRestSeconds);
 	StopState->Rest.Sample(Time, Place, Yaw, JointRate, StopSettings);
-	// (The hold watch on the same samples' clock.)
-	SampleHold(Time);
+	// (The hold watch on the same samples' clock; after a simulation reset that kept the stop, from once the robot has
+	// come to rest at its start.)
+	if (!StopState->bHoldWatchAfterRest)
+	{
+		SampleHold(Time);
+	}
+	else if (StopState->Rest.IsAtRest(StopSettings))
+	{
+		StopState->bHoldWatchAfterRest = false;
+		BeginHoldWatch(/*bLimitsInForce=*/false);
+	}
 }
 
 void URammsRobotBaseComponent::StepStop()
@@ -2489,10 +2589,22 @@ void URammsRobotBaseComponent::StepStop()
 		S.TipOffSince.Reset();
 		S.Tipped.Reset();
 	}
-	if (bWentBack && StopSettings.bClearOnSimulationReset && (S.Latch.IsActive() || S.bBrakesLinger))
+	if (bWentBack && (S.Latch.IsActive() || S.bBrakesLinger))
 	{
-		ClearStopsForSimulationReset();
-		return;
+		// A latch set by a person at the robot's own controls stays through the reset, whoever asked for it: undone only
+		// there. The rest go with it (unless the robot is authored to keep every latch).
+		const bool bKeepAll = !StopSettings.bClearOnSimulationReset;
+		const bool bKeepEStop = S.Latch.bEStop && (S.bEStopByPerson || bKeepAll);
+		const bool bKeepPower = S.Latch.bPowerLost && (S.bPowerLossByPerson || bKeepAll);
+		if (bKeepEStop || bKeepPower)
+		{
+			KeepStopThroughSimulationReset(bKeepEStop, bKeepPower);
+		}
+		else if (!bKeepAll)
+		{
+			ClearStopsForSimulationReset();
+			return;
+		}
 	}
 	if (!S.Latch.IsActive())
 	{
@@ -2501,6 +2613,7 @@ void URammsRobotBaseComponent::StepStop()
 	}
 	SampleRest();
 	StepTipWatch(StopWatchClock());
+	StepRefusalNote();
 	if (Backend_ && S.bBackendStops)
 	{
 		// A motor held within its torque limit: where it is pinned, once the backend says (a physics step has run
@@ -2609,6 +2722,87 @@ void URammsRobotBaseComponent::ClearStopsForSimulationReset()
 	NotifyStopState(Before);
 }
 
+void URammsRobotBaseComponent::KeepStopThroughSimulationReset(bool bKeepEStop, bool bKeepPower)
+{
+	RammsStop::FBaseState& S = *StopState;
+	const ERammsStopState  Before = S.Latch.State();
+	// A latch not kept goes with the reset (a script's power loss under a person's emergency stop, or the other way).
+	const bool bPowerBack = S.Latch.bPowerLost && !bKeepPower;
+	S.Latch.bEStop = bKeepEStop;
+	S.bEStopByPerson = bKeepEStop && S.bEStopByPerson;
+	S.Latch.bPowerLost = bKeepPower;
+	S.Latch.bRestoreAsked = bKeepPower && S.Latch.bRestoreAsked;
+	S.bPowerLossByPerson = bKeepPower && S.bPowerLossByPerson;
+	S.bBrakesLinger = false;
+	S.bKeptThroughReset = true;
+	// Back at its start: what it was held at, what it rested on and how far it went belong to where it was.
+	S.Rest.Reset(0.0);
+	S.Travel.Reset();
+	S.Waiting.Reset();
+	S.Standing.Reset();
+	S.Stood.Reset();
+	S.FallbackHeld.Reset();
+	S.FallbackReleased.Reset();
+	VelocityDrives.Reset();
+	VelocityServos.Reset();
+	ClearAllMotorTorqueLimits();
+	if (bPowerBack)
+	{
+		// (Power came back with the reset: the controllers start cold, as at a restore; the emergency stop holds them.)
+		ControllerBrakes.Reset();
+		PositionProfiles.Reset();
+		LastCommands.Reset();
+		LastPushed.Reset();
+		CommandOffsets.Reset();
+		CommandOffsetLayer.Reset();
+	}
+	if (Backend_ && S.bBackendStops)
+	{
+		// Every actuator the stop holds is pinned afresh where it stands now, at the start: what it was held at before
+		// the reset is a run's worth of travel away, and held there it would be driven back to it.
+		const TArray<FRammsMotorSpec> Specs = GetMotorSpecs();
+		S.Request = MakeStopRequest(bKeepPower ? EStopRequestKind::PowerLoss : EStopRequestKind::EmergencyStop, Specs, StopSettings, nullptr);
+		S.Request.bWhereTheyStand = true;
+		Backend_->SetMotorStops(S.Request);
+		S.Request.bWhereTheyStand = false; // (once: the requests after it are as ever)
+	}
+	// (What it holds is watched from once it has come to rest at the start: StepStop.)
+	S.Hold = RammsStop::FHoldWatch();
+	S.HoldOrder.Reset();
+	S.NoBrake.Reset();
+	S.bTipWatch = false;
+	S.TipWheels.Reset();
+	S.TipOffSince.Reset();
+	S.Tipped.Reset();
+	S.bHoldWatchAfterRest = true;
+	if (Backend_ && S.bBackendStops && !bKeepPower)
+	{
+		// Under power, each held position actuator's command is taken from where the backend has pinned it, once it
+		// says (StepStop), so that whoever commands it after the reset begins there. (After the hold watch has begun:
+		// none of them is held within a torque limit.)
+		for (const FName& MotorId : MotorOrder)
+		{
+			const FRammsMotorSpec* Spec = Motors.Find(MotorId);
+			if (Spec && !IsWheelMotor(*Spec))
+			{
+				S.Standing.Add(MotorId);
+			}
+		}
+	}
+	TArray<UObject*> Participants;
+	GatherStopParticipants(Participants);
+	if (bPowerBack)
+	{
+		for (UObject* Participant : Participants)
+		{
+			Cast<IRammsStopParticipant>(Participant)->OnRobotPowerRestored();
+		}
+	}
+	UE_LOG(LogTemp, Log, TEXT("RammsRobotBaseComponent on '%s': the simulation was reset under a stop that stays (%s): every actuator held where it stands at the start"),
+		*GetNameSafe(GetOwner()), *UEnum::GetValueAsString(S.Latch.State()));
+	NotifyStopState(Before);
+}
+
 double URammsRobotBaseComponent::GetStopClockSeconds() const
 {
 	if (StopState->Clock)
@@ -2626,12 +2820,33 @@ void URammsRobotBaseComponent::SetStopClockForTesting(TFunction<double()> Clock)
 	StopState->Clock = MoveTemp(Clock);
 }
 
+uint64 URammsRobotBaseComponent::GetStopFrameCounter() const
+{
+	// This component's own ticks: once a frame in play, as GFrameCounter counts; once a step in a test's rig, which ticks
+	// it by hand within one engine frame.
+	return StopState->Frame ? StopState->Frame() : StopState->Ticks;
+}
+
+void URammsRobotBaseComponent::SetStopFrameForTesting(TFunction<uint64()> Frame)
+{
+	StopState->Frame = MoveTemp(Frame);
+}
+
 bool URammsRobotBaseComponent::IsWithinStopQuietTime(double LastOffCentreSeconds, uint64 LastOffCentreFrame) const
 {
 	// The quiet time on the robot's own clock (GetStopClockSeconds). A clock gone back since (a simulation reset): the
 	// input is from before it, and long gone.
 	const double Since = GetStopClockSeconds() - LastOffCentreSeconds;
-	return Since >= 0.0 && Since < StopSettings.ResetQuietSeconds;
+	if (Since < 0.0 || (StopState->bResetSeen && LastOffCentreFrame < StopState->ResetFrame))
+	{
+		return false; // (noted before a simulation reset, whose clock has begun again: long gone)
+	}
+	// ...and not in the last three frames either, as the control surface judges its own inputs: one frame slower than
+	// the quiet time (an unlocked stall, a slow frame-locked frame) is not a quiet time gone by. (Not under a test's
+	// clock with no test's frame count: a test runs in one frame.)
+	const bool	 bFrames = !StopState->Clock || StopState->Frame;
+	const uint64 Now = GetStopFrameCounter();
+	return Since < StopSettings.ResetQuietSeconds || (bFrames && Now >= LastOffCentreFrame && Now - LastOffCentreFrame < 3);
 }
 
 FString URammsRobotBaseComponent::GetStopStatus(ERammsControlTextSeverity& OutSeverity) const
@@ -2650,6 +2865,9 @@ FString URammsRobotBaseComponent::GetStopStatus(ERammsControlTextSeverity& OutSe
 	}
 	Status.Waiting = S.Waiting;
 	Status.bBrakesLinger = S.bBrakesLinger;
+	Status.bEStopAtControls = S.Latch.bEStop && S.bEStopByPerson;
+	Status.bPowerLossAtControls = S.Latch.bPowerLost && S.bPowerLossByPerson;
+	Status.bKeptThroughReset = S.bKeptThroughReset && S.Latch.IsActive();
 	for (const FName& MotorId : S.UnbrakedWheels)
 	{
 		Status.Unbraked += (Status.Unbraked.IsEmpty() ? TEXT("") : TEXT(", ")) + MotorId.ToString();
