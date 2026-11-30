@@ -489,6 +489,13 @@ namespace
 		bool					bSeatLead = false;
 		double					SeatX = SeatHomeX;
 		bool					bCornerMovedSeatAway = false;
+		/** The seat's lead moves before the hand-over in a change between two
+		 *  stances too (FRammsDriveStance::bLeadsBeforeHandOver); ticks on which
+		 *  the differential mode drove with the seat away from home; where the
+		 *  seat was as each mode was activated. */
+		bool					bSeatBeforeHandOver = false;
+		int32					DrivenSeatAway = 0;
+		double					SeatAtActivation[NumModes] = { 0.0, 0.0, 0.0, 0.0 };
 		int32					BoundTo[NumModes] = { INDEX_NONE, INDEX_NONE, INDEX_NONE, INDEX_NONE };
 		bool					Held[NumModes] = { false, false, false, false };
 		/** A mode stood down whose wheels are held (HoldOutgoingWheels). */
@@ -578,6 +585,10 @@ namespace
 			{
 				++DrivenInAir;
 			}
+			if (Active == Diff && bSeat && FMath::Abs(SeatX - SeatHomeX) > 1e-6 && !D.IsNearlyZero(1e-6f, 1e-6f))
+			{
+				++DrivenSeatAway;
+			}
 			for (int32 i = 0; i < 5; ++i)
 			{
 				Out = RammsDrive::RampMotion(Out, D, 60.0, 90.0, Dt / 5.0);
@@ -620,6 +631,7 @@ namespace
 			Active = Mode;
 			OutgoingHeld[Mode] = false;
 			++Activations[Mode];
+			SeatAtActivation[Mode] = SeatX;
 			SeededForward = Seed ? Seed->ForwardCmPerSecond : -1.0;
 			return Seed ? TEXT("carried") : TEXT("nothing carried");
 		}
@@ -642,7 +654,8 @@ namespace
 			OutChannels.Add({ FName("crank"), true, CrankFrom, Mode == Diff ? CornersUpK : CornersDownK, false });
 			if (bSeat)
 			{
-				OutChannels.Add({ FName("seat"), true, SeatX, SeatHomeX, false, bSeatLead });
+				FStanceChannel& Seat = OutChannels.Add_GetRef({ FName("seat"), true, SeatX, SeatHomeX, false, bSeatLead });
+				Seat.bBeforeHandOver = bSeatLead && bSeatBeforeHandOver;
 			}
 			return true;
 		}
@@ -1146,6 +1159,81 @@ bool FRammsDriveHandOverSwitchSeatFirst::RunTest(const FString& Parameters)
 		TestEqual(TEXT("...the corners at the stance"), R.K, FToyRobot::CornersDownK, 1e-9);
 		TestEqual(bLead ? TEXT("leads: no corner moved before the seat was home") : TEXT("no leads: the corners moved with the seat away"),
 			R.bCornerMovedSeatAway, !bLead);
+	}
+	return true;
+}
+
+// Catches: a seat carried forward by the outgoing mode's stance (the holonomic mode, on all four corners) still away
+// when a mode whose wheels cannot take the rider forward (the differential mode, its corners up) takes over and
+// drives -- on the move or from rest, the stick held -- where its stance asks its leads home before the hand-over;
+// and that ask changing the switch where it is not made (the seat then moves after the hand-over, as before).
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDriveHandOverSwitchSeatBeforeHandOver,
+	"Ramms.Drive.HandOver.Switch.SeatHomeBeforeHandOver",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsDriveHandOverSwitchSeatBeforeHandOver::RunTest(const FString& Parameters)
+{
+	const FSwitchConfig Config = ToyConfig();
+	{
+		// The split: a lead marked before the hand-over goes with the first stage, wheels going down or up.
+		for (const bool bDown : { true, false })
+		{
+			TArray<FStanceChannel> C;
+			C.Add({ FName("linkage.l.height"), false, bDown ? 16.0 : 12.0, bDown ? 12.0 : 16.0, true });
+			C.Add({ FName("crank_front"), true, bDown ? 1.0 : 0.0, bDown ? 0.0 : 1.0, false });
+			FStanceChannel& Seat = C.Add_GetRef({ FName("seat_link1"), true, 0.4, 1.3, false, true });
+			Seat.bBeforeHandOver = true;
+			TArray<FStanceChannel> First, Second;
+			RammsDrive::SplitStanceStages(C, First, Second);
+			TestTrue(FString::Printf(TEXT("wheels %s: the seat in the first stage"), bDown ? TEXT("down") : TEXT("up")),
+				First.ContainsByPredicate([](const FStanceChannel& X) { return X.Id == FName("seat_link1"); }));
+			TestTrue(TEXT("...the linkage where it goes"),
+				(bDown ? First : Second).ContainsByPredicate([](const FStanceChannel& X) { return X.Id == FName("linkage.l.height"); }));
+			TestTrue(TEXT("...and the crank"), (bDown ? Second : First).ContainsByPredicate([](const FStanceChannel& X) { return X.Id == FName("crank_front"); }));
+		}
+	}
+	for (const bool bMoving : { true, false })
+	{
+		for (const bool bBefore : { true, false })
+		{
+			// Holonomic, the seat forward; the differential mode asked for, the stick held forward.
+			FToyRobot R;
+			R.Active = FToyRobot::Holo;
+			R.bSeat = true;
+			R.bSeatLead = true;
+			R.bSeatBeforeHandOver = bBefore;
+			R.SeatX = 0.9;
+			if (bMoving)
+			{
+				R.Stick = FRammsDriveMotion(30.0f, 0.0f, 0.0f);
+				R.Settle(R.Stick);
+			}
+			FModeSwitcher S;
+			S.Reset(FToyRobot::Holo);
+			S.Request(R, FToyRobot::Diff, R.Sample(), Config);
+			R.Stick = FRammsDriveMotion(30.0f, 0.0f, 0.0f);
+			for (int32 i = 0; i < 2000 && S.GetPhase() != ESwitchPhase::Idle; ++i)
+			{
+				R.Tick(S, Config);
+			}
+			const FString Case = FString::Printf(TEXT("%s, seat %s: "), bMoving ? TEXT("on the move") : TEXT("from rest"),
+				bBefore ? TEXT("home before the hand-over") : TEXT("with the rest"));
+			TestEqual(Case + TEXT("the differential mode in"), R.Active, static_cast<int32>(FToyRobot::Diff));
+			TestEqual(Case + TEXT("the seat home at the end"), R.SeatX, FToyRobot::SeatHomeX, 1e-9);
+			if (bBefore)
+			{
+				TestEqual(Case + TEXT("never driven with the seat away"), R.DrivenSeatAway, 0);
+				if (bMoving)
+				{
+					TestEqual(Case + TEXT("the seat home when it took over"), R.SeatAtActivation[FToyRobot::Diff], FToyRobot::SeatHomeX, 1e-9);
+				}
+			}
+			else
+			{
+				TestTrue(FString::Printf(TEXT("%s(as before) driven while the seat came home, %d ticks"), *Case, R.DrivenSeatAway), R.DrivenSeatAway > 0);
+			}
+			TestEqual(Case + TEXT("no wheel driven in the air"), R.DrivenInAir, 0);
+		}
 	}
 	return true;
 }
