@@ -244,6 +244,13 @@ void URammsSeatMechanismController::TickComponent(float DeltaTime, ELevelTick Ti
 	{
 		return;
 	}
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		// The robot is stopped: the seat stays where it is held; nothing of a stick is saved up.
+		Jog = FVector2D::ZeroVector;
+		bHolding = false;
+		return;
+	}
 	if (IsBusy())
 	{
 		// A crossing has the seat: the stick's deflection is dropped, not
@@ -635,4 +642,26 @@ void URammsSeatMechanismController::SetContributionSuspended(bool bInSuspended)
 		Jog = FVector2D::ZeroVector;
 		bHolding = false;
 	}
+}
+
+// --- IRammsStopParticipant ----------------------------------------------------
+
+void URammsSeatMechanismController::OnRobotStopped(ERammsStopCause /*Cause*/)
+{
+	// It holds nothing: the seat stays where the stop holds it, and its next command takes over from the
+	// motors' commands as they then are (TakeOver).
+	Jog = FVector2D::ZeroVector;
+	bHolding = false;
+}
+
+void URammsSeatMechanismController::OnRobotPowerRestored()
+{
+	Jog = FVector2D::ZeroVector;
+	bHolding = false;
+}
+
+void URammsSeatMechanismController::OnRobotStopCleared()
+{
+	Jog = FVector2D::ZeroVector;
+	bHolding = false;
 }

@@ -32,7 +32,10 @@
  *    goes and stops there without limiting anything, until what it falls
  *    short by would bring its clearance under MinLiftedClearanceCm:
  *    want_i <= max(0, MaxZ - BaseZ) + max(0, BaselineClearanceCm -
- *    MinLiftedClearanceCm). No lower limit (a lifted leg that cannot extend
+ *    GroundRiseCm - MinLiftedClearanceCm), GroundRiseCm (0 or more; negative
+ *    counts as 0) being how far the ground under the leg is taken to lie
+ *    above where its stance's clearance has it (FLaw::Step fills it; 0 as a
+ *    plant gives the legs). No lower limit (a lifted leg that cannot extend
  *    as far as the plane asks only ends up higher).
  *  - a CLEARANCE POINT k: the ground under it, in the chassis frame, is taken
  *    to be the plane FitPlane puts through the support legs' baseline wheel

@@ -9,6 +9,7 @@
 #include "RammsDriveMode.h"
 #include "RammsHUDPanelProvider.h"
 #include "Templates/PimplPtr.h"
+#include "RammsRobotStop.h"
 #include "RammsRammpGen1CurbController.generated.h"
 
 class URammsRobotBaseComponent;
@@ -378,7 +379,7 @@ struct RAMMSCORE_API FRammsRammpGen1CurbStats
  * (IRammsHUDPanelProvider) or over the viewport.
  */
 UCLASS(ClassGroup = (Ramms), meta = (BlueprintSpawnableComponent))
-class RAMMSCORE_API URammsRammpGen1CurbController : public UActorComponent, public IRammsControlContributor, public IRammsDriveMode, public IRammsHUDPanelProvider
+class RAMMSCORE_API URammsRammpGen1CurbController : public UActorComponent, public IRammsControlContributor, public IRammsDriveMode, public IRammsHUDPanelProvider, public IRammsStopParticipant
 {
 	GENERATED_BODY()
 
@@ -458,6 +459,27 @@ public:
 	virtual bool ReadControl(FName Id, float& OutValue) const override;
 	virtual bool ReadTarget(FName Id, float& OutTarget) const override;
 	virtual bool ReadControlText(FName Id, FText& OutText) const override;
+
+	// --- IRammsStopParticipant: the robot's emergency stop and power loss (RammsRobotStop.h) ---
+	//
+	// A crossing under way when the robot is stopped ends there (Aborted) and
+	// is never taken up again by itself: after the reset this mode holds its
+	// wheels where they stand; after a power loss the controller is idle, as
+	// at spawn, with its switches as authored, and a crossing must be asked
+	// for again. No crossing starts while the robot is stopped.
+	virtual void  OnRobotStopped(ERammsStopCause Cause) override;
+	virtual void  OnRobotPowerRestored() override;
+	virtual void  OnRobotStopCleared() override;
+	virtual int32 GetStopOrder() const override { return -10; }
+	/** The debug view's controls move nothing of the robot: usable while it is stopped. */
+	virtual bool AllowsControlWhileStopped(FName Id) const override;
+
+private:
+	/** curb.assist and the crossing preferences as authored (copied at BeginPlay): what a power loss returns them to. */
+	FRammsCurbAssist		 AuthoredAssist;
+	ERammsRammpGen1CurbStyle AuthoredStyle = ERammsRammpGen1CurbStyle::Blended;
+
+public:
 	virtual void GetClaimedMotorIds(TArray<FName>& OutIds) const override;
 
 	// --- IRammsDriveMode
@@ -553,6 +575,7 @@ private:
 	void DriveAt(float SpeedCmS, bool bDriveWheels, bool bFrontOmni, bool bApproach = false);
 	void HoldWheels(bool bFrontHubsToo = false); // the front omni wheels' hubs freewheel unless asked
 	void ReleaseWheels();
+	void HoldFrontHubs(bool bHold); // the powered front omni wheels' hubs alone: at rest, or freewheeling
 	void StowArm();				   // arm.stow, and the arm's rate axes gathered for HoldArm
 	void HoldArm();				   // those axes at rest under this controller's source: no operator input moves the arm
 	bool SwitchedToByHand() const; // activated by a switch from another mode, not as the initial mode
@@ -695,6 +718,9 @@ private:
 	bool					 bModeActive = false;
 	bool					 bStartPending = false;	 // asked to start; begins once the mode is active
 	bool					 bHoldUntilDown = false; // stopped with the drive wheels up: no hand-back until they are down
+	bool					 bStoppedWheelsUp = false; // the robot's last stop latched with the drive wheels up
+	double					 StoppedAtSimTime = -1.0;  // the backend's clock as that stop latched
+	bool					 bHubsUntilDown = false;   // power came back with them still up and another mode has the robot: the front hubs are held until they are down
 	bool					 bDriveWheelsUp = false; // lifted by this crossing, not yet touched down again
 	bool					 bHoldContact[2] = { false, false };
 	float					 HoldContactCm[2] = { 0.0f, 0.0f }; // each drive wheel's table height where it met the ground
@@ -797,6 +823,61 @@ private:
 	/** Driven but not moving for Config.StallSeconds: a fault. False when it faulted. */
 	bool	WatchStall(float Dt);
 	FString RetryHint() const;
+
+	/**
+	 * A crossing the robot's stop ended (its emergency stop, a power loss) with a wheel already gone up for the curb, as
+	 * it stood. It is never taken up by itself; asked again where it stopped (curb.negotiate, the curb mode selected, curb
+	 * assist with the stick pushed forward) it is taken up from there, in the direction it was going: every pair, lift and
+	 * touchdown as the stop left it, paused until the stick goes on as a crossing the stick paused is. Only where the robot
+	 * stands as it stopped -- within TakeUpLeftCm and TakeUpTurnedDeg, each pair on the level it stood on (its hubs within
+	 * TakeUpPairCm of their height) -- with every lift where the stop left it (not after the rider has moved it, backed it
+	 * off or turned it by hand): else a crossing is planned afresh, or refused as ever. Kept through a power restore, and
+	 * while the take-up asked for is on its way (until it has gone on from where it stopped); forgotten at a simulation
+	 * reset, and once the robot has been driven more than StoppedCrossingLeftCm off where it stopped (it is no longer
+	 * astride the curb).
+	 */
+	struct FStoppedCrossing
+	{
+		bool					 bValid = false;
+		ERammsRammpGen1CurbPhase Phase = ERammsRammpGen1CurbPhase::Idle;
+		float					 Goal[NumLifts] = {};
+		float					 Rate[NumLifts] = {};
+		float					 HeldAt[NumLifts] = {}; // each lift's command as the stop held it (its reading where none)
+		float					 SettleLeft = 0.0f;
+		bool					 bLevel = false;
+		float					 DriveCmS = 0.0f;
+		bool					 bDriveWheels = false, bDriveFront = false, bDriveApproach = false, bFrontHubs = false;
+		bool					 bCancelling = false;
+		FString					 CancelWhy, CrossingStatus;
+		FVector					 ChassisAt = FVector::ZeroVector;
+		double					 StoppedAt = -1.0;
+		/** The chassis' heading (deg, world yaw) and each pair's hubs' height (cm, world: drive, front, rear) as it stopped. */
+		float YawDeg = 0.0f;
+		float PairZ[3] = {};
+		bool  bPairZ = false;
+		/** Taken up: kept until the crossing has gone on from where it stopped (a phase on, a lift moved, the robot moved),
+		 *  so that one ended before that -- another stop, a mode selected by hand -- is still there to take up. */
+		bool bTakenUp = false;
+	};
+	FStoppedCrossing	   Stopped;
+	static constexpr float StoppedCrossingLeftCm = 50.0f;
+	static constexpr float TakeUpLeftCm = 5.0f;
+	static constexpr float TakeUpTurnedDeg = 3.0f;
+	static constexpr float TakeUpPairCm = 3.0f;
+	bool				   bTakeUpPending = false; // asked to take it up; done as the mode begins (Begin)
+	/** The stopped crossing can be taken up now; else why not (empty: there is none). bOutLiftsMoved: why not is a lift
+	 *  moved since (put back, it can). */
+	bool CanTakeUpStopped(FString& OutWhy, bool* bOutLiftsMoved = nullptr) const;
+	/** Begin, for a stopped crossing taken up. */
+	void TakeUpStopped();
+	/** The crossing as the stop finds it, kept to be taken up (OnRobotStopped). */
+	void RecordStoppedCrossing();
+	/** Each pair's hubs' height (cm, world: drive, front, rear). False: a body is missing. */
+	bool PairHeights(float OutZ[3]) const;
+	/** The chassis' heading (deg, world yaw). */
+	float ChassisYawDeg() const;
+	/** Every pair on the far level, only the lifts on their way back to the starting pose (Recentre, Restore). */
+	bool IsAcrossButForTheLifts() const;
 
 	EEnd	LastEnd = EEnd::None;
 	EEnd	PendingEnd = EEnd::None; // set by an Abort before its Finish: a stop, not a fault

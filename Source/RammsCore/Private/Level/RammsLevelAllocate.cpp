@@ -171,7 +171,7 @@ namespace RammsLevel
 		 *  its stance's clearance it may lose (the constraint set's U_i). */
 		double LiftedHigh(const FLegReach& Leg, double MinLiftedClearanceCm)
 		{
-			return FMath::Max(0.0, Leg.MaxZ - Leg.BaseZ) + FMath::Max(0.0, Leg.BaselineClearanceCm - MinLiftedClearanceCm);
+			return FMath::Max(0.0, Leg.MaxZ - Leg.BaseZ) + FMath::Max(0.0, Leg.BaselineClearanceCm - FMath::Max(0.0, Leg.GroundRiseCm) - MinLiftedClearanceCm);
 		}
 
 		/** One search's fixed part: the legs, the points, the whole plane

@@ -8,6 +8,7 @@
 #include "Level/RammsLevelAllocate.h"
 #include "Level/RammsLevelAttitude.h"
 #include "RammpGen1ControllerComponent.h"
+#include "RammsActuationBackend.h"
 #include "RammsDriveModeSelector.h"
 #include "RammsDriveStance.h"
 #include "RammsMotorSpec.h"
@@ -312,6 +313,10 @@ namespace RammsLevel
 				return false;
 			}
 			FLegValues HalfTracks;
+			// Every wheel's centre in the world and whose it is, for the loads.
+			TArray<FVector, TInlineAllocator<8>> WheelCentres;
+			FLegValues							 WheelRadii;
+			TArray<int32, TInlineAllocator<8>>	 WheelLeg;
 			for (FLiftLeg& Leg : Legs)
 			{
 				// Where its wheel is on the chassis now (a pair: the middle of
@@ -326,6 +331,9 @@ namespace RammsLevel
 						return false;
 					}
 					Place[Index] = Frame.ToLocal(Body->GetComponentLocation());
+					WheelCentres.Add(Body->GetComponentLocation());
+					WheelRadii.Add(Leg.RadiusCm);
+					WheelLeg.Add(OutLegs.Num());
 				}
 				const FVector Middle = Leg.NumBodies == 2 ? 0.5 * (Place[0] + Place[1]) : Place[0];
 				Leg.XY = FVector2D(Middle.X, Middle.Y);
@@ -370,6 +378,26 @@ namespace RammsLevel
 				}
 				OutLegs.Add(Reach);
 				HalfTracks.Add(Leg.HalfTrackCm);
+			}
+			// What the ground bears on each leg's wheels, where the backend says
+			// what the robot stands on. The small wheels are no motors to ask
+			// about by name: every body that bears is taken for the wheel it
+			// bears at.
+			{
+				FRammsGroundSupport Support;
+				if (BasePtr->GetGroundSupport(TConstArrayView<FName>(), LegLoadWindowSeconds, Support))
+				{
+					FLegValues WheelN;
+					WheelLoadsByPlace(Support, WheelCentres, WheelRadii, WheelN);
+					for (FLegReach& Reach : OutLegs)
+					{
+						Reach.LoadN = 0.0;
+					}
+					for (int32 Index = 0; Index < WheelN.Num() && Index < WheelLeg.Num(); ++Index)
+					{
+						OutLegs[WheelLeg[Index]].LoadN += WheelN[Index];
+					}
+				}
 			}
 			// Where the robot's weight is: the chassis' own, and the two drive
 			// assemblies where their translators have them.
@@ -763,5 +791,54 @@ namespace RammsLevel
 	TUniquePtr<IPlant> MakeGen1Plant(URammsRobotBaseComponent& Base, const URammsRammpGen1CurbController& Curb, const UObject* Layer)
 	{
 		return MakeUnique<FGen1Plant>(Base, Curb, Layer);
+	}
+	double GroundLoadN(const FRammsWheelGround& Body)
+	{
+		if (!Body.bBearing || !FMath::IsFinite(Body.NormalForceN) || Body.NormalForceN <= 0.0f)
+		{
+			return 0.0;
+		}
+		if (Body.Normal.ContainsNaN() || Body.Normal.IsNearlyZero())
+		{
+			return Body.NormalForceN; // the backend does not say what it bears on
+		}
+		const double Up = Body.Normal.GetSafeNormal().Z;
+		return Up >= GroundNormalMinUp ? Body.NormalForceN * Up : 0.0;
+	}
+
+	void WheelLoadsByPlace(const FRammsGroundSupport& Support, TConstArrayView<FVector> Centres, TConstArrayView<double> RadiiCm, FLegValues& OutN)
+	{
+		OutN.Init(0.0, Centres.Num());
+		const auto Take = [&](const FRammsWheelGround& Body) {
+			// (What the ground carries of it: a wheel pushed against a kerb's face or a wall bears on no ground.)
+			const double LoadN = GroundLoadN(Body);
+			if (!(LoadN > 0.0) || Body.Point.ContainsNaN())
+			{
+				return;
+			}
+			int32  Nearest = INDEX_NONE;
+			double Least = 0.0;
+			for (int32 Index = 0; Index < Centres.Num(); ++Index)
+			{
+				const double Off = FVector::Dist(Body.Point, Centres[Index]) - (RadiiCm.IsValidIndex(Index) ? RadiiCm[Index] : 0.0);
+				if (Off <= WheelLoadSlackCm && (Nearest == INDEX_NONE || Off < Least))
+				{
+					Nearest = Index;
+					Least = Off;
+				}
+			}
+			if (Nearest != INDEX_NONE)
+			{
+				OutN[Nearest] += LoadN;
+			}
+		};
+		for (const FRammsWheelGround& Body : Support.Wheels)
+		{
+			Take(Body);
+		}
+		for (const FRammsWheelGround& Body : Support.Others)
+		{
+			Take(Body);
+		}
 	}
 } // namespace RammsLevel

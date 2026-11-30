@@ -9,6 +9,7 @@
 #include "Ramms4BarKinematics.h"
 #include "Ramms5BarKinematics.h"
 #include "Ramms5BarLinkageController.h"
+#include "RammsActuationBackend.h"
 #include "RammsControlIds.h"
 #include "RammsCurbNegotiationController.h"
 #include "RammsDriveModeSelector.h"
@@ -765,6 +766,26 @@ namespace RammsLevel
 			{
 				OutLegs.Reset();
 				return false;
+			}
+			// What the ground bears on each leg's wheel, where the backend says
+			// what the robot stands on: a wheel the stance carries that bears
+			// has come down on the ground, whatever the heights above say.
+			{
+				TArray<FName, TInlineAllocator<8>> WheelMotors;
+				for (const FPlantLeg& Leg : Legs)
+				{
+					WheelMotors.Add(CurbPtr->Legs[Leg.CurbIndex].Wheel.MotorId);
+				}
+				FRammsGroundSupport Support;
+				if (!WheelMotors.Contains(FName()) && BasePtr->GetGroundSupport(WheelMotors, LegLoadWindowSeconds, Support) && Support.Wheels.Num() == OutLegs.Num())
+				{
+					for (int32 Index = 0; Index < OutLegs.Num(); ++Index)
+					{
+						const FRammsWheelGround& Wheel = Support.Wheels[Index];
+						// (What the ground carries of it: GroundLoadN.)
+						OutLegs[Index].LoadN = GroundLoadN(Wheel);
+					}
+				}
 			}
 			// The flat ground the baselines rest on: who stands is judged from it
 			// (a stance one linkage has been jogged out of does not stand level

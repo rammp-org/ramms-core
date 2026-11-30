@@ -141,6 +141,19 @@ void URammsHolonomicDriveController::SetDriveCommand(FVector ForwardStrafeYaw)
 	Command.X = FMath::Clamp(ForwardStrafeYaw.X, -1.0, 1.0);
 	Command.Y = FMath::Clamp(ForwardStrafeYaw.Y, -1.0, 1.0);
 	Command.Z = FMath::Clamp(ForwardStrafeYaw.Z, -1.0, 1.0);
+	NoteCommand();
+}
+
+void URammsHolonomicDriveController::NoteCommand()
+{
+	if (!Command.IsNearlyZero(1e-3))
+	{
+		// (On the clock a stop's quiet time runs on: a reset waits that long after the command is let go, whichever
+		// way it reached this mode -- IsStopClearBlocked.)
+		const URammsRobotBaseComponent* Base = EnsureBase();
+		LastOffCentreSeconds = Base ? Base->GetStopClockSeconds() : FPlatformTime::Seconds();
+		LastOffCentreFrame = Base ? Base->GetStopFrameCounter() : GFrameCounter;
+	}
 }
 
 TArray<float> URammsHolonomicDriveController::SolveWheelRates() const
@@ -203,6 +216,11 @@ void URammsHolonomicDriveController::TickComponent(float DeltaTime, ELevelTick T
 			LatchHold(*Base);
 		}
 	}
+	if (Base && Base->IsStopActive())
+	{
+		// The robot is stopped (its emergency stop, a power loss): nothing driven; its wheels are the stop's.
+		return;
+	}
 	// Nothing held while the robot is put down as it spawns.
 	const bool bMayHold = bHoldWhenIdle && RammsDrive::HoldWhenIdleEnabled() && T - FirstTickTime >= RammsDrive::SpawnSettleSeconds;
 	if (Base && bHoldInactive && !bDriveModeActive)
@@ -249,15 +267,61 @@ void URammsHolonomicDriveController::TickComponent(float DeltaTime, ELevelTick T
 	}
 	if (bOutputRamping || Bound || bHeldForStance)
 	{
-		Output = RammsDrive::RampMotion(Output, Target, HandOverAcceleration, HandOverYawAcceleration, Dt);
+		// (A command let go, outside a switch: this mode's own stop, where one is authored -- as asked, within what
+		// the robot stands on allows, read as the stop begins, and never softer than the hand-over rates for that.)
+		const bool bOwnStop = bNothingAsked && !Bound && !bHeldForStance;
+		float	   Linear = HandOverAcceleration;
+		float	   Yaw = HandOverYawAcceleration;
+		if (bOwnStop && (StopDeceleration > 0.0f || StopYawDeceleration > 0.0f))
+		{
+			if (!bStopBoundsRead)
+			{
+				ReadStopBounds(*Base, Output);
+			}
+			ERammsStopBound By = ERammsStopBound::Programmed;
+			if (StopDeceleration > 0.0f)
+			{
+				Linear = StopDeceleration;
+				const float Most = StopLinearBound >= 0.0 ? FMath::Max(static_cast<float>(StopLinearBound), HandOverAcceleration) : -1.0f;
+				if (Most >= 0.0f && Most < Linear)
+				{
+					Linear = Most;
+					By = bStopBoundByPitch ? ERammsStopBound::Pitch : ERammsStopBound::Grip;
+				}
+			}
+			if (StopYawDeceleration > 0.0f)
+			{
+				Yaw = StopYawDeceleration;
+				if (StopYawBound >= 0.0)
+				{
+					Yaw = FMath::Min(Yaw, FMath::Max(static_cast<float>(StopYawBound), HandOverYawAcceleration));
+				}
+			}
+			LastStopDecel = Linear;
+			LastStopYawDecel = Yaw;
+			LastStopBound = By;
+		}
+		else if (bOwnStop)
+		{
+			LastStopDecel = Linear;
+			LastStopYawDecel = Yaw;
+			LastStopBound = ERammsStopBound::Programmed;
+		}
+		if (!bOwnStop)
+		{
+			bStopBoundsRead = false; // the next stop reads them afresh
+		}
+		Output = RammsDrive::RampMotion(Output, Target, Linear, Yaw, Dt);
 		if (!Bound && !bHeldForStance && RammsDrive::MotionsEqual(Output, Target, 1e-2))
 		{
 			bOutputRamping = false;
+			bStopBoundsRead = false;
 		}
 	}
 	else
 	{
 		Output = Target;
+		bStopBoundsRead = false;
 	}
 
 	const bool bIdle = Output.IsNearlyZero(1e-3f, 1e-3f);
@@ -315,6 +379,70 @@ void URammsHolonomicDriveController::TickComponent(float DeltaTime, ELevelTick T
 		}
 	}
 	bDrivingMotors = !bIdle;
+}
+
+void URammsHolonomicDriveController::ReadStopBounds(URammsRobotBaseComponent& Base, const FRammsDriveMotion& Motion)
+{
+	bStopBoundsRead = true;
+	StopLinearBound = StopYawBound = -1.0;
+	bStopBoundByPitch = false;
+	TArray<FName> Wheels;
+	for (const FRammsOmniWheelSpec& Wheel : Resolved.Wheels)
+	{
+		if (!Wheel.MotorId.IsNone())
+		{
+			Wheels.Add(Wheel.MotorId);
+		}
+	}
+	FRammsGroundSupport Ground;
+	if (Wheels.Num() == 0 || !Base.GetGroundSupport(Wheels, 0.1f, Ground))
+	{
+		return; // nothing to read (the Chaos backend): as asked
+	}
+	// The way it travels over the ground: its motion turned by the chassis' heading, read off the two wheels set
+	// furthest apart (where each is on the chassis against where it is in the world).
+	int32  A = INDEX_NONE, B = INDEX_NONE;
+	double Widest = 0.0;
+	for (int32 i = 0; i < Resolved.Wheels.Num(); ++i)
+	{
+		for (int32 j = i + 1; j < Resolved.Wheels.Num(); ++j)
+		{
+			const double Apart = FVector2D::Distance(Resolved.Wheels[i].Position, Resolved.Wheels[j].Position);
+			if (Apart > Widest)
+			{
+				Widest = Apart;
+				A = i;
+				B = j;
+			}
+		}
+	}
+	FTransform At, Bt;
+	if (A == INDEX_NONE || Widest < 1.0 || !Base.GetMotorTransform(Resolved.Wheels[A].MotorId, At) || !Base.GetMotorTransform(Resolved.Wheels[B].MotorId, Bt))
+	{
+		return;
+	}
+	const FVector2D						  OnChassis = Resolved.Wheels[B].Position - Resolved.Wheels[A].Position;
+	const FVector						  InWorld = Bt.GetLocation() - At.GetLocation();
+	const double						  Yaw = FMath::Atan2(InWorld.Y, InWorld.X) - FMath::Atan2(OnChassis.Y, OnChassis.X);
+	const FVector						  Forward(FMath::Cos(Yaw), FMath::Sin(Yaw), 0.0);
+	const FVector						  Right(-Forward.Y, Forward.X, 0.0);
+	const FVector						  Way = Forward * Motion.ForwardCmPerSecond + Right * Motion.RightCmPerSecond;
+	// The way each wheel can push over the ground (its roll direction on the chassis, turned by the heading), in the order
+	// the ground was read in: an omni wheel's grip counts only along it.
+	TArray<FVector, TInlineAllocator<8>> Rolls;
+	for (const FRammsOmniWheelSpec& Wheel : Resolved.Wheels)
+	{
+		if (!Wheel.MotorId.IsNone())
+		{
+			const double Theta = FMath::DegreesToRadians(static_cast<double>(Wheel.RollDirectionDeg));
+			Rolls.Add(Forward * FMath::Cos(Theta) + Right * FMath::Sin(Theta));
+		}
+	}
+	const RammsDrive::FPlanarBrakingBound Bound = RammsDrive::PlanarBrakingDecel(Ground, Way, RammsDrive::BrakingGripShare,
+		RammsDrive::BrakingPitchShareNow(RammsDrive::BrakingPitchShare), FVector::UpVector, Rolls);
+	StopLinearBound = Way.IsNearlyZero() ? -1.0 : Bound.DecelCmS2;
+	bStopBoundByPitch = Bound.bByPitch;
+	StopYawBound = Bound.YawDecelDegS2;
 }
 
 void URammsHolonomicDriveController::LatchHold(URammsRobotBaseComponent& Base)
@@ -538,16 +666,19 @@ bool URammsHolonomicDriveController::ApplyControl(FName Id, float Value)
 	if (Id == RammsControlIds::Drive::Forward())
 	{
 		Command.X = FMath::Clamp(Value, -1.0f, 1.0f);
+		NoteCommand();
 		return true;
 	}
 	if (Id == RammsControlIds::Drive::Strafe())
 	{
 		Command.Y = FMath::Clamp(Value, -1.0f, 1.0f);
+		NoteCommand();
 		return true;
 	}
 	if (Id == RammsControlIds::Drive::Turn())
 	{
 		Command.Z = FMath::Clamp(Value, -1.0f, 1.0f);
+		NoteCommand();
 		return true;
 	}
 	return false;
@@ -614,4 +745,69 @@ void URammsHolonomicDriveController::GetClaimedMotorIds(TArray<FName>& OutIds) c
 			OutIds.Add(Wheel.MotorId);
 		}
 	}
+}
+
+// --- IRammsStopParticipant ----------------------------------------------------
+
+void URammsHolonomicDriveController::OnRobotStopped(ERammsStopCause /*Cause*/)
+{
+	Command = FVector::ZeroVector;
+	Output = FRammsDriveMotion();
+	HandOverTarget.Reset();
+	bOutputRamping = false;
+	bHoldingStill = false;
+	bDrivingMotors = false;
+	HoldAngles.Reset();
+	SpeedRequests->Reset();
+	if (URammsRobotBaseComponent* Base = EnsureBase())
+	{
+		// Its own requests on the wheels' brakes: the stop's hold them, and these open nothing.
+		RammsDrive::ReleaseBrakes(*Base, BrakedWheels);
+	}
+}
+
+void URammsHolonomicDriveController::OnRobotPowerRestored()
+{
+	Command = FVector::ZeroVector;
+	ResetSwitching();
+	bHoldInactive = false;
+	bDrivingMotors = false;
+	HoldAngles.Reset();
+	SpeedRequests->Reset();
+	if (URammsRobotBaseComponent* Base = EnsureBase())
+	{
+		RammsDrive::ReleaseBrakes(*Base, BrakedWheels);
+	}
+	FirstTickTime = LastTickTime = -1.0;
+}
+
+void URammsHolonomicDriveController::OnRobotStopCleared()
+{
+	URammsRobotBaseComponent* Base = EnsureBase();
+	if (Base && (bDriveModeActive || bHoldInactive) && bHoldWhenIdle && RammsDrive::HoldWhenIdleEnabled())
+	{
+		// Held where its wheels are now; its next tick closes its brakes on them (StepHoldBrakes), the robot being
+		// at rest.
+		LatchHold(*Base);
+		bHoldingStill = bDriveModeActive;
+	}
+}
+
+bool URammsHolonomicDriveController::IsStopClearBlocked(FString& OutWhy) const
+{
+	// Whether or not this mode has the robot now: a command held to it while another mode has it is someone driving all
+	// the same, who would drive the robot on it once this mode has the robot again after the reset.
+	if (!Command.IsNearlyZero(1e-3))
+	{
+		OutWhy = TEXT("the drive command");
+		return true;
+	}
+	// Let go within the quiet time, as the control surface judges its own inputs: on SetDriveCommand too.
+	const URammsRobotBaseComponent* Base = EnsureBase();
+	if (Base && LastOffCentreSeconds >= 0.0 && Base->IsWithinStopQuietTime(LastOffCentreSeconds, LastOffCentreFrame))
+	{
+		OutWhy = TEXT("the drive command (just let go)");
+		return true;
+	}
+	return false;
 }

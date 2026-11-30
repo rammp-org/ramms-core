@@ -5919,4 +5919,132 @@ bool FRammsCurbExecutorLoadCaps::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbPlannerShapedCentreWalk,
+	"Ramms.Curb.Planner.ShapedCentreWalk",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbPlannerShapedCentreWalk::RunTest(const FString& Parameters)
+{
+	// The executor's centre walks on a made-up robot whose centre legs have hips (each turning a made-up amount per
+	// cm of walk, its motor changing its rate no harder than 20 rad/s^2): a climb taken at an angle, where the two
+	// centre wheels walk at different times and one turns back. As before, a walk's command changes its rate in one
+	// tick; within the hips' acceleration (Ramms.Curb.HipAccelWalk) it changes no harder than its bound, the crossing
+	// is made all the same, and with the plan's corners rounded (Ramms.Curb.WalkSmoothSeconds) the command stays
+	// nearer the plan's own walk.
+	const RammsCurb::FPlannerInput In = PlanOn(PlanScenario(TEXT("Oblique30"), true));
+	const RammsCurb::FCurbSchedule S = PlanAndLog(*this, In, TEXT("Oblique30 up"));
+	if (!TestTrue(TEXT("planned"), S.IsValid()))
+	{
+		return false;
+	}
+	RammsCurb::FExecDryRunOptions Hips;
+	Hips.CentreHipTurnPerCmX = FVector2D(0.2, -0.05);
+	Hips.CentreHipMaxAccel = FVector2D(20.0, 20.0);
+	const double				 Bound = 0.5 * 20.0 / 0.2; // cm/s^2
+	RammsCurb::FExecDryRunResult Plain, Shaped, Rounded, NoHips;
+	{
+		FScopedCVarFloat Share(TEXT("Ramms.Curb.HipAccelWalk"), 0.0f);
+		FScopedCVarFloat Smooth(TEXT("Ramms.Curb.WalkSmoothSeconds"), 0.0f);
+		if (!TestTrue(TEXT("the switches are set by code (run in a fresh editor: a console set outranks the test's)"), Share.bSet && Smooth.bSet))
+		{
+			return false;
+		}
+		Plain = ExecRunOf(*this, TEXT("as before"), In, S, Hips);
+	}
+	{
+		FScopedCVarFloat Share(TEXT("Ramms.Curb.HipAccelWalk"), 0.5f);
+		FScopedCVarFloat Smooth(TEXT("Ramms.Curb.WalkSmoothSeconds"), 0.0f);
+		Shaped = ExecRunOf(*this, TEXT("within the hips' acceleration"), In, S, Hips);
+	}
+	{
+		FScopedCVarFloat Share(TEXT("Ramms.Curb.HipAccelWalk"), 0.5f);
+		FScopedCVarFloat Smooth(TEXT("Ramms.Curb.WalkSmoothSeconds"), 0.1f);
+		Rounded = ExecRunOf(*this, TEXT("within the hips' acceleration, the plan's corners rounded"), In, S, Hips);
+		// Legs with no hips told (any other leg): nothing bounds their walk and nothing is rounded -- the old run.
+		NoHips = RammsCurb::ExecDryRun(In, S, RammsCurb::FExecDryRunOptions());
+	}
+	AddInfo(FString::Printf(TEXT("the centre walks' commands changed their rate by %.0f cm/s^2 at most as before, %.0f within the hips' acceleration (bound %.0f), %.0f with the corners rounded; "
+								 "stood %.2f / %.2f / %.2f cm off the plan's walk at most; the crossings took %.2f / %.2f / %.2f s"),
+		Plain.MaxCentreWalkAccelCmS2, Shaped.MaxCentreWalkAccelCmS2, Bound, Rounded.MaxCentreWalkAccelCmS2, Plain.MaxCentreWalkOffCm, Shaped.MaxCentreWalkOffCm, Rounded.MaxCentreWalkOffCm,
+		Plain.Seconds, Shaped.Seconds, Rounded.Seconds));
+	TestTrue(FString::Printf(TEXT("as before, a walk's command changes its rate in one tick (%.0f cm/s^2, the hips' bound %.0f)"), Plain.MaxCentreWalkAccelCmS2, Bound),
+		Plain.MaxCentreWalkAccelCmS2 > 4.0 * Bound);
+	TestTrue(FString::Printf(TEXT("within the hips' acceleration it changes no harder than the bound (%.1f of %.0f cm/s^2)"), Shaped.MaxCentreWalkAccelCmS2, Bound),
+		Shaped.MaxCentreWalkAccelCmS2 > 0.0 && Shaped.MaxCentreWalkAccelCmS2 <= Bound * 1.001);
+	TestTrue(FString::Printf(TEXT("...with the corners rounded too (%.1f)"), Rounded.MaxCentreWalkAccelCmS2), Rounded.MaxCentreWalkAccelCmS2 > 0.0 && Rounded.MaxCentreWalkAccelCmS2 <= Bound * 1.001);
+	// (As before the command runs a servo lag ahead of the plan's walk; bounded it comes up to that lead more slowly, and with the
+	// corners rounded it is walked to the plan's mean about the place, not the plan's own: three different walks.)
+	TestTrue(FString::Printf(TEXT("the three walks differ: %.3f cm off the plan's walk at most as before, %.3f bounded, %.3f with the corners rounded"), Plain.MaxCentreWalkOffCm,
+				 Shaped.MaxCentreWalkOffCm, Rounded.MaxCentreWalkOffCm),
+		FMath::Abs(Shaped.MaxCentreWalkOffCm - Plain.MaxCentreWalkOffCm) > 0.02 && FMath::Abs(Rounded.MaxCentreWalkOffCm - Shaped.MaxCentreWalkOffCm) > 0.02);
+	TestTrue(FString::Printf(TEXT("slowing in time for where the plan's walk stops, the command never leaves the span the plan walks (%.3f and %.3f cm past it; %.3f as before)"),
+				 Shaped.MaxCentreWalkPastCm, Rounded.MaxCentreWalkPastCm, Plain.MaxCentreWalkPastCm),
+		Shaped.MaxCentreWalkPastCm <= 1e-6 && Rounded.MaxCentreWalkPastCm <= 1e-6 && Plain.MaxCentreWalkPastCm <= 1e-6);
+	TestTrue(FString::Printf(TEXT("the crossing takes no more than 0.25 s longer (%.2f and %.2f s against %.2f)"), Shaped.Seconds, Rounded.Seconds, Plain.Seconds),
+		Shaped.Seconds <= Plain.Seconds + 0.25 && Rounded.Seconds <= Plain.Seconds + 0.25);
+	TestTrue(FString::Printf(TEXT("legs with no hips told are walked as before (%.0f cm/s^2, %.3f s against %.3f)"), NoHips.MaxCentreWalkAccelCmS2, NoHips.Seconds, Plain.Seconds),
+		NoHips.MaxCentreWalkAccelCmS2 == Plain.MaxCentreWalkAccelCmS2 && NoHips.Seconds == Plain.Seconds);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbPlannerShapedWalkAtPlannedStop,
+	"Ramms.Curb.Planner.TheShapedWalkLeavesAPlannedStopsReposeToTheStop",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbPlannerShapedWalkAtPlannedStop::RunTest(const FString& Parameters)
+{
+	// A plan with a planned stop (centre wheels that walk only 2 cm/s): the plan's centre fore/aft STEPS at the stop,
+	// by the re-pose it makes there at rest. A walk read ahead across that step -- by the mean about the place
+	// (Ramms.Curb.WalkSmoothSeconds), or looking for where the walk ends -- begins the re-pose while the robot still
+	// rolls. Catches that: as each stop's rest begins, the centre wheels' commands stand where the plan stops, the
+	// re-pose still to make; with the walk as before 2026-11-26 (the switches off) as with it shaped and rounded.
+	RammsCurb::FPlannerInput In = PlanOn(PlanScenario(TEXT("Square"), false));
+	In.Tuning.CenterShiftSpeed = 2.0f;
+	In.Tuning.MaxPlannedTiltDeg = 0.0f;
+	const RammsCurb::FCurbSchedule S = PlanAndLog(*this, In, TEXT("Square down, slow centre wheels"));
+	if (!TestTrue(TEXT("a plan with a planned stop"), S.IsValid() && S.PlannedStops >= 1))
+	{
+		return true;
+	}
+	// How far the plan re-poses a centre wheel at a stop (the step in its fore/aft there).
+	double Step = 0.0;
+	for (int32 k = 0; k + 1 < S.Samples.Num(); ++k)
+	{
+		if (S.Samples[k].bStop)
+		{
+			Step = FMath::Max3(Step, FMath::Abs(S.Samples[k + 1].X[0] - S.Samples[k].X[0]), FMath::Abs(S.Samples[k + 1].X[1] - S.Samples[k].X[1]));
+		}
+	}
+	if (!TestTrue(FString::Printf(TEXT("the plan re-poses a centre wheel at a stop by a step worth the name (%.2f cm)"), Step), Step >= 2.0))
+	{
+		return true;
+	}
+	RammsCurb::FExecDryRunOptions Hips;
+	Hips.CentreHipTurnPerCmX = FVector2D(0.2, -0.05);
+	Hips.CentreHipMaxAccel = FVector2D(20.0, 20.0);
+	RammsCurb::FExecDryRunResult Plain, Rounded;
+	{
+		FScopedCVarFloat Share(TEXT("Ramms.Curb.HipAccelWalk"), 0.0f);
+		FScopedCVarFloat Smooth(TEXT("Ramms.Curb.WalkSmoothSeconds"), 0.0f);
+		if (!TestTrue(TEXT("the switches are set by code (run in a fresh editor: a console set outranks the test's)"), Share.bSet && Smooth.bSet))
+		{
+			return false;
+		}
+		Plain = ExecRunOf(*this, TEXT("a planned stop, the walk as before"), In, S, Hips, /*bExpectFluid=*/false);
+	}
+	{
+		FScopedCVarFloat Share(TEXT("Ramms.Curb.HipAccelWalk"), 1.0f);
+		FScopedCVarFloat Smooth(TEXT("Ramms.Curb.WalkSmoothSeconds"), 0.1f);
+		Rounded = ExecRunOf(*this, TEXT("a planned stop, the walk shaped and rounded"), In, S, Hips, /*bExpectFluid=*/false);
+	}
+	AddInfo(FString::Printf(TEXT("the plan re-poses %.2f cm at a stop; as the rest began the centre commands stood %.3f cm from the pose the plan stops in as before, %.3f shaped and rounded; %d and %d stops made"),
+		Step, Plain.Counts.ReposeBeforeStopCm, Rounded.Counts.ReposeBeforeStopCm, Plain.Counts.PlannedStops, Rounded.Counts.PlannedStops));
+	TestTrue(FString::Printf(TEXT("both runs make the plan's stops (%d and %d of %d) and finish"), Plain.Counts.PlannedStops, Rounded.Counts.PlannedStops, S.PlannedStops),
+		Plain.bDone && Rounded.bDone && Plain.Counts.PlannedStops >= S.PlannedStops && Rounded.Counts.PlannedStops >= S.PlannedStops);
+	TestTrue(FString::Printf(TEXT("shaped and rounded: none of the re-pose is walked before the robot rests (%.3f cm of %.2f)"), Rounded.Counts.ReposeBeforeStopCm, Step),
+		Rounded.Counts.ReposeBeforeStopCm <= 0.25);
+	TestTrue(FString::Printf(TEXT("...no more of it than as before (%.3f cm then)"), Plain.Counts.ReposeBeforeStopCm), Rounded.Counts.ReposeBeforeStopCm <= Plain.Counts.ReposeBeforeStopCm + 0.1);
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

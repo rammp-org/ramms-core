@@ -107,6 +107,15 @@ namespace RammsLevel
 	/** ... and when it does step (the legs that stand have changed), it picks
 	 *  the ride height's rate up, and loses it, over this long (s). */
 	constexpr double RideHeightRampSeconds = 0.25;
+	/** ... and what of it is left for the next steps counts as held back only
+	 *  from this much (cm): a ride height that follows a correction still
+	 *  being trimmed is behind it by the square of a hair from one step to the
+	 *  next (the "can still stop" rule leaves a little of every move for the
+	 *  step after), and that is not the legs being outrun. Counted as such
+	 *  (FClearTuning::bRealMoves off, as it was) it holds the integral on every
+	 *  step the correction moves at all, and the base rests where the last
+	 *  break left it instead of being trimmed level. */
+	constexpr double HeightHairCm = 1.0e-4;
 	/** The correction that would hold the reference cannot all be given: said
 	 *  ("at reach") once what the legs must leave is over On (deg), and until
 	 *  it is back under Off. The gap keeps a slope at the very end of the
@@ -624,6 +633,128 @@ namespace RammsLevel
 		 *  plane it rests on (StanceGround): SupportMask judges who stands by
 		 *  each wheel bottom's height over this, not over the lowest of them. */
 		double StanceGroundZ = 0.0;
+		/** The load the ground bears on its wheel, or its wheels together, as
+		 *  the plant reads it (N, 0 or more: a mean over a moment of the
+		 *  physics, not one step's); negative where the plant cannot say. An
+		 *  input, the plant's. What a carried wheel that has come down on the
+		 *  ground is known by (FClearance). */
+		double LoadN = -1.0;
+		/** How far the ground under this leg is taken to lie ABOVE where the
+		 *  stance's own clearance has it (cm, 0 or more): the law's to fill, for
+		 *  a carried leg (FLaw::Step's step 3, FClearance); 0 as a plant gives
+		 *  it. What its clearance is counted less by (Allocate). */
+		double GroundRiseCm = 0.0;
+	};
+
+	/**
+	 * Keeping a carried wheel off the ground (FClearance, and FLaw::Step's
+	 * steps that use it). Not part of FTuning, as FGroundTuning is not: FTuning
+	 * mirrors the reflected tuning member for member, and what a robot brings
+	 * to this (which legs its stance carries, how far beyond the legs it stands
+	 * on, with how much clearance) is read off the legs.
+	 *
+	 * A leg the stance carries off the ground is kept Tuning.
+	 * MinLiftedClearanceCm clear of the plane through the legs that stand
+	 * (Allocate's constraint; the ride height is raised for it first, and the
+	 * correction cut where that is not enough). That plane is where the ground
+	 * is under the carried wheel only while four things hold, and each has its
+	 * own answer here. Each can be switched off, to be measured against.
+	 */
+	struct FClearTuning
+	{
+		/** THE OFFSETS' PACE IS COUNTED ON REAL MOVES. The last word on the
+		 *  legs' rate (FLaw::Step's g2) shares one step between every leg
+		 *  that counts. A leg the allocation has stopped at the end of its
+		 *  travel (a carried wheel on its retract stop, which is why the ride
+		 *  height is being raised at all) is not moved by a common height that
+		 *  is held back for the next steps, and is counted by what it is
+		 *  really asked to move: nothing. Off (as it was, kept to be measured
+		 *  against): it is counted as moving by all the height still held
+		 *  back, the whole step is cut to a crawl for it, the ride height
+		 *  falls further behind the allocation with every step while the
+		 *  plane does not, and the carried wheel the ride height was being
+		 *  raised for is set down on the slope.
+		 *  And, the same switch, a common height held back by less than
+		 *  HeightHairCm is not held back at all (see there): with the ride
+		 *  height really in use, a hair of it left over every step would
+		 *  otherwise hold the integral for good. */
+		bool bRealMoves = true;
+		/** THE STANDING LEGS' JOINTS ARE NOT WHERE THEY ARE TOLD. Under the
+		 *  load they stand off their commands (FState::SagCm), the chassis
+		 *  sits that much lower, and the ground is that much nearer a carried
+		 *  wheel than its baselines say: its clearance is counted from the
+		 *  plane the joints make, as the underside's is. */
+		bool bSag = true;
+		/** THE GROUND AHEAD IS STEEPER THAN THE GROUND UNDER THE ROBOT. Over a
+		 *  break where the grade steepens (the foot of a ramp) the leading
+		 *  standing legs are on the new grade and the trailing ones on the
+		 *  old: the plane through them lies between the two, and the ground
+		 *  beyond the leading legs is above it by the part of the break that
+		 *  has yet to pass under the robot, times how far beyond them the
+		 *  wheel is carried. No leg has felt that ground yet; but the break's
+		 *  whole angle shows in how fast the plane turns per cm travelled (the
+		 *  break over the standing legs' span, from the moment the leading
+		 *  legs are on it), and how much of it has passed in how far the plane
+		 *  has turned since. FClearance keeps both, and a leg carried ahead of
+		 *  the standing legs loses that much of its clearance for as long as
+		 *  the break lasts. */
+		bool bAhead = true;
+		/** ... the ground's turn per cm is low-passed over this much travel
+		 *  (cm): long enough that the attitude's noise over a centimetre is
+		 *  not a break, short against the standing legs' span (while it comes
+		 *  up, over the first of a break, the break reads as less than it is:
+		 *  the correction is small then too). */
+		double AheadWindowCm = 6.0;
+		/** ... a break is one from this much (deg; its whole angle, as read),
+		 *  and over once what the plane still turns by reads under AheadEndDeg.
+		 *  (A degree and a half is a centimetre at a wheel carried 40 cm
+		 *  ahead: inside the clearance kept in any case.) */
+		double AheadStartDeg = 1.5;
+		double AheadEndDeg = 0.75;
+		/** ... read only while the robot travels faster than this (cm/s): a
+		 *  turn per cm of a robot all but standing is a quotient of two
+		 *  noises. What was read stands meanwhile. */
+		double AheadMinSpeedCmS = 3.0;
+		/** ... and believed only once the plane through the standing legs has
+		 *  really turned its way, since the reading first reached AheadStartDeg,
+		 *  by this much rise over their span (cm): a lip, a seam or a paving
+		 *  joint under one pair of wheels turns the plane as sharply as the
+		 *  first centimetres of a ramp do, but by no more than its own height,
+		 *  and what it reads as lies behind the robot a wheel's width on. Until
+		 *  then nothing is taken. What that costs at a real foot: the break is
+		 *  read this much rise later (at 12 deg under 3 cm of travel), with all
+		 *  that has turned meanwhile counted as passed. 0: a break from the
+		 *  first tick it reads as one, as it was (kept to be measured against). */
+		double AheadMinRiseCm = 0.6;
+		/** A CARRIED WHEEL THAT BEARS. Whatever the model says, a carried
+		 *  wheel the ground bears on (FLegReach::LoadN) is on the ground: the
+		 *  ground is higher there than anything above made it. From this share
+		 *  of the load all the legs bear together, and this much (N) ... */
+		bool   bBearing = true;
+		double BearShare = 0.04;
+		double BearMinN = 20.0;
+		/** ... the ground under that leg is taken higher at this rate (cm/s)
+		 *  for as long as it bears -- from where the law's own count had it,
+		 *  at once -- so that the allocation gives its clearance back (the
+		 *  ride height first, then the correction: the nose comes up) at the
+		 *  pace a deliberate change of the rider's attitude is made at. What
+		 *  was found is forgotten as the robot moves on, by this much (cm) for
+		 *  every cm travelled: the ground under the wheel is other ground. */
+		double BearRiseCmPerSec = 4.0;
+		double BearForgetCmPerCm = 0.02;
+		/** ... or, where that is sooner, over the travel that puts the legs
+		 *  the robot stands on onto that ground and past it: how far the wheel
+		 *  is carried beyond them, and this many of their spans. By then the
+		 *  plane through them says where that ground is, and a clearance
+		 *  written off for longer is levelling given up over ground that is
+		 *  no longer there. 0: by BearForgetCmPerCm alone, as it was. */
+		double BearForgetSpans = 1.0;
+		/** ... and a carried wheel bears only while the attitude is believed to
+		 *  be the ground's at least this far (FGroundGate's trust, 0..1): a
+		 *  base braked hard pitches onto the wheels it carries ahead of it by
+		 *  its own inertia, and that is the body, not ground found. 0: whenever
+		 *  its load says so, as it was. */
+		double BearMinTrust = 0.5;
 	};
 
 	/** A point of the robot's underside that must stay clear of the ground. */

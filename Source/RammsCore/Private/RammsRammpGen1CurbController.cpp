@@ -125,6 +125,8 @@ void URammsRammpGen1CurbController::BeginPlay()
 {
 	Super::BeginPlay();
 	SetTickGroup(TG_PrePhysics);
+	AuthoredAssist = Assist;
+	AuthoredStyle = Style;
 	Base = GetOwner() ? GetOwner()->FindComponentByClass<URammsRobotBaseComponent>() : nullptr;
 	if (Base)
 	{
@@ -394,6 +396,11 @@ FString URammsRammpGen1CurbController::GetStatusLine(ERammsControlTextSeverity& 
 {
 	using ESeverity = ERammsControlTextSeverity;
 	OutSeverity = ESeverity::Info;
+	if (Base && Base->IsStopActive())
+	{
+		OutSeverity = ESeverity::Fault;
+		return Base->IsPowerLost() ? TEXT("Stopped: power lost.") : TEXT("Stopped: emergency stop.");
+	}
 	if (bStartPending)
 	{
 		return TEXT("Starting: ") + Status;
@@ -450,7 +457,58 @@ FString URammsRammpGen1CurbController::GetStatusLine(ERammsControlTextSeverity& 
 
 FString URammsRammpGen1CurbController::RetryHint() const
 {
-	if (bHoldUntilDown)
+	if (Stopped.bValid)
+	{
+		// Stopped astride the curb: both ways off it, said.
+		FString		  Why;
+		bool		  bLiftsMoved = false;
+		const bool	  bTakeUp = CanTakeUpStopped(Why, &bLiftsMoved);
+		const FString On = Assist.bEnabled ? TEXT("select the curb mode (curb.negotiate), or let go of the stick and push it forward again")
+										   : TEXT("select the curb mode (curb.negotiate)");
+		using EPhase = ERammsRammpGen1CurbPhase;
+		if (!Stopped.bCancelling && (Stopped.Phase == EPhase::Recentre || Stopped.Phase == EPhase::Restore))
+		{
+			// Every pair already on the far level, only the lifts on their way back to where the crossing found them: not
+			// astride the curb, and nothing to back off from.
+			return bTakeUp ? FString::Printf(TEXT(" Across the curb, every wheel on the far level; the lifts were going back to the starting pose. To finish, %s: "
+												  "they go on back there."),
+								 *On)
+						   : FString::Printf(TEXT(" Across the curb, every wheel on the far level; the lifts were going back to the starting pose, and %s: that is not "
+												  "taken up."),
+								 *Why);
+		}
+		// (Backing off is not one of the crossing's moves: once a wheel has lifted for the curb the stick only pauses it.
+		// By hand it is, measured frame-locked on the 15 cm curb: a climb stopped up to the rear omni wheels' lift backs
+		// off with the drive wheels set down to their stance, each pair on the top dropping off it; a descent stopped
+		// before the drive wheels go over the edge backs off with them down and the front omni wheels up to their
+		// stance; one stopped later cannot be backed up the curb by the drive.)
+		const uint8		   At = static_cast<uint8>(Stopped.Phase);
+		const TCHAR* const Back = bClimb
+			? (At <= static_cast<uint8>(EPhase::RearUp)
+					  ? TEXT("To back off instead: set the drive wheels down to where they were before the crossing with the lift controls "
+							 "(lift.motor_swing_arm_l and _r); the drive then has the robot, to drive it back slowly (each pair on the curb's "
+							 "top drops off it as it leaves).")
+					  : TEXT("It cannot be backed off from here (the rear omni wheels are over the curb or on it): go on."))
+			: (At <= static_cast<uint8>(EPhase::DriveUp)
+					  ? TEXT("To back off instead: set the drive wheels down and the front omni wheels up to where they were before the "
+							 "crossing with the lift controls (lift.motor_swing_arm_l and _r, lift.front_caster_swing_arm); the drive then has "
+							 "the robot, to drive it back.")
+					  : TEXT("It cannot be backed off from here (the drive wheels are over the edge: the drive cannot back it up the curb): go "
+							 "on, or get help."));
+		if (bTakeUp)
+		{
+			return FString::Printf(TEXT(" Astride the curb. To go on, %s: the crossing is taken up where it stopped, going on while the stick is held "
+										"forward. %s"),
+				*On, Back);
+		}
+		// (Put back, a lift moved since lets it be taken up again; a robot moved or turned off where it stopped, or with a pair
+		// on another level, is another crossing's to plan.)
+		const FString Only = bLiftsMoved
+			? FString(TEXT(" (put the lifts back where the stop left them to take it up)"))
+			: FString::Printf(TEXT(" (only where it stopped, within %.0f cm and %.0f deg, each pair on the level it stood on)"), TakeUpLeftCm, TakeUpTurnedDeg);
+		return FString::Printf(TEXT(" Astride the curb, and %s: it is not taken up%s. %s"), *Why, *Only, Back);
+	}
+	if (bHoldUntilDown || bHubsUntilDown)
 	{
 		return FString(); // the status already says what it holds for
 	}
@@ -473,6 +531,11 @@ bool URammsRammpGen1CurbController::CrossedAny() const
 		return PairState[static_cast<int32>(ESupport::Drive)] != EPair::Near;
 	}
 	using EPhase = ERammsRammpGen1CurbPhase;
+	// (A cancel's Restore sorts after DriveUp but is before any wheel lifted for the curb: the stick cancels only then.)
+	if (bCancelling)
+	{
+		return false;
+	}
 	return static_cast<uint8>(Phase) >= static_cast<uint8>(EPhase::DriveUp) && Phase != EPhase::Done && Phase != EPhase::Aborted;
 }
 
@@ -607,6 +670,10 @@ void URammsRammpGen1CurbController::SetDriveModeActive(bool bActive)
 		bCentreOnHandBack = false; // this mode's own hand-back has taken it already; any other switch is the operator's
 		StickInput = FVector::ZeroVector;
 		ReleaseWheels();
+		if (bHubsUntilDown)
+		{
+			HoldFrontHubs(true); // (power came back with the drive wheels up: held whichever mode has the robot)
+		}
 	}
 }
 
@@ -708,18 +775,260 @@ bool URammsRammpGen1CurbController::SelectMode(FName ModeId)
 
 bool URammsRammpGen1CurbController::StartCrossing(FString& OutReason)
 {
+	// A crossing the robot's stop ended astride the curb, asked for again: taken up from where it stands.
+	if (Stopped.bValid)
+	{
+		FString Why;
+		if (CanTakeUpStopped(Why))
+		{
+			StartRefusal.Reset();
+			YieldLiftsToCrossing(); // (as Commit does, before this mode is selected)
+			bStartPending = bTakeUpPending = true;
+			if (!bModeActive && !SelectMode(GetDriveModeId()))
+			{
+				bStartPending = bTakeUpPending = false;
+				HandLiftsBackFromCrossing();
+				OutReason = TEXT("could not select the curb drive mode");
+				return false;
+			}
+			return true;
+		}
+		if (!Why.IsEmpty() && (Base && !Base->IsStopActive()) && !IsCrossing() && !bStartPending)
+		{
+			// Moved off where it stopped, or a lift moved since: the stopped crossing is not taken up, and a fresh one
+			// is planned (or refused) as ever.
+			UE_LOG(LogRammsRammpGen1Curb, Log, TEXT("%s: the stopped crossing is not taken up: %s"), *GetNameSafe(GetOwner()), *Why);
+			Stopped = FStoppedCrossing();
+		}
+	}
 	FPlan Plan;
 	return CanStart(OutReason) && PlanAhead(Plan, OutReason) && Commit(Plan, OutReason);
 }
 
+bool URammsRammpGen1CurbController::CanTakeUpStopped(FString& OutWhy, bool* bOutLiftsMoved) const
+{
+	OutWhy.Reset();
+	if (bOutLiftsMoved)
+	{
+		*bOutLiftsMoved = false;
+	}
+	if (!Stopped.bValid || !Base)
+	{
+		return false;
+	}
+	if (Base->IsStopActive())
+	{
+		OutWhy = Base->IsPowerLost() ? TEXT("the robot has no power") : TEXT("the robot's emergency stop is set");
+		return false;
+	}
+	if (IsCrossing() || bStartPending)
+	{
+		OutWhy = TEXT("a crossing is already under way");
+		return false;
+	}
+	const double Now = Base->GetSimulationTime();
+	if (Now >= 0.0 && Stopped.StoppedAt >= 0.0 && Now < Stopped.StoppedAt - 1e-9)
+	{
+		OutWhy = TEXT("the simulation was reset since");
+		return false;
+	}
+	// Where it stopped, as it stood: the crossing goes on from the phase it was in, with each pair on the level it was on and
+	// the edge where it was (a turn on the spot, or backing a pair off the curb's top, is another crossing's to plan).
+	if (!Body(Config.ChassisBody))
+	{
+		OutWhy = TEXT("the robot has no chassis to place");
+		return false;
+	}
+	const float Moved = static_cast<float>(FVector::Dist2D(BodyPos(Config.ChassisBody), Stopped.ChassisAt));
+	if (Moved > TakeUpLeftCm)
+	{
+		OutWhy = FString::Printf(TEXT("the robot has been moved %.0f cm off where its crossing stopped"), Moved);
+		return false;
+	}
+	const float Turned = FMath::Abs(FMath::FindDeltaAngleDegrees(Stopped.YawDeg, ChassisYawDeg()));
+	if (Turned > TakeUpTurnedDeg)
+	{
+		OutWhy = FString::Printf(TEXT("the robot has been turned %.0f deg from the heading its crossing stopped on"), Turned);
+		return false;
+	}
+	float Z[3] = {};
+	if (Stopped.bPairZ && PairHeights(Z))
+	{
+		const TCHAR* const Names[3] = { TEXT("drive wheels"), TEXT("front omni wheels"), TEXT("rear omni wheels") };
+		for (int32 Pair = 0; Pair < 3; ++Pair)
+		{
+			if (FMath::Abs(Z[Pair] - Stopped.PairZ[Pair]) > TakeUpPairCm)
+			{
+				OutWhy = FString::Printf(TEXT("the %s are not on the level they stood on as it stopped (%.0f cm %s)"), Names[Pair], FMath::Abs(Z[Pair] - Stopped.PairZ[Pair]),
+					Z[Pair] < Stopped.PairZ[Pair] ? TEXT("lower") : TEXT("higher"));
+				return false;
+			}
+		}
+	}
+	for (int32 i = 0; i < NumLifts; ++i)
+	{
+		float Now_ = 0.0f;
+		if (!Base->GetMotorCommand(Lifts[i].Motor, Now_))
+		{
+			Now_ = Base->GetMotorValue(Lifts[i].Motor);
+		}
+		// (Held through the stop within its servo's give; moved by hand, a lift goes further.)
+		if (FMath::Abs(Now_ - Stopped.HeldAt[i]) > 0.05f)
+		{
+			OutWhy = FString::Printf(TEXT("a lift (%s) was moved since the crossing stopped"), *Lifts[i].Motor.ToString());
+			if (bOutLiftsMoved)
+			{
+				*bOutLiftsMoved = true;
+			}
+			return false;
+		}
+	}
+	return true;
+}
+
+bool URammsRammpGen1CurbController::PairHeights(float OutZ[3]) const
+{
+	const FName Pairs[3][2] = { { Config.DriveWheelLeftBody, Config.DriveWheelRightBody }, { Config.FrontOmniLeftBody, Config.FrontOmniRightBody },
+		{ Config.RearOmniLeftBody, Config.RearOmniRightBody } };
+	for (int32 Pair = 0; Pair < 3; ++Pair)
+	{
+		if (!Body(Pairs[Pair][0]) || !Body(Pairs[Pair][1]))
+		{
+			return false;
+		}
+		OutZ[Pair] = static_cast<float>(0.5 * (BodyPos(Pairs[Pair][0]).Z + BodyPos(Pairs[Pair][1]).Z));
+	}
+	return true;
+}
+
+float URammsRammpGen1CurbController::ChassisYawDeg() const
+{
+	const USceneComponent* Chassis = Body(Config.ChassisBody);
+	if (!Chassis)
+	{
+		return 0.0f;
+	}
+	const FVector Fwd = Chassis->GetForwardVector();
+	return static_cast<float>(FMath::RadiansToDegrees(FMath::Atan2(Fwd.Y, Fwd.X)));
+}
+
+bool URammsRammpGen1CurbController::IsAcrossButForTheLifts() const
+{
+	using EPhase = ERammsRammpGen1CurbPhase;
+	return !bCancelling && (Phase == EPhase::Recentre || Phase == EPhase::Restore);
+}
+
+void URammsRammpGen1CurbController::RecordStoppedCrossing()
+{
+	Stopped = FStoppedCrossing();
+	Stopped.bValid = true;
+	Stopped.Phase = Phase;
+	for (int32 i = 0; i < NumLifts; ++i)
+	{
+		Stopped.Goal[i] = Lifts[i].Goal;
+		Stopped.Rate[i] = Lifts[i].Rate;
+		float Held = 0.0f;
+		Stopped.HeldAt[i] = Base->GetMotorCommand(Lifts[i].Motor, Held) ? Held : Base->GetMotorValue(Lifts[i].Motor);
+	}
+	Stopped.SettleLeft = SettleLeft;
+	Stopped.bLevel = bLevel;
+	// (The drive it was making, as a pause keeps it: a pause the stick made already keeps it.)
+	Stopped.DriveCmS = bStickPaused ? SavedDriveCmS : DriveCmS;
+	Stopped.bDriveWheels = bStickPaused ? bSavedDriveWheels : bDriveWheels;
+	Stopped.bDriveFront = bStickPaused ? bSavedDriveFront : bDriveFront;
+	Stopped.bDriveApproach = bStickPaused ? bSavedDriveApproach : bDriveApproach;
+	Stopped.bFrontHubs = bStickPaused ? bSavedFrontHubs : bFrontHubsHeld;
+	Stopped.bCancelling = bCancelling;
+	Stopped.CancelWhy = CancelWhy;
+	Stopped.CrossingStatus = CrossingStatus;
+	Stopped.ChassisAt = BodyPos(Config.ChassisBody);
+	Stopped.YawDeg = ChassisYawDeg();
+	Stopped.bPairZ = PairHeights(Stopped.PairZ);
+	Stopped.StoppedAt = Base->GetSimulationTime();
+}
+
+void URammsRammpGen1CurbController::TakeUpStopped()
+{
+	if (!Meter.IsValid())
+	{
+		Meter = MakePimpl<RammsRammpGen1Curb::FCrossingMeter>();
+	}
+	Meter->Begin(SimNow());
+	bRetryable = false;
+	bCentreOnHandBack = false;
+	bHoldUntilDown = bHubsUntilDown = bStoppedWheelsUp = false;
+	bHoldContact[0] = bHoldContact[1] = false;
+	WaitWhy.Reset();
+	StartRefusal.Reset();
+	HeldSeconds = StalledSeconds = FrontCreepCmS = 0.0f;
+	bChassisSpeedValid = false;
+	// Every lift from where the stop held it, on to where it was going; the crossing's pairs, touchdowns, edge and
+	// stance to return to as they were.
+	for (int32 i = 0; i < NumLifts; ++i)
+	{
+		FLift& L = Lifts[i];
+		float  Now = 0.0f;
+		if (!Base->GetMotorCommand(L.Motor, Now))
+		{
+			Now = Base->GetMotorValue(L.Motor);
+		}
+		L.Cmd = Now;
+		L.Goal = Stopped.Goal[i];
+		L.Rate = Stopped.Rate[i] > 0.0f ? Stopped.Rate[i] : L.MaxRate;
+	}
+	SettleLeft = Stopped.SettleLeft;
+	bLevel = Stopped.bLevel;
+	RearTrimRad = 0.0f;
+	if (!StickGate.IsValid())
+	{
+		StickGate = MakePimpl<RammsCurb::FStickGate>();
+	}
+	StickGate->Reset();
+	bLegsMoved = true;
+	bCancelling = Stopped.bCancelling;
+	CancelWhy = Stopped.CancelWhy;
+	CrossingStatus = Stopped.CrossingStatus;
+	Status = CrossingStatus;
+	Phase = Stopped.Phase;
+	PhaseSeconds = 0.0f;
+	// Paused, as the stick pauses a crossing: its drive kept for when the stick goes on; the wheels braked (with the
+	// drive wheels up, the powered front omni wheels' hubs hold the robot); rolling, it pulls away again from rest.
+	BlendV = 0.0f;
+	bBlendSeeded = false;
+	SavedDriveCmS = Stopped.DriveCmS;
+	bSavedDriveWheels = Stopped.bDriveWheels;
+	bSavedDriveFront = Stopped.bDriveFront;
+	bSavedDriveApproach = Stopped.bDriveApproach;
+	bSavedFrontHubs = Stopped.bFrontHubs || bDriveWheelsUp;
+	HoldWheels(bSavedFrontHubs);
+	bStickPaused = true;
+	StickWhy = TEXT("Paused: taken up where it stopped; push the stick forward to go on");
+	PhaseLog.Add(FString::Printf(TEXT("%.1fs taken up where the robot's stop left it, in %s (%s)"), Base->GetSimulationTime(), *RammpGen1CurbPhaseName(Phase),
+		Stick.bRequired ? TEXT("paused until the stick goes on") : TEXT("going on: the stick does not gate it")));
+	UE_LOG(LogRammsRammpGen1Curb, Log, TEXT("%s: curb %s"), *GetNameSafe(GetOwner()), *PhaseLog.Last());
+	if (!Stick.bRequired)
+	{
+		// Where the stick does not gate a crossing, it goes on at once, as such a crossing begins: not said to be paused.
+		ResumeCrossing();
+	}
+	StowArm();
+	// Kept until the crossing has gone on from where it stopped (StepTakenUp): one ended before that is taken up again.
+	Stopped.bTakenUp = true;
+}
+
 bool URammsRammpGen1CurbController::CanStart(FString& OutReason) const
 {
+	if (Base && Base->IsStopActive())
+	{
+		OutReason = Base->IsPowerLost() ? TEXT("the robot has no power") : TEXT("the robot's emergency stop is set");
+		return false;
+	}
 	if (IsCrossing() || bStartPending)
 	{
 		OutReason = TEXT("a crossing is already under way");
 		return false;
 	}
-	if (bModeActive && bHoldUntilDown)
+	if ((bModeActive && bHoldUntilDown) || bHubsUntilDown)
 	{
 		OutReason = TEXT("the last crossing stopped with the drive wheels up: lower them first");
 		return false;
@@ -958,8 +1267,47 @@ void URammsRammpGen1CurbController::TickComponent(float DeltaTime, ELevelTick Ti
 	{
 		return;
 	}
+	if (Stopped.bValid && Stopped.StoppedAt >= 0.0)
+	{
+		// A simulation reset since the crossing stopped (under the stop too: a person's stop stays through one): the robot
+		// is back at its start, astride nothing.
+		const double Now = Base->GetSimulationTime();
+		if (Now >= 0.0 && Now < Stopped.StoppedAt - 1e-9)
+		{
+			Stopped = FStoppedCrossing();
+			bTakeUpPending = false;
+		}
+	}
+	if (Base->IsStopActive())
+	{
+		// The robot is stopped (its emergency stop, a power loss): no crossing, no hand-back, no curb assist.
+		LastSimTime = -1.0;
+		return;
+	}
+	if (Stopped.bValid && !IsCrossing() && !bStartPending && Body(Config.ChassisBody)
+		&& FVector::Dist2D(BodyPos(Config.ChassisBody), Stopped.ChassisAt) > StoppedCrossingLeftCm)
+	{
+		// Driven off where its crossing stopped (backed off, by hand): no longer astride the curb, and not taken up.
+		UE_LOG(LogRammsRammpGen1Curb, Log, TEXT("%s: driven off where the crossing stopped: it is not taken up"), *GetNameSafe(GetOwner()));
+		Stopped = FStoppedCrossing();
+	}
 	if (!bModeActive)
 	{
+		if (bHubsUntilDown)
+		{
+			// Power came back with the drive wheels up: the front hubs stay held under the other mode until the
+			// operator has the drive wheels down and carrying load.
+			if (!DriveWheelsLoaded())
+			{
+				return;
+			}
+			bHubsUntilDown = false;
+			HoldFrontHubs(false);
+			// (Still astride the curb, the status says so; else nothing of the crossing before is told any more.)
+			LastEnd = Stopped.bValid ? EEnd::Stopped : EEnd::None;
+			Status = Stopped.bValid ? FString(TEXT("power lost")) : FString();
+			UE_LOG(LogRammsRammpGen1Curb, Log, TEXT("%s: the drive wheels are down: the front hubs are free again"), *GetNameSafe(GetOwner()));
+		}
 		StepAssist(DeltaTime); // another drive mode has the robot: curb assist watches for a curb to cross
 		return;
 	}
@@ -977,6 +1325,8 @@ void URammsRammpGen1CurbController::TickComponent(float DeltaTime, ELevelTick Ti
 			{
 				Finish(true, TEXT("the simulation was reset"));
 			}
+			Stopped = FStoppedCrossing(); // back at its start: nothing stopped astride any more
+			bTakeUpPending = false;
 			return;
 		}
 	}
@@ -991,13 +1341,52 @@ void URammsRammpGen1CurbController::TickComponent(float DeltaTime, ELevelTick Ti
 	{
 		Step(Dt);
 		MeasureTick();
+		if (Stopped.bValid && Stopped.bTakenUp && IsCrossing())
+		{
+			// A crossing taken up where it stopped, once it has gone on from there (a phase on, a lift moved, the robot
+			// moved): what it was taken up from is no longer how the robot stands.
+			bool bOn = Phase != Stopped.Phase || FVector::Dist2D(BodyPos(Config.ChassisBody), Stopped.ChassisAt) > TakeUpLeftCm;
+			for (int32 i = 0; i < NumLifts && !bOn; ++i)
+			{
+				bOn = FMath::Abs(Lifts[i].Cmd - Stopped.HeldAt[i]) > 0.05f;
+			}
+			if (bOn)
+			{
+				Stopped = FStoppedCrossing();
+			}
+		}
 		return;
+	}
+	// Stopped astride the curb by the robot's stop, this mode still holding the robot: curb assist takes the crossing up
+	// when the rider pushes forward again, as it starts one from another mode.
+	if (Stopped.bValid && Assist.bEnabled)
+	{
+		if (!AssistWatch.IsValid())
+		{
+			AssistWatch = MakePimpl<RammsCurb::FAssistWatch>();
+		}
+		FString TakeWhy;
+		if (AssistWatch->Step(Assist, Stick, RiderForward(), Dt) && CanTakeUpStopped(TakeWhy))
+		{
+			FString Why;
+			if (StartCrossing(Why))
+			{
+				bAssistStarted = true;
+				return;
+			}
+			Status = StartRefusal = Why;
+		}
 	}
 	// Nothing to run (finished, stopped, or the mode selected by hand): hand back, unless a crossing stopped with
 	// the drive wheels up and they are not down yet.
 	if (bHoldUntilDown && !DriveWheelsLoaded())
 	{
 		return;
+	}
+	if (bHoldUntilDown)
+	{
+		// Down and carrying load: what the status said it held for is over.
+		Status.ReplaceInline(TEXT(" (the drive wheels are up: holding until they are down; the lifts are free)"), TEXT(""));
 	}
 	bHoldUntilDown = false;
 	// A crossing that faulted or stopped with the stick held forward: its forward is not handed on. Not carried across
@@ -1039,6 +1428,21 @@ void URammsRammpGen1CurbController::TickComponent(float DeltaTime, ELevelTick Ti
 
 void URammsRammpGen1CurbController::Begin()
 {
+	if (bTakeUpPending)
+	{
+		// A crossing the robot's stop ended, asked for again where it stopped (StartCrossing): taken up as it stood.
+		bTakeUpPending = false;
+		FString Why;
+		if (Stopped.bValid && CanTakeUpStopped(Why))
+		{
+			TakeUpStopped();
+			return;
+		}
+		Finish(true, TEXT("the stopped crossing could not be taken up: ") + Why);
+		return;
+	}
+	// A crossing begun afresh: one a stop ended before is not taken up any more.
+	Stopped = FStoppedCrossing();
 	if (!Meter.IsValid())
 	{
 		Meter = MakePimpl<RammsRammpGen1Curb::FCrossingMeter>();
@@ -2264,6 +2668,22 @@ void URammsRammpGen1CurbController::StepAssist(float Dt)
 	// drives on).
 	// Where a crossing stopped with nothing across, pushing forward again tries it again, from where it stands: the
 	// curb may be under the robot by now, so neither the reach nor the least distance applies.
+	// Stopped astride the curb by the robot's stop: pushing forward again takes that crossing up where it stopped.
+	{
+		FString TakeWhy;
+		if (CanTakeUpStopped(TakeWhy))
+		{
+			FString Why;
+			if (StartCrossing(Why))
+			{
+				bAssistStarted = true;
+				UE_LOG(LogRammsRammpGen1Curb, Log, TEXT("%s: curb assist took up the stopped crossing"), *GetNameSafe(GetOwner()));
+				return;
+			}
+			Status = StartRefusal = Why;
+			return;
+		}
+	}
 	const bool bRetry = RetryHere();
 	FString	   Why;
 	FPlan	   Plan;
@@ -2654,7 +3074,20 @@ bool URammsRammpGen1CurbController::IsCrossing() const
 
 bool URammsRammpGen1CurbController::DriveWheelsLoaded()
 {
-	// Each on the ground under it and lowered on past where it first met it by half the preload: carrying load,
+	// Read from the robot where the backend says what it stands on: each drive wheel bearing a twentieth of its weight
+	// or more -- however the wheels came down (set down by hand with the lift controls, at a rate this tick never saw
+	// them touch at).
+	if (Base)
+	{
+		const FName			Wheels[2] = { Config.DriveLeft, Config.DriveRight };
+		FRammsGroundSupport Ground;
+		if (Base->GetGroundSupport(Wheels, 0.1f, Ground) && Ground.Wheels.Num() == 2 && Ground.MassKg > 0.0f)
+		{
+			const double Share = 0.05 * Ground.MassKg * 9.81;
+			return Ground.Wheels[0].bBearing && Ground.Wheels[0].NormalForceN > Share && Ground.Wheels[1].bBearing && Ground.Wheels[1].NormalForceN > Share;
+		}
+	}
+	// Else each on the ground under it and lowered on past where it first met it by half the preload: carrying load,
 	// not hovering a few millimetres over it.
 	const FName								Wheels[2] = { Config.DriveWheelLeftBody, Config.DriveWheelRightBody };
 	const int32								Elevators[2] = { ElevatorL, ElevatorR };
@@ -3012,4 +3445,172 @@ float URammsRammpGen1CurbController::ComAheadOfAxleCm() const
 	const float L = Along(BodyPos(Config.DriveWheelLeftBody)), R = Along(BodyPos(Config.DriveWheelRightBody));
 	const float Off = Config.DriveAssemblyComFromHubCm;
 	return RammsRammpGen1Curb::CentreOfMass(Config.FixedMassKg, Fixed, Config.DriveAssemblyMassKg, L + Off, R + Off) - 0.5f * (L + R);
+}
+
+// --- IRammsStopParticipant ----------------------------------------------------
+
+bool URammsRammpGen1CurbController::AllowsControlWhileStopped(FName Id) const
+{
+	return Id.ToString().StartsWith(TEXT("curb.view."));
+}
+
+void URammsRammpGen1CurbController::OnRobotStopped(ERammsStopCause Cause)
+{
+	// A crossing with a wheel already gone up for the curb, as the stop finds it: taken up from here when it is asked
+	// for again (FStoppedCrossing). One with nothing across yet is begun again from where it stands (RetryHere).
+	if (IsCrossing() && CrossedAny() && Base)
+	{
+		RecordStoppedCrossing();
+	}
+	else if ((IsCrossing() || bStartPending) && !(bTakeUpPending && Stopped.bValid))
+	{
+		Stopped = FStoppedCrossing(); // nothing across: the retry where it stands is the way on
+	}
+	// (A take-up asked for and not yet begun -- the curb mode's stance still being taken -- keeps the crossing it was
+	// to take up: the robot still stands astride the curb where that one stopped.)
+	bTakeUpPending = false;
+	// A crossing (or one asked for and not begun) ends where it stands: every lift left where the robot base
+	// holds it. With the drive wheels up it holds on the front hubs until they are down (Finish).
+	Abort(Cause == ERammsStopCause::EmergencyStop ? TEXT("emergency stop") : TEXT("power lost"));
+	StickInput = FVector::ZeroVector;
+	// (Kept through a power restore, which makes this controller cold and may hand the robot to another mode.)
+	bStoppedWheelsUp = bHoldUntilDown || bHubsUntilDown;
+	StoppedAtSimTime = Base ? Base->GetSimulationTime() : -1.0;
+}
+
+void URammsRammpGen1CurbController::OnRobotStopCleared()
+{
+	// Its lifts' commands are what the robot base holds them at: nothing moves when its tick goes on.
+	if (Base)
+	{
+		for (FLift& L : Lifts)
+		{
+			float Command = 0.0f;
+			if (!L.Motor.IsNone() && Base->GetMotorCommand(L.Motor, Command))
+			{
+				L.Cmd = L.Goal = Command;
+			}
+		}
+		// A stopped crossing kept to be taken up: where the stop has left each lift, held -- not where it read as
+		// the latch was set (a lift moving then ran on by its frame and its braking) -- is what a lift moved by hand
+		// since is told from.
+		if (Stopped.bValid)
+		{
+			for (int32 i = 0; i < NumLifts; ++i)
+			{
+				float Held = 0.0f;
+				Stopped.HeldAt[i] = Base->GetMotorCommand(Lifts[i].Motor, Held) ? Held : Base->GetMotorValue(Lifts[i].Motor);
+			}
+		}
+	}
+	LastSimTime = -1.0;
+	if (bHubsUntilDown && bModeActive)
+	{
+		// Power is back and this mode still has the robot: as after an emergency stop.
+		bHubsUntilDown = false;
+		bHoldUntilDown = true;
+	}
+	if (bHoldUntilDown)
+	{
+		// A crossing stopped with the drive wheels up holds on the front hubs until they are down: asked as the
+		// stop latched (Finish), the robot base refused it, and nothing asks again while the wheels stay up.
+		HoldWheels(true);
+	}
+	else if (bHubsUntilDown)
+	{
+		// Power is back and another mode has the robot (the selector's cold start): that mode drives the drive
+		// wheels, which carry nothing while they are up. The front hubs are held at rest under it.
+		HoldFrontHubs(true);
+	}
+}
+
+void URammsRammpGen1CurbController::HoldFrontHubs(bool bHold)
+{
+	if (!Base || !bPowered)
+	{
+		return;
+	}
+	for (FName M : { Config.FrontOmniLeft, Config.FrontOmniRight })
+	{
+		Base->ClearMotorVelocityCommand(M);
+		if (bHold)
+		{
+			Base->SetMotorVelocityCommand(M, 0.0f);
+		}
+		else
+		{
+			Base->SetMotorCommand(M, 0.0f); // freewheel
+		}
+	}
+	bFrontHubsHeld = bHold;
+}
+
+void URammsRammpGen1CurbController::OnRobotPowerRestored()
+{
+	// As at BeginPlay: idle, the lifts where their brakes held them (the base's commands), nothing to hand back or
+	// try again, the switches as authored. A crossing must be asked for again. One thing is not forgotten: a
+	// robot that lost power with its drive wheels up still stands on its front omni wheels, and their hubs are
+	// held until the operator has the drive wheels down -- whichever mode has the robot by then (a drive mode
+	// selector makes its first mode the active one as power comes back, and that mode's stick turns only the
+	// lifted drive wheels). The hold is asked as the stop is left (OnRobotStopCleared). Not after a simulation
+	// reset, which has the robot back at its start.
+	const double Now = Base ? Base->GetSimulationTime() : -1.0;
+	const bool	 bResetSince = Now >= 0.0 && StoppedAtSimTime >= 0.0 && Now < StoppedAtSimTime - 1e-9;
+	bHubsUntilDown = bStoppedWheelsUp && !bResetSince && bPowered;
+	// (The crossing the stop ended stays where it stood, to be taken up when asked -- not after a simulation reset.)
+	if (bResetSince)
+	{
+		Stopped = FStoppedCrossing();
+	}
+	bTakeUpPending = false;
+	bStoppedWheelsUp = false;
+	bHoldUntilDown = false;
+	bHoldContact[0] = bHoldContact[1] = false;
+	bStartPending = false;
+	bHandBackWarned = false;
+	bCentreOnHandBack = false;
+	bAssistStarted = false;
+	bRetryable = false;
+	PendingEnd = EEnd::None;
+	Phase = ERammsRammpGen1CurbPhase::Idle;
+	Status.Reset();
+	if (bHubsUntilDown)
+	{
+		LastEnd = EEnd::Stopped;
+		Status = TEXT("power lost (the drive wheels are up: the front hubs are held until they are down; the lifts are free)");
+	}
+	else if (Stopped.bValid)
+	{
+		LastEnd = EEnd::Stopped; // astride the curb still: the status says how to go on, or back off
+		Status = TEXT("power lost");
+	}
+	else
+	{
+		LastEnd = EEnd::None; // nothing of the crossing before is told any more
+	}
+	StartRefusal.Reset();
+	WaitWhy.Reset();
+	StickInput = FVector::ZeroVector;
+	if (Base)
+	{
+		for (FLift& L : Lifts)
+		{
+			float Command = 0.0f;
+			if (!L.Motor.IsNone() && Base->GetMotorCommand(L.Motor, Command))
+			{
+				L.Cmd = L.Goal = Command;
+			}
+		}
+	}
+	if (AssistWatch.IsValid())
+	{
+		AssistWatch->Reset();
+	}
+	if (Meter.IsValid())
+	{
+		Meter.Reset();
+	}
+	Assist = AuthoredAssist;
+	Style = AuthoredStyle;
+	LastSimTime = -1.0;
 }

@@ -8,6 +8,7 @@
 #include "RammsControlTypes.h"
 #include "RammsControlSurfaceProvider.h"
 #include "RammsControlSink.h"
+#include "RammsRobotStop.h"
 #include "RammsRobotControlSurfaceComponent.generated.h"
 
 class URammsRobotBaseComponent;
@@ -36,7 +37,7 @@ class IRammsControlContributor;
  * SetControl...) mirror the interface for Python / Remote Control callers.
  */
 UCLASS(ClassGroup = (Ramms), meta = (BlueprintSpawnableComponent))
-class RAMMSCORE_API URammsRobotControlSurfaceComponent : public UActorComponent, public IRammsControlSurfaceProvider, public IRammsControlSink
+class RAMMSCORE_API URammsRobotControlSurfaceComponent : public UActorComponent, public IRammsControlSurfaceProvider, public IRammsControlSink, public IRammsStopParticipant
 {
 	GENERATED_BODY()
 
@@ -53,6 +54,19 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Control Surface")
 	FName UnclaimedMotorGroup = FName("Motors");
+
+	/** Carry the robot's stops as the Safety group (safety.estop, safety.reset, safety.state, safety.status), on a
+	 *  robot that has a robot base. Off: no stop control is published here (the robot base's stops are still
+	 *  there for code and the console, and a stop still closes this surface). Not Blueprint-writable: authored
+	 *  on the robot, not set from a remote property. */
+	UPROPERTY(EditAnywhere, Category = "Control Surface|Safety")
+	bool bExposeSafetyControls = true;
+
+	/** ... and, with them, the simulated power loss (safety.power_loss, safety.power_restore): a simulator's
+	 *  trigger, which a panel that draws every action as a button puts beside the emergency stop. Off: left
+	 *  out (the robot base's calls and the console still have it). */
+	UPROPERTY(EditAnywhere, Category = "Control Surface|Safety")
+	bool bExposeSimulatedPowerLoss = true;
 
 	/**
 	 * Also gather contributors from actors held by this actor's
@@ -155,6 +169,9 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Control Surface")
 	bool SetControl(FName Id, float Value, ERammsControlSource Source = ERammsControlSource::Script);
 
+	/** Fire an Action control (or step an Enum), as Source. Source is the caller's word: a keyboard, gamepad or touch
+	 *  source named here is not taken for a person at the robot's own controls by the robot's stops (it may set
+	 *  one; it may not undo a person's). The robot's own controls use TriggerActionAtControls. */
 	UFUNCTION(BlueprintCallable, Category = "Control Surface")
 	bool TriggerControl(FName Id, ERammsControlSource Source = ERammsControlSource::Script);
 
@@ -218,6 +235,26 @@ public:
 	/** How many times RequireCentre has been asked for Id (0 never): a binding
 	 *  that saw fewer while held waits for centre. */
 	int32 GetCentreRequests(FName Id) const;
+
+	// --- the robot's stops (RammsRobotStop.h) -------------------------------------
+	//
+	// A robot with a robot base carries the Safety group: safety.estop,
+	// safety.reset, safety.power_loss, safety.power_restore (actions) and
+	// safety.state, safety.status (to read). While a stop is latched every
+	// other control is refused, unless its contributor allows it
+	// (IRammsControlContributor::AllowsControlWhileStopped).
+
+	/** No Continuous or Velocity control has been commanded off its centre (and refused, a stop being latched)
+	 *  for Seconds of this surface's clock, nor in the last three frames. OutWhich: the control and its source
+	 *  ("drive.forward (Gamepad)"). What a reset of the emergency stop waits for: a stick let go just stops
+	 *  asking. */
+	bool AreMotionInputsQuiet(double Seconds, FString* OutWhich = nullptr) const;
+
+	// IRammsStopParticipant: first of all (the commands in hand go before the controllers end what they do).
+	virtual void  OnRobotStopped(ERammsStopCause Cause) override;
+	virtual void  OnRobotPowerRestored() override;
+	virtual void  OnRobotStopCleared() override;
+	virtual int32 GetStopOrder() const override { return -100; }
 
 	// --- the drive deadman ------------------------------------------------------
 
@@ -351,6 +388,17 @@ public:
 	virtual bool GetAxisTarget_Implementation(FName Id, float& OutTarget) const override;
 	virtual bool GetAxisText_Implementation(FName Id, FText& OutText) const override;
 
+	/**
+	 * An action pressed at the robot's own controls by Device (IRammsControlSink::TriggerAtControls): a key or a
+	 * gamepad button through URammsControlInputComponent, a button of the HUD drawn in this process. C++ only: no
+	 * Blueprint, Remote Control call, Python or remote tool reaches it. For the robot's stops only this entry counts a
+	 * keyboard, gamepad or touch source as a person: a stop set here by one is a person's, and a person's stop is
+	 * undone (safety.reset, safety.power_restore) only here, or by the console's developer override. Through
+	 * TriggerControl / TriggerAction, which take whatever source their caller names, a person's source is asked as a
+	 * script for the stops (setting one is never refused). Anything else it does as TriggerAction does.
+	 */
+	virtual bool TriggerActionAtControls(FName Id, ERammsControlSource Device) override;
+
 protected:
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
@@ -361,7 +409,28 @@ private:
 	{
 		TWeakObjectPtr<UObject> Contributor; // implements IRammsControlContributor
 		FName					MotorId;	 // raw motor when Contributor is null
+		bool					bSafety = false; // the surface's own Safety group: the robot base's stops
 	};
+
+	/** A stop is latched and Id is not one of the controls that may be used meanwhile. (The robot base that
+	 *  governs this surface's actor: its own, else the one of the actor that carries it.) */
+	bool IsRefusedByStop(FName Id) const;
+	/** Whether a source is a person at the robot's own controls (keyboard, gamepad, touch). */
+	static bool IsPerson(ERammsControlSource Source);
+	/** One of the Safety group's actions. A stop set through it by a person is a person's to undo: the robot base
+	 *  keeps who set it (URammsRobotBaseComponent::TriggerEmergencyStopBy, ResetEmergencyStopBy). A person only
+	 *  bAtControls (TriggerActionAtControls): otherwise a person's source is asked as a script. */
+	bool TriggerSafety(FName Id, ERammsControlSource Source, bool bAtControls);
+	/** The last off-centre motion command a latched stop refused (AreMotionInputsQuiet). */
+	struct FRefusedMotion
+	{
+		bool				bAny = false;
+		FName				Id;
+		ERammsControlSource Source = ERammsControlSource::Script;
+		double				Time = 0.0;
+		uint64				Frame = 0;
+	};
+	FRefusedMotion RefusedMotion;
 
 	/** Who last drove a control and when (for source arbitration). */
 	struct FHold
@@ -393,8 +462,8 @@ private:
 
 	/** SetAxis, for Origin. HoldTime: when the hold starts (Carried only). */
 	bool ApplyAxis(FName Id, float Value, ERammsControlSource Source, ECommandOrigin Origin, double HoldTime);
-	/** TriggerAction without the hearing. */
-	bool TriggerAxis(FName Id, ERammsControlSource Source);
+	/** TriggerAction without the hearing. bAtControls: pressed at the robot's own controls (TriggerActionAtControls). */
+	bool TriggerAxis(FName Id, ERammsControlSource Source, bool bAtControls = false);
 	/** ReleaseAxis without the hearing: what the deadman lets go through. */
 	bool ReleaseHeld(FName Id, ERammsControlSource Source);
 	/** Command a held Velocity control its DefaultValue and drop the hold. */

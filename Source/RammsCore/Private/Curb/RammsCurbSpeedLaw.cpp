@@ -540,4 +540,19 @@ namespace RammsCurb
 		const double Angle = 2.0 * FMath::Atan2(S, static_cast<double>(Delta.W));
 		return FVector::DotProduct(V / S, Axis) * Angle;
 	}
+	FWheelLegPart WheelLegPart(const FWheelFeed* Feed, int32 FeedMode, bool bCarrierTerm, bool bFollowed)
+	{
+		FWheelLegPart Part;
+		if (!Feed || bFollowed)
+		{
+			return Part;
+		}
+		const bool bMotionFeed = FeedMode >= 2 && Feed->HasMotionFeed();
+		Part.LegXRate = bMotionFeed ? Feed->GetMotionLegXRate() : Feed->GetLegXRate();
+		if (bCarrierTerm)
+		{
+			Part.CarrierRate = bMotionFeed ? Feed->GetMotionCarrierRate() : (FeedMode >= 1 && Feed->HasLinkFeed() ? Feed->GetLinkCarrierRate() : Feed->GetCarrierRate());
+		}
+		return Part;
+	}
 } // namespace RammsCurb

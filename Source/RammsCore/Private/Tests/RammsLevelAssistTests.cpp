@@ -12,6 +12,7 @@
 // Beside each test is what it must catch.
 
 #include "CoreMinimal.h"
+#include "HAL/IConsoleManager.h"
 #include "Misc/AutomationTest.h"
 
 #include "Curb/RammsCurbMeasure.h"
@@ -649,6 +650,26 @@ bool FRammsLevelControlsStatusWords::RunTest(const FString& Parameters)
 		TestEqual(TEXT("no limit: no words"), FString(ReachLimitWords(EReachLimit::None)), FString());
 		TestEqual(TEXT("at reach with no limit named"), Line(EStatus::AtReach, Severity, 0.2), FString(TEXT("At the end of levelling reach")));
 	}
+	{
+		// A raised wheel on the ground is said before anything about the reach, while levelling; and not otherwise.
+		for (const EStatus Status : { EStatus::Levelling, EStatus::Settled, EStatus::AtReach, EStatus::PastReach })
+		{
+			FStatusFacts Facts;
+			Facts.bOn = true;
+			Facts.Status = Status;
+			Facts.ReachLimit = EReachLimit::LiftedClearance;
+			Facts.OffReferenceDeg = 6.0;
+			Facts.bWheelDown = true;
+			TestEqual(*FString::Printf(TEXT("status %d with a raised wheel on the ground"), static_cast<int32>(Status)), StatusLine(Facts, Severity),
+				FString(TEXT("A raised wheel is on the ground: giving the tilt back to lift it clear")));
+			TestTrue(TEXT("... asks for attention"), Severity == ESeverity::Attention);
+		}
+		FStatusFacts StandingBy;
+		StandingBy.bOn = true;
+		StandingBy.Status = EStatus::Yielded;
+		StandingBy.bWheelDown = true;
+		TestEqual(TEXT("standing by for a crossing: its wheels are the crossing's"), StatusLine(StandingBy, Severity), FString(TEXT("Standing by: a curb crossing has the legs")));
+	}
 	TestEqual(TEXT("past reach names the tilt"), Line(EStatus::PastReach, Severity, 7.4), FString(TEXT("Slope past levelling reach: 7 deg")));
 	TestTrue(TEXT("... and asks for attention"), Severity == ESeverity::Attention);
 	TestTrue(TEXT("a tilt past the fault line names it"), Line(EStatus::TiltFault, Severity, 13.2).Contains(TEXT("13 deg")));
@@ -723,6 +744,43 @@ bool FRammsLevelLegPlantMeasuresLegs::RunTest(const FString& Parameters)
 	TestTrue(TEXT("a centre leg's lowest reach is reachable"), bReach);
 	R.Left->SolveTarget(FVector2D(CentreX, Legs[2].MinZ - 0.5), bReach);
 	TestFalse(TEXT("... and half a centimetre past it is not"), bReach);
+
+	// What the ground bears on each leg's wheel: not known on a backend that cannot say what the robot stands on, and
+	// each leg's own wheel motor's where it can.
+	for (int32 Index = 0; Index < 6; ++Index)
+	{
+		TestTrue(*FString::Printf(TEXT("leg %d: no load known on a backend with no contact to read"), Index), Legs[Index].LoadN < 0.0);
+	}
+	{
+		TMap<FName, float> Loads;
+		Loads.Add(FName(TEXT("wheel_fr")), 140.0f);
+		Loads.Add(FName(TEXT("wheel_cl")), 610.0f);
+		Loads.Add(FName(TEXT("wheel_cr")), 590.0f);
+		Loads.Add(FName(TEXT("wheel_rl")), 330.0f);
+		R.Log->WheelLoadN = Loads;
+		TestTrue(TEXT("measured with the loads known"), Plant->MeasureLegs(Legs));
+		const double Expected[6] = { 0.0, 140.0, 610.0, 590.0, 330.0, 0.0 };
+		for (int32 Index = 0; Index < 6 && Index < Legs.Num(); ++Index)
+		{
+			TestEqual(*FString::Printf(TEXT("leg %d: the load its own wheel bears"), Index), Legs[Index].LoadN, Expected[Index], 1.0e-6);
+		}
+		// What the GROUND carries of it: a wheel pressed against a kerb's face bears on no ground; one on a ramp, the
+		// upward part of its force.
+		const double Ramp = FMath::DegreesToRadians(12.0);
+		R.Log->WheelNormal.Add(FName(TEXT("wheel_cl")), FVector(-1.0, 0.0, 0.0));
+		R.Log->WheelNormal.Add(FName(TEXT("wheel_cr")), FVector(-FMath::Sin(Ramp), 0.0, FMath::Cos(Ramp)));
+		TestTrue(TEXT("measured with the surfaces known"), Plant->MeasureLegs(Legs));
+		if (Legs.Num() >= 4)
+		{
+			TestEqual(TEXT("leg 2: against a kerb's face, no ground load"), Legs[2].LoadN, 0.0, 1.0e-6);
+			TestEqual(TEXT("leg 3: on a 12 deg ramp, the upward part"), Legs[3].LoadN, 590.0 * FMath::Cos(Ramp), 1.0e-3);
+			TestEqual(TEXT("leg 1: no surface said, all of it"), Legs[1].LoadN, 140.0, 1.0e-6);
+		}
+		R.Log->WheelNormal.Reset();
+		R.Log->WheelLoadN.Reset();
+		TestTrue(TEXT("measured again"), Plant->MeasureLegs(Legs));
+		TestTrue(TEXT("... and not known again once the backend cannot say"), Legs[1].LoadN < 0.0);
+	}
 
 	// A joint short of its command: the measured height moves, the baseline height does not.
 	R.Log->Joints.Add(CrankFL, 0.1f);
@@ -2962,6 +3020,17 @@ struct FRammsCurbControllerTestAccess
 		Curb.bHandBackPending = false;
 	}
 	static void	  Finish(URammsCurbNegotiationController& Curb, ERammsCurbPhase EndPhase, const TCHAR* Why) { Curb.Finish(EndPhase, Why); }
+	/** As a per-axle crossing stands once its first axle has gone up for the curb (CrossingBegun). */
+	static void BeginAcross(URammsCurbNegotiationController& Curb)
+	{
+		BeginAsCrossing(Curb, NAME_None);
+		Curb.bPerWheelCrossing = false;
+		Curb.Steps.SetNum(1);
+		Curb.Steps[0].Phase = ERammsCurbPhase::Lift;
+		Curb.StepIndex = 0;
+	}
+	static FString AstrideWords(const URammsCurbNegotiationController& Curb) { return Curb.AstrideWords(); }
+	static void	   SetPhase(URammsCurbNegotiationController& Curb, ERammsCurbPhase Phase) { Curb.Phase = Phase; }
 	static void	  CancelByRider(URammsCurbNegotiationController& Curb) { Curb.CancelByRider(TEXT("the test's rider let the stick go")); }
 	static void	  HandLegsBackFor(URammsCurbNegotiationController& Curb, FName Next) { Curb.HandLegsBackFor(Next); }
 	static bool	  ResolveSeat(URammsCurbNegotiationController& Curb, FString& OutWhy) { return Curb.ResolveSeat(OutWhy); }
@@ -2982,6 +3051,20 @@ struct FRammsCurbControllerTestAccess
 		Curb.MeasuredPitchDeg = 0.0f;
 		Curb.MeasuredRollDeg = 0.0f;
 	}
+	/** The legs as a tick's measurement leaves them with every wheel on the ground, for the wheels' command alone
+	 *  (CommandWheels): in the per-wheel gait (bPerWheel) or one of the older per-axle crossings. */
+	static void StandForWheelCommands(URammsCurbNegotiationController& Curb, bool bPerWheel)
+	{
+		Curb.LegState.SetNum(Curb.Legs.Num());
+		for (URammsCurbNegotiationController::FLegState& State : Curb.LegState)
+		{
+			State.bHasWorld = true;
+			State.WheelBottom = 0.0f;
+		}
+		Curb.bPerWheelCrossing = bPerWheel;
+	}
+	static void	 CommandWheels(URammsCurbNegotiationController& Curb, float SpeedCmS, float YawRate) { Curb.CommandWheels(SpeedCmS, YawRate); }
+	static int32 WheelsFollowingLegs(const URammsCurbNegotiationController& Curb) { return Curb.WheelsFollowingLegs; }
 };
 
 namespace RammsLevelAssistTests
@@ -4618,6 +4701,337 @@ bool FRammsLevelAssistJoggedLinkageCarriedStayCarried::RunTest(const FString& Pa
 	for (int32 Leg = 0; Leg < 6; ++Leg)
 	{
 		TestTrue(*FString::Printf(TEXT("leg %d: no offset left once the jog is taken back (%.3f cm)"), Leg, R.LegDz(Leg)), FMath::Abs(R.LegDz(Leg)) <= 0.15);
+	}
+	return true;
+}
+
+// ---- the robot's stops (RammsRobotStop.h): the level assist and the drive mode selector in one ----
+
+// Catches: a level assist that says nothing of the stop it is held by; one that comes back from a power loss
+// switched on by whoever had it on (its switch is as authored after one, and nothing of its plane is kept); one
+// that does not level again on the ground it finds after a reset.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopLevelAssist, "Ramms.Stop.Level.HoldsInAStopAndStartsColdAfterAPowerLoss", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopLevelAssist::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelAssistTests;
+	using EState = RammsLevel::EState;
+	FLevelRig R(/*bWithCurb=*/true, /*bWithLevel=*/true, /*bStartOn=*/false);
+	if (!TestTrue(TEXT("the made-up robot with a level assist"), R.IsReady() && R.Level != nullptr && R.Level->HasBegunPlay()))
+	{
+		return false;
+	}
+	R.Log->SimTime = 100.0;
+	R.GroundDeg = FVector2D(3.0, -2.0);
+	R.PoseChassis(R.GroundDeg);
+	R.Level->SetAssistEnabled(true);
+	const auto Run = [&R](int32 Frames) {
+		for (int32 Index = 0; Index < Frames; ++Index)
+		{
+			FrameOnClock(R, nullptr);
+		}
+	};
+	Run(240);
+	if (!TestTrue(TEXT("levelled on the slope"), R.State() == EState::Active && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.1))
+	{
+		return false;
+	}
+
+	// The emergency stop: the plane it had stays in the legs, whatever the ground does under it, and it says why.
+	R.Base->TriggerEmergencyStop();
+	Run(2);
+	const FVector2D Held = R.CorrectionDeg();
+	const int32		Before = R.LegPushes();
+	R.GroundDeg = FVector2D(-1.0, 2.0);
+	Run(60);
+	ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
+	TestTrue(TEXT("stopped: the plane it had is still in the legs"), (R.CorrectionDeg() - Held).Size() <= 1.0e-6 && (Held - FVector2D(3.0, -2.0)).Size() <= 0.1);
+	TestEqual(TEXT("stopped: no leg motor is told anything"), R.LegPushes(), Before);
+	TestTrue(TEXT("stopped: it says it is holding for the emergency stop"), R.Level->GetStatusLine(Severity).Contains(TEXT("emergency stop")) && Severity == ERammsControlTextSeverity::Attention);
+	FString Why;
+	bool	bReset = false;
+	for (int32 Index = 0; Index < 120 && !bReset; ++Index)
+	{
+		Run(1);
+		bReset = R.Base->ResetEmergencyStop(Why);
+	}
+	if (!TestTrue(*FString::Printf(TEXT("the stop is reset (%s)"), *Why), bReset))
+	{
+		return false;
+	}
+	TestTrue(TEXT("reset: still switched on"), R.Level->IsAssistEnabled());
+	Run(300);
+	TestTrue(*FString::Printf(TEXT("reset: level on the ground it then finds (%.3f deg off)"), (R.GroundDeg - R.CorrectionDeg()).Size()),
+		R.State() == EState::Active && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.1);
+	TestFalse(TEXT("reset: it no longer speaks of a stop"), R.Level->GetStatusLine(Severity).Contains(TEXT("stop")));
+
+	// A power loss: it says so; with the power back its switch is as authored (off) and nothing of the plane is on
+	// the legs' commands (they stand where their brakes held them).
+	R.Base->SimulatePowerLoss();
+	Run(30);
+	TestTrue(TEXT("no power: it says so"), R.Level->GetStatusLine(Severity).Contains(TEXT("no power")));
+	FString Note;
+	R.Base->RestorePower(Note);
+	for (int32 Index = 0; Index < 120 && R.Base->IsStopActive(); ++Index)
+	{
+		Run(1);
+	}
+	if (!TestFalse(TEXT("the power is back"), R.Base->IsStopActive()))
+	{
+		return false;
+	}
+	Run(30);
+	TestFalse(TEXT("power back: the switch is as authored, off, though it was on when the power went"), R.Level->IsAssistEnabled());
+	TestTrue(TEXT("power back: not levelling"), R.State() != EState::Active && !R.Level->IsLevelling());
+	return true;
+}
+
+// Catches: a mode switch that runs on beneath a stop (its ramp's clock going while no motor may be told, so that
+// it ends without its stance taken, or takes it in one step with the reset); a drive mode selected in a stop; a
+// stance taken up again by itself when the stop is left; one taken at its ordinary pace after one.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopSelectorFrozenSwitch, "Ramms.Stop.Selector.ASwitchStoppedWaitsToBeAskedAgain", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopSelectorFrozenSwitch::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelAssistTests;
+	// (The made-up backend has no wheel brakes, and the stop says so of each wheel.)
+	AddExpectedError(TEXT("the stop cannot brake wheel motor"), EAutomationExpectedErrorFlags::Contains, 0);
+	const float Dt = 1.0f / 30.0f;
+	FLevelRig	R(/*bWithCurb=*/true, /*bWithLevel=*/true, /*bStartOn=*/false, /*bWithSeat=*/true);
+	if (!TestTrue(TEXT("the made-up robot"), R.IsReady() && R.Level != nullptr && R.Level->HasBegunPlay()))
+	{
+		return false;
+	}
+	R.Log->SimTime = 100.0;
+	R.StandSeat(0.0f, 0.0f, 0.0f);
+	const FRammsDriveStance			Stance = MotorStance(R);
+	URammsHolonomicDriveController* Holonomic = NewObject<URammsHolonomicDriveController>(R.Actor, TEXT("Holonomic"));
+	IRammsDriveMode*				HolonomicMode = Holonomic;
+	URammsDriveModeSelector*		Selector = NewObject<URammsDriveModeSelector>(R.Actor, TEXT("Selector"));
+	FRig::BeginPlayOf(*Selector);
+	Holonomic->LiftedStance = Stance;
+	const FName			HolonomicId = HolonomicMode->GetDriveModeId();
+	const TArray<FName> Cranks = { CrankFL, CrankFR, CrankRL, CrankRR };
+	TMap<FName, float>	Wanted;
+	for (const FName& Crank : Cranks)
+	{
+		Wanted.Add(Crank, R.Baseline(Crank));
+		R.Base->SetMotorCommand(Crank, R.Baseline(Crank) + 0.05f);
+	}
+	R.Tick();
+	const auto Run = [&R, Selector, Dt](int32 Frames) {
+		for (int32 Index = 0; Index < Frames; ++Index)
+		{
+			FrameOnClock(R, Selector, Dt);
+		}
+	};
+	const auto Told = [&R, &Cranks]() {
+		TArray<float> Out;
+		for (const FName& Crank : Cranks)
+		{
+			Out.Add(R.Baseline(Crank));
+		}
+		return Out;
+	};
+	const auto Same = [](const TArray<float>& A, const TArray<float>& B) {
+		for (int32 Index = 0; Index < A.Num(); ++Index)
+		{
+			if (!FMath::IsNearlyEqual(A[Index], B[Index], 1.0e-6f))
+			{
+				return false;
+			}
+		}
+		return A.Num() == B.Num();
+	};
+	const auto OffStance = [&R, &Cranks, &Wanted]() {
+		float Most = 0.0f;
+		for (const FName& Crank : Cranks)
+		{
+			Most = FMath::Max(Most, FMath::Abs(R.Baseline(Crank) - Wanted[Crank]));
+		}
+		return Most;
+	};
+	if (!TestTrue(TEXT("the drive mode is selected: its stance is on its way in"), Selector->SetActiveMode(HolonomicId)))
+	{
+		return false;
+	}
+	Run(6);
+	if (!TestTrue(*FString::Printf(TEXT("part of the way in (%.4f off its stance)"), OffStance()), Selector->IsSwitchingMode() && OffStance() > 0.005f && OffStance() < 0.05f))
+	{
+		return false;
+	}
+
+	// Stopped in the switch: frozen where it is, for as long as the stop lasts, and no mode may be selected.
+	R.Base->TriggerEmergencyStop();
+	Run(2);
+	const TArray<float> Frozen = Told();
+	Run(90); // (three seconds: the switch would have ended in one)
+	TestTrue(TEXT("stopped: the switch is frozen, not run out"), Selector->IsSwitchingMode());
+	TestTrue(*FString::Printf(TEXT("stopped: every crank is told what it was (%.4f off its stance)"), OffStance()), Same(Told(), Frozen) && OffStance() > 0.005f);
+	TestFalse(TEXT("stopped: a drive mode asked for is refused"), Selector->SetActiveMode(HolonomicId));
+	FString Why;
+	bool	bReset = false;
+	for (int32 Index = 0; Index < 120 && !bReset; ++Index)
+	{
+		Run(1);
+		bReset = R.Base->ResetEmergencyStop(Why);
+	}
+	if (!TestTrue(*FString::Printf(TEXT("the stop is reset (%s)"), *Why), bReset))
+	{
+		return false;
+	}
+
+	// Reset: nothing moves until a drive mode is asked for.
+	Run(90);
+	TestTrue(TEXT("reset: the stance waits to be asked for"), Selector->IsStancePending());
+	ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
+	TestTrue(TEXT("reset: the robot says what it waits for"), R.Base->GetStopStatus(Severity).Contains(TEXT("Select a drive mode")) && Severity == ERammsControlTextSeverity::Attention);
+	TestTrue(*FString::Printf(TEXT("reset: every crank is still told what it was (%.4f off its stance)"), OffStance()), Same(Told(), Frozen));
+
+	// Asked for: taken from where the joints are, no faster than the selector's pace after a stop.
+	if (!TestTrue(TEXT("the drive mode is selected again"), Selector->SetActiveMode(HolonomicId)))
+	{
+		return false;
+	}
+	TestFalse(TEXT("selected: no longer waiting"), Selector->IsStancePending() || R.Base->GetStopStatus(Severity).Contains(TEXT("Select a drive mode")));
+	int32 Frames = 0;
+	float LargestStep = 0.0f;
+	while (Selector->IsSwitchingMode() && Frames < 900)
+	{
+		const TArray<float> Last = Told();
+		Run(1);
+		++Frames;
+		const TArray<float> Now = Told();
+		for (int32 Index = 0; Index < Now.Num(); ++Index)
+		{
+			LargestStep = FMath::Max(LargestStep, FMath::Abs(Now[Index] - Last[Index]));
+		}
+	}
+	TestTrue(*FString::Printf(TEXT("selected: the stance is in (%.5f off) after %.2f s, no faster than %.1f s"), OffStance(), Frames * Dt, Selector->StanceRampSecondsAfterStop),
+		OffStance() <= 1.0e-4f && Frames * Dt >= 0.9f * Selector->StanceRampSecondsAfterStop && Frames < 900);
+	TestTrue(*FString::Printf(TEXT("selected: no crank is stepped (%.5f at most in a frame)"), LargestStep), LargestStep <= 0.05f / (0.5f * Selector->StanceRampSecondsAfterStop / Dt));
+	return true;
+}
+
+// Catches, in the curb controller's own wheel command (URammsCurbNegotiationController::CommandWheels) over a backend
+// that runs the speed loops and says it can follow a wheel's leg: the asking dropped (the wheels then get neither the
+// follow nor the leg's part a tick late), the wrong rolling radius handed down, a wheel followed in one of the older
+// per-axle crossings (which the follow was never measured on), with the switch off, or on a backend that cannot.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbCommandWheelsFollow, "Ramms.Curb.WheelFollow.TheControllerAsksItOfTheWheelsItDrives", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsCurbCommandWheelsFollow::RunTest(const FString& Parameters)
+{
+	using namespace RammsCommandOffsetTests;
+	const FName WheelA(TEXT("follow_wheel_a")), WheelB(TEXT("follow_wheel_b"));
+	const float RadiusCm = 9.0f;
+	const float SpeedCmS = 18.0f;
+	const auto	Run = [&](bool bPerWheel, bool bCanFollow, int32 Switch, FBackendLog::FLoop& OutA, FBackendLog::FLoop& OutB, int32& OutFollowing) -> bool {
+		 TArray<FRammsMotorSpec> Specs;
+		 for (const FName Id : { WheelA, WheelB })
+		 {
+			 FRammsMotorSpec Spec = MotorRow(*Id.ToString(), ERammsActuatorType::Torque, FVector2D(-40.0, 40.0));
+			 Specs.Add(Spec);
+		 }
+		 FRig Rig(Specs);
+		 if (!Rig.IsReady())
+		 {
+			 return false;
+		 }
+		 Rig.Log->bSpeedLoops = true;
+		 Rig.Log->bCanFollowLegs = bCanFollow;
+		 URammsCurbNegotiationController* Curb = NewObject<URammsCurbNegotiationController>(Rig.Actor, TEXT("Curb"));
+		 int32							  Index = 0;
+		 for (const FName Id : { WheelA, WheelB })
+		 {
+			 FRammsCurbLeg Leg;
+			 Leg.Name = Id;
+			 Leg.Axle = ERammsCurbAxle::Center;
+			 Leg.Wheel.MotorId = Id;
+			 Leg.Wheel.Position = FVector2D(0.0, Index++ == 0 ? -25.0 : 25.0);
+			 Leg.Drive = ERammsCurbWheelDrive::Main;
+			 Leg.WheelRadiusCm = RadiusCm;
+			 Curb->Legs.Add(Leg);
+		 }
+		 FRammsCurbControllerTestAccess::StandForWheelCommands(*Curb, bPerWheel);
+		 IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(TEXT("ramms.Curb.WheelFollow"));
+		 const int32	   Was = Var ? Var->GetInt() : 1;
+		 if (Var)
+		 {
+			 Var->Set(Switch, ECVF_SetByCode);
+		 }
+		 FRammsCurbControllerTestAccess::CommandWheels(*Curb, SpeedCmS, 0.0f);
+		 Rig.Tick(1.0f / 30.0f);
+		 const bool bSet = !Var || Var->GetInt() == Switch;
+		 if (Var)
+		 {
+			 Var->Set(Was, ECVF_SetByCode);
+		 }
+		 OutA = Rig.Log->Loops.FindRef(WheelA);
+		 OutB = Rig.Log->Loops.FindRef(WheelB);
+		 OutFollowing = FRammsCurbControllerTestAccess::WheelsFollowingLegs(*Curb);
+		 return bSet;
+	};
+	FBackendLog::FLoop A, B;
+	int32			   Following = -1;
+	if (!TestTrue(TEXT("the rig came up and the switch is set by code (run in a fresh editor: a console set outranks the test's)"), Run(true, true, 1, A, B, Following)))
+	{
+		return false;
+	}
+	TestTrue(*FString::Printf(TEXT("the per-wheel gait, a backend that can: both wheels' loops are asked to follow their legs (%d, %d; the controller counts %d)"), A.bFollowLeg, B.bFollowLeg, Following),
+		A.Times > 0 && B.Times > 0 && A.bFollowLeg && B.bFollowLeg && Following == 2);
+	TestTrue(*FString::Printf(TEXT("...with each wheel's own rolling radius (%.1f and %.1f cm)"), A.RollRadiusCm, B.RollRadiusCm), A.RollRadiusCm == RadiusCm && B.RollRadiusCm == RadiusCm);
+	TestTrue(*FString::Printf(TEXT("...and the speed the wheel is to roll the chassis at, nothing more (%.3f rad/s)"), A.Target), FMath::IsNearlyEqual(A.Target, SpeedCmS / RadiusCm, 1.0e-4f) && FMath::IsNearlyEqual(B.Target, SpeedCmS / RadiusCm, 1.0e-4f));
+	Run(false, true, 1, A, B, Following);
+	TestTrue(*FString::Printf(TEXT("an older per-axle crossing: the wheels are driven and none is followed (%d, %d; counted %d)"), A.bFollowLeg, B.bFollowLeg, Following),
+		A.Times > 0 && B.Times > 0 && !A.bFollowLeg && !B.bFollowLeg && Following == 0);
+	Run(true, true, 0, A, B, Following);
+	TestTrue(TEXT("the switch off: none is followed"), A.Times > 0 && !A.bFollowLeg && !B.bFollowLeg && Following == 0);
+	Run(true, false, 1, A, B, Following);
+	TestTrue(TEXT("a backend that cannot follow a leg: none is asked"), A.Times > 0 && !A.bFollowLeg && !B.bFollowLeg && Following == 0);
+	return true;
+}
+
+// Catches: Gen2's "Stopped astride the curb" kept after the robot is no longer astride it: back at its start after a
+// simulation reset (the stop a person set stays through one, and the robot may start within half a metre of the old
+// spot), or a crossing finished since; and astride words that tell the rider sim.reset undoes the stop.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopGen2AstrideForgotten, "Ramms.Stop.Curb.StoppedAstrideIsForgottenOnceNotSo", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopGen2AstrideForgotten::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelAssistTests;
+	for (const bool bByReset : { true, false })
+	{
+		FLevelRig R(/*bWithCurb=*/true, /*bWithLevel=*/false);
+		if (!TestTrue(TEXT("the made-up robot of the lift-drive kind"), R.IsReady() && R.Curb != nullptr))
+		{
+			return false;
+		}
+		// Where the chassis is: its front cranks ahead of its rear ones.
+		for (const FName& Crank : { CrankFL, CrankFR })
+		{
+			R.Log->Transforms.Add(Crank, FTransform(FVector(40.0, Crank == CrankFL ? -20.0 : 20.0, 20.0)));
+		}
+		for (const FName& Crank : { CrankRL, CrankRR })
+		{
+			R.Log->Transforms.Add(Crank, FTransform(FVector(-40.0, Crank == CrankRL ? -20.0 : 20.0, 20.0)));
+		}
+		R.Log->SimTime = 100.0;
+		FRammsCurbControllerTestAccess::BeginAcross(*R.Curb);
+		static_cast<IRammsStopParticipant*>(R.Curb)->OnRobotStopped(ERammsStopCause::EmergencyStop);
+		const FString Words = FRammsCurbControllerTestAccess::AstrideWords(*R.Curb);
+		if (!TestTrue(*FString::Printf(TEXT("stopped with an axle across: astride, said (%s)"), *Words), Words.Contains(TEXT("Stopped astride the curb"))))
+		{
+			return false;
+		}
+		TestTrue(*FString::Printf(TEXT("...the words say a reset in the simulator keeps a stop set at the robot's own controls (%s)"), *Words),
+			Words.Contains(TEXT("still stopped where the stop was set at the robot's own controls")));
+		if (bByReset)
+		{
+			R.Log->SimTime = 0.5; // reset: back at its start, here within half a metre of where it stood
+			TestTrue(*FString::Printf(TEXT("after a simulation reset: not said (%s)"), *FRammsCurbControllerTestAccess::AstrideWords(*R.Curb)),
+				FRammsCurbControllerTestAccess::AstrideWords(*R.Curb).IsEmpty());
+		}
+		else
+		{
+			FRammsCurbControllerTestAccess::SetPhase(*R.Curb, ERammsCurbPhase::Done);
+			TestTrue(TEXT("a crossing done since: not said"), FRammsCurbControllerTestAccess::AstrideWords(*R.Curb).IsEmpty());
+		}
 	}
 	return true;
 }

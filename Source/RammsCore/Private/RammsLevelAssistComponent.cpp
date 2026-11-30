@@ -39,6 +39,10 @@ namespace
 		TEXT("Level assist, three-point rule: from this speed (cm/s) no roll is carried."));
 	TAutoConsoleVariable<int32> CVarLevelEarlyCap(TEXT("Ramms.Level.EarlyCap"), 1,
 		TEXT("Level assist: 1 = the speed cap slows at the first sign of a grade break (the ground's reading before the terrain estimate's filter), held through the break. 0 = only the filtered turn, as before."));
+	TAutoConsoleVariable<int32> CVarLevelClear(TEXT("Ramms.Level.Clear"), 15,
+		TEXT("Level assist, keeping a wheel the stance carries off the ground (RammsLevel::FClearTuning; a sum of bits, each for measuring the law without it): 1 = the legs' pace counted on what each leg is really asked to move (off: a carried wheel on its retract stop holds the ride height to a crawl, as it did), 2 = its clearance counted from where the standing legs' joints sag to, 4 = less by the part of a break where the grade steepens that is still ahead of the standing legs, 8 = a carried wheel that bears is given its clearance back, and the drive slowed. 15 = all (the default), 0 = none."));
+	TAutoConsoleVariable<int32> CVarLevelTrace(TEXT("Ramms.Level.Trace"), 0,
+		TEXT("Level assist: 1 = log, every step that takes time, the legs as the law is given them and what it answers (one line; for a run's log). 0 = nothing."));
 } // namespace
 
 namespace RammsLevel
@@ -127,6 +131,9 @@ namespace RammsLevel
 		 *  YieldTo (YieldSeatTo): the take-over is then past undoing exactly. */
 		bool bSeatYielded = false;
 
+		/** The robot's emergency stop is being latched: the one step that freezes the law (its attitude taken as
+		 *  not read, so that it holds what it has). */
+		bool bStopFreeze = false;
 		/** The physics clock at the last tick, and time as the ticks have
 		 *  counted it (for an attitude reading that does not say when it was
 		 *  taken). */
@@ -389,6 +396,13 @@ void URammsLevelAssistComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	{
 		return;
 	}
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		// The robot is stopped (its emergency stop, a power loss): the law is not stepped. Its first step after
+		// takes the frame's time, not the stop's.
+		R.LastSimTime = -1.0;
+		return;
+	}
 	// A hand-back's figures are for the mode switch made in the same call.
 	R.HandBackLeftDeg.Reset();
 	if (ThisTickFunction && !R.bGroupSaid)
@@ -461,7 +475,7 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 	// A step in the middle of a frame (a yield, a hand-back) takes no time.
 	double	  Dt = ClockDt;
 	FAttitude Attitude;
-	In.bAttitudeValid = R.Attitude && R.Attitude->Read(Attitude);
+	In.bAttitudeValid = !R.bStopFreeze && R.Attitude && R.Attitude->Read(Attitude);
 	R.TickSeconds += ClockDt;
 	if (In.bAttitudeValid)
 	{
@@ -494,6 +508,9 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 	}
 	In.SpeedCmS = R.Motion.GetSpeedCmS();
 	In.YawRateDegPerSec = R.Motion.GetYawRateDegPerSec();
+	// (Which way it is going over the ground: for what lies ahead of the legs it stands on.)
+	In.ForwardCmS = R.Motion.GetForwardCmS();
+	In.bForwardKnown = R.Motion.HasForward();
 	In.bColdReset = R.bColdReset;
 	R.bColdReset = false;
 
@@ -686,8 +703,32 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 		Carry.ThreePointFullCmS = FMath::Max(0.0f, CVarLevelThreePointFullCmS.GetValueOnGameThread());
 		Carry.ThreePointNoneCmS = FMath::Max(static_cast<float>(Carry.ThreePointFullCmS), CVarLevelThreePointNoneCmS.GetValueOnGameThread());
 		R.Law.SpeedScale.Cap.EarlyHeldSpans = CVarLevelEarlyCap.GetValueOnGameThread() != 0 ? CapDefaults.EarlyHeldSpans : 0.0;
+		const int32	  ClearBits = CVarLevelClear.GetValueOnGameThread();
+		FClearTuning& Clear = R.Law.Clear.Tuning;
+		Clear.bRealMoves = (ClearBits & 1) != 0;
+		Clear.bSag = (ClearBits & 2) != 0;
+		Clear.bAhead = (ClearBits & 4) != 0;
+		Clear.bBearing = (ClearBits & 8) != 0;
 	}
 	const FOutputs Out = FLaw::Step(In, Dt, R.LawTuning, R.Law);
+	if (Dt > 0.0 && CVarLevelTrace.GetValueOnGameThread() != 0)
+	{
+		// The legs as the law's allocation saw them (who stands, each one's clearance).
+		FPlantLegs Seen = R.Legs;
+		SupportMask(Seen, R.Law.Support, R.LawTuning);
+		FString LegText;
+		for (int32 Index = 0; Index < Seen.Num(); ++Index)
+		{
+			const FLegReach& Leg = Seen[Index];
+			LegText += FString::Printf(TEXT(" [%d %s x%.1f b%.2f m%.2f lo%.2f hi%.2f cl%.2f g%.2f dz%.2f held%.2f n%.0f f%.2f]"), Index, Leg.bSupport ? TEXT("S") : TEXT("L"), Leg.XY.X, Leg.BaseZ, Leg.MeasuredZ,
+				Leg.MinZ - Leg.BaseZ, Leg.MaxZ - Leg.BaseZ, Leg.BaselineClearanceCm, Leg.StanceGroundZ, Out.Dz.IsValidIndex(Index) ? Out.Dz[Index] : 0.0,
+				R.Law.HeldCm.IsValidIndex(Index) ? R.Law.HeldCm[Index] : 0.0, Leg.LoadN, R.Law.Clear.GetFoundCm(Index));
+		}
+		UE_LOG(LogRammsLevel, Log, TEXT("[LevelTrace] t=%.3f dt=%.4f st=%d status=%d v=%.1f fwd=%.1f ask=%.1f A=(%.2f,%.2f) G=(%.2f,%.2f) W=(%.2f,%.2f) C=(%.2f,%.2f) ride=%.2f frac=%.3f reach=%.2f lim=%d leg=%d seat=%.2f scale=%.2f rate=%.2f ahead=%.2f turn=%.4f bears=%d%s"),
+			R.LastSimTime, Dt, static_cast<int32>(Out.State), static_cast<int32>(Out.Status), In.SpeedCmS, In.ForwardCmS, In.AskedSpeedCmS, Out.AttitudeDeg.X, Out.AttitudeDeg.Y, Out.GroundDeg.X, Out.GroundDeg.Y,
+			Out.WantedDeg.X, Out.WantedDeg.Y, Out.AppliedDeg.X, Out.AppliedDeg.Y, Out.RideCm, Out.Fraction, Out.ReachLeft, static_cast<int32>(Out.ReachLimit), Out.LimitingLeg, Out.SeatTrimDeg,
+			Out.SpeedScale, Out.RateUse, Out.AheadDeg, R.Law.Clear.GetTurnDegPerCm(), Out.bCarriedBears ? 1 : 0, *LegText);
+	}
 
 	// --- the motors' part of what the law answered ---
 	if (Out.bClaim && !R.bClaimed && !ClaimMotors())
@@ -1109,6 +1150,11 @@ FVector2D URammsLevelAssistComponent::GetPreferenceDeg() const
 FString URammsLevelAssistComponent::GetStatusLine(ERammsControlTextSeverity& OutSeverity) const
 {
 	const RammsLevel::FAssistRuntime& R = *Runtime;
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		OutSeverity = ERammsControlTextSeverity::Attention;
+		return StopBase->IsPowerLost() ? FString(TEXT("Off: no power")) : FString(TEXT("Holding: emergency stop"));
+	}
 	RammsLevel::FStatusFacts		  Facts;
 	Facts.Status = R.Last.Status;
 	Facts.OffReferenceDeg = RammsLevel::Inclination(R.Last.AttitudeDeg - R.LawTuning.LevelReferenceDeg);
@@ -1123,6 +1169,7 @@ FString URammsLevelAssistComponent::GetStatusLine(ERammsControlTextSeverity& Out
 	Facts.bModeNotLevelled = R.bModeNotLevelled;
 	Facts.bStanceChanging = R.bStanceChanging;
 	Facts.ReachLimit = R.Last.ReachLimit;
+	Facts.bWheelDown = R.Last.bCarriedBears;
 	return RammsLevel::StatusLine(Facts, OutSeverity);
 }
 
@@ -1253,4 +1300,64 @@ bool URammsLevelAssistComponent::ReadControlText(FName Id, FText& OutText) const
 	ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
 	OutText = FText::FromString(GetStatusLine(Severity));
 	return true;
+}
+
+// --- IRammsStopParticipant ----------------------------------------------------
+
+void URammsLevelAssistComponent::OnRobotStopped(ERammsStopCause Cause)
+{
+	RammsLevel::FAssistRuntime& R = *Runtime;
+	if (!R.Plant)
+	{
+		return;
+	}
+	if (Cause == ERammsStopCause::EmergencyStop)
+	{
+		// Frozen where it is: one step with the attitude taken as not read, on which the law holds what it has.
+		// Its offsets stay on the motors (the robot base holds each leg where it stands, the plane in it); with
+		// the reset the law takes the attitude it then finds as its start and walks on from there.
+		R.bStopFreeze = true;
+		StepLaw(0.0, false, false);
+		R.bStopFreeze = false;
+		return;
+	}
+	// No power: the base has dropped the offset layer and every command with it. The legs stand where their
+	// brakes hold them; nothing of the law, a taker, or what was folded for one outlives it.
+	R.Law.Reset();
+	R.Last = RammsLevel::FOutputs();
+	if (R.bClaimed)
+	{
+		RemoveTickPrerequisites();
+		R.bClaimed = false;
+	}
+	R.SlowedModes.Reset();
+	R.Taker.Reset();
+	R.bTakerSeenActive = false;
+	R.TakerTicks = 0;
+	R.TakerNested = 0;
+	R.PreYieldLaw.Reset();
+	R.PreYieldLast.Reset();
+	R.PreYieldAttitudeDeg.Reset();
+	R.bFoldedMotors = false;
+	R.bSeatYielded = false;
+	R.HandBackLeftDeg.Reset();
+	R.Plant->ForgetFold();
+	R.Motion.Reset();
+	R.bColdReset = true;
+	R.LastSimTime = -1.0;
+}
+
+void URammsLevelAssistComponent::OnRobotPowerRestored()
+{
+	// As at BeginPlay: the switch as authored, no preference; the law starts cold on its next step.
+	RammsLevel::FAssistRuntime& R = *Runtime;
+	R.bSwitch = bEnabledAtStart;
+	R.PreferenceDeg = FVector2D::ZeroVector;
+	R.bColdReset = true;
+	R.LastSimTime = -1.0;
+}
+
+void URammsLevelAssistComponent::OnRobotStopCleared()
+{
+	Runtime->LastSimTime = -1.0;
 }

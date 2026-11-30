@@ -5,7 +5,17 @@
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
 #include "RammsMotorSpec.h"
+#include "RammsActuationBackend.h"
+#include "RammsControlTypes.h"
+#include "RammsRobotStop.h"
+#include "Templates/PimplPtr.h"
 #include "RammsRobotBaseComponent.generated.h"
+
+namespace RammsStop
+{
+	struct FBaseState;
+	struct FLeaveConditions;
+} // namespace RammsStop
 
 class USkeletalMeshComponent;
 
@@ -143,6 +153,36 @@ public:
 	 *  ReleaseMotor or command zero to stop the motor itself. */
 	UFUNCTION(BlueprintCallable, Category = "Robot|Motors")
 	void ClearMotorVelocityCommand(FName MotorId);
+
+	/**
+	 * A torque (N*m, the robot's sense) added to the output of the speed loop
+	 * SetMotorVelocityCommand runs on a Torque motor, until the motor's next
+	 * velocity command (which clears it: a caller that feeds forward gives it
+	 * after each command): what the caller knows the wheel needs at the speed
+	 * asked -- its share of a slope's pull -- so that the loop's integral does
+	 * not have to find it. Nothing on a motor not under a velocity command.
+	 * (Plain C++.)
+	 */
+	void SetMotorVelocityFeedForward(FName MotorId, float TorqueNm);
+
+	/**
+	 * Whether the speed loop SetMotorVelocityCommand runs on this motor can
+	 * follow the motor's leg itself (IRammsActuationBackend::CanFollowLeg): a
+	 * wheel on a leg that moves under the robot. Asked before a command is
+	 * worked out, since what is commanded differs. (Plain C++.)
+	 */
+	bool CanFollowMotorLeg(FName MotorId) const;
+
+	/**
+	 * Have the speed loop SetMotorVelocityCommand runs on this motor follow
+	 * the motor's leg (FRammsVelocityServoExtras::bFollowLeg, RollRadiusCm the
+	 * wheel's rolling radius), until the motor's next velocity command, which
+	 * clears it: given after each command, as a torque fed forward is. The
+	 * command is then the speed the wheel is to roll the robot at, with
+	 * nothing in it for the leg's own motion. Only where CanFollowMotorLeg
+	 * says so; nothing on a motor not under a velocity command. (Plain C++.)
+	 */
+	void SetMotorVelocityLegFollow(FName MotorId, float RollRadiusCm);
 
 	/** The speed this motor is being driven at, if it is. */
 	UFUNCTION(BlueprintPure, Category = "Robot|Motors")
@@ -309,6 +349,36 @@ public:
 	 *  a reading. */
 	bool GetMotorEffort(FName MotorId, double WindowSeconds, FRammsMotorEffort& Out) const;
 
+	/**
+	 * Drive a Torque motor at a speed with the caller's own loop
+	 * (IRammsActuationBackend::SetVelocityServo), everything in the robot's
+	 * sense: RadiansPerSecond the target, Gains the loop's, [MinNm, MaxNm] its
+	 * output's range (none when MinNm >= MaxNm), Extras the target's own rate
+	 * of change, a torque fed forward and, if asked, the integral to begin
+	 * with. Given every tick, as SetMotorVelocityCommand's loop is by the
+	 * base. True when the backend runs it at the physics rate; false when it
+	 * cannot (nothing is then driven: the caller closes its loop itself and
+	 * commands the torque). A direct SetMotorCommand, a velocity command or a
+	 * release on the motor ends it.
+	 */
+	bool SetMotorVelocityServo(FName MotorId, float RadiansPerSecond, const FRammsVelocityGains& Gains, float MinNm, float MaxNm,
+		const FRammsVelocityServoExtras& Extras);
+
+	/** The integral (N*m, the robot's sense) of the speed loop the backend
+	 *  runs on this motor (SetMotorVelocityServo, SetMotorVelocityCommand).
+	 *  False: none. */
+	bool GetMotorVelocityServoIntegral(FName MotorId, float& OutNm) const;
+
+	/** The torque (N*m, the robot's sense) the motor's engaged brake holds now
+	 *  (IRammsActuationBackend::GetMotorBrakeLoad). False: not braked, or the
+	 *  backend cannot say. */
+	bool GetMotorBrakeLoad(FName MotorId, float& OutNm) const;
+
+	/** What the robot stands on and where its mass is
+	 *  (IRammsActuationBackend::GetGroundSupport). False: the backend cannot
+	 *  say. */
+	bool GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const;
+
 	/** True if the registry contains a motor with this Id. */
 	UFUNCTION(BlueprintPure, Category = "Robot|Motors")
 	bool HasMotor(FName MotorId) const;
@@ -377,7 +447,187 @@ public:
 	 *  IRammsActuationBackend::GetTransformTime. (Plain C++.) */
 	double GetTransformTime() const;
 
+	// ========== The emergency stop and a simulated power loss ==========
+	//
+	// Two latches (RammsRobotStop.h). While either is set this component
+	// refuses every motor write, keeps the motors in their stop condition
+	// (through IRammsActuationBackend::SetMotorStops where the backend has
+	// it, every physics step; with its own calls where not), and tells the
+	// robot's controllers (IRammsStopParticipant). Remote tools fire them
+	// through the control surface's Safety group (safety.estop, safety.reset,
+	// safety.power_loss, safety.power_restore; safety.state and safety.status
+	// to read); the console has Ramms.Stop.EStop / Reset / PowerLoss /
+	// PowerRestore for every robot in the world.
+
+	/** The stops' assumptions that are not a motor's own (those are on its registry row). Not Blueprint-writable:
+	 *  authored on the robot, not set from a remote property. */
+	UPROPERTY(EditAnywhere, Category = "Robot|Stop")
+	FRammsStopSettings StopSettings;
+
+	/** The emergency stop: latched at once, from any source, never refused. Fired again it does nothing. */
+	UFUNCTION(BlueprintCallable, Category = "Robot|Stop")
+	void TriggerEmergencyStop();
+
+	/** Reset the emergency stop. False, with the reason in OutRefusal (and on the status line), while there is no
+	 *  power, a motion input is off centre, or the robot has not come to rest; nothing changes then. True: reset
+	 *  (or there was none set). The wheels' brakes stay closed until the robot is driven. Asked as a script: an
+	 *  emergency stop set by a person at the robot's own controls is refused (reset it there; ResetEmergencyStopBy). */
+	UFUNCTION(BlueprintCallable, Category = "Robot|Stop")
+	bool ResetEmergencyStop(FString& OutRefusal);
+
+	/** A simulated power loss: no motor gives torque, every actuator's power-off brake closes, the controllers
+	 *  forget. Fired again it does nothing (but takes back a restore still pending). */
+	UFUNCTION(BlueprintCallable, Category = "Robot|Stop")
+	void SimulatePowerLoss();
+
+	/** Power back. Accepted (true) unless a person cut it at the robot's own controls (asked as a script: restore it
+	 *  there; RestorePowerBy); it completes by itself on the first tick the motion inputs have been at centre and the
+	 *  robot is at rest (OutNote says what it waits for). The controllers then start cold, as at spawn, and move
+	 *  nothing; with the emergency stop also set the robot stays in it. */
+	UFUNCTION(BlueprintCallable, Category = "Robot|Stop")
+	bool RestorePower(FString& OutNote);
+
+	UFUNCTION(BlueprintPure, Category = "Robot|Stop")
+	ERammsStopState GetStopState() const;
+
+	/** Either latch is set: nothing may be commanded. */
+	UFUNCTION(BlueprintPure, Category = "Robot|Stop")
+	bool IsStopActive() const;
+
+	UFUNCTION(BlueprintPure, Category = "Robot|Stop")
+	bool IsEmergencyStopped() const;
+
+	UFUNCTION(BlueprintPure, Category = "Robot|Stop")
+	bool IsPowerLost() const;
+
+	UFUNCTION(BlueprintPure, Category = "Robot|Stop")
+	bool IsPowerRestorePending() const;
+
+	/** The wheels' stop brakes are closed: under either latch, and after a reset or a restore until a wheel is
+	 *  first driven. False too where a stop could not brake a wheel whose row says it has a brake (the backend
+	 *  has none for it; the status names it). */
+	UFUNCTION(BlueprintPure, Category = "Robot|Stop")
+	bool AreStopBrakesClosed() const;
+
+	/** The stops' status line (what safety.status reads) and how much it needs the reader. */
+	UFUNCTION(BlueprintPure, Category = "Robot|Stop")
+	FString GetStopStatus(ERammsControlTextSeverity& OutSeverity) const;
+
+	DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FOnRammsStopStateChanged, URammsRobotBaseComponent*, Base, ERammsStopState, Now, ERammsStopState, Before);
+	/** Whenever GetStopState changes. */
+	UPROPERTY(BlueprintAssignable, Category = "Robot|Stop")
+	FOnRammsStopStateChanged OnStopStateChanged;
+
+	/** The robot base that governs Component: its own actor's, else the nearest up the actors that carry it, as a
+	 *  child actor or attached (a robot's articulation is an actor of its own). (Plain C++.) */
+	static URammsRobotBaseComponent* FindGoverningBase(const UActorComponent* Component);
+
+	/** Why a stop cannot be left now (empty: it can): what a reset is refused for and a pending restore waits
+	 *  for. bForReset: also that there is no power. (Plain C++.) */
+	FString WhyStopCannotBeLeft(bool bForReset) const;
+
+	/** A reset or a restore refused before it reached this component (the control surface's: asked by a source
+	 *  that may not undo this stop): why, for the status line. (Plain C++.) */
+	void NoteStopRefusal(const FString& Why);
+
+	// --- who may undo a stop --------------------------------------------------------------------
+	//
+	// A stop set by a person at the robot's own controls (keyboard, gamepad, touch) is undone only by a person
+	// there: a reset or a restore asked by anything else -- a Blueprint, a script, a remote tool, autonomy -- is
+	// refused and says why. TriggerEmergencyStop, ResetEmergencyStop, SimulatePowerLoss and RestorePower are asked
+	// as a script. The console's Ramms.Stop.Reset and Ramms.Stop.PowerRestore are a developer's override.
+
+	/** The emergency stop, set by Source (the control surface's safety.estop passes its caller's). (Plain C++.) */
+	void TriggerEmergencyStopBy(ERammsControlSource Source);
+	/** A simulated power loss, cut by Source. (Plain C++.) */
+	void SimulatePowerLossBy(ERammsControlSource Source);
+	/** ResetEmergencyStop asked by Source: refused also when a person set the stop at the robot's own controls and
+	 *  Source is not one. (Plain C++.) */
+	bool ResetEmergencyStopBy(ERammsControlSource Source, FString& OutRefusal);
+	/** RestorePower asked by Source: refused when a person cut the power at the robot's own controls and Source is not
+	 *  one. (Plain C++.) */
+	bool RestorePowerBy(ERammsControlSource Source, FString& OutNote);
+	/** The developer's override (the console): whoever set the stop, it waits only for what any reset or restore waits
+	 *  for. (Plain C++.) */
+	bool ResetEmergencyStopOverride(FString& OutRefusal);
+	bool RestorePowerOverride(FString& OutNote);
+	/** The latch is set, and was set by a person at the robot's own controls. (Plain C++.) */
+	bool IsEmergencyStopSetByPerson() const;
+	bool IsPowerLossSetByPerson() const;
+
+	// --- the quiet time, for an input that does not pass the control surface --------------------
+
+	/** The clock a stop's quiet time (FRammsStopSettings::ResetQuietSeconds) runs on for an input that does not pass the
+	 *  control surface: the simulation's (GetSimulationTime; the world's where there is none), or a test's. (Plain C++.) */
+	double GetStopClockSeconds() const;
+	/** A test's clock for the quiet time (null: the simulation's). (Plain C++.) */
+	void SetStopClockForTesting(TFunction<double()> Clock);
+	/** The frame count the quiet time also waits on: this component's own ticks (once a frame in play), or a test's. A
+	 *  controller notes it with its input's time. (Plain C++.) */
+	uint64 GetStopFrameCounter() const;
+	/** A test's frame count for the quiet time (null: this component's ticks). With a test's clock and no test's frame
+	 *  count, the frames are not counted. (Plain C++.) */
+	void SetStopFrameForTesting(TFunction<uint64()> Frame);
+	/** For a controller whose own input does not pass the control surface (IRammsStopParticipant::IsStopClearBlocked):
+	 *  the quiet time has not yet passed since that input was last off centre, at LastOffCentreSeconds on
+	 *  GetStopClockSeconds' clock and in frame LastOffCentreFrame (GetStopFrameCounter then): within ResetQuietSeconds
+	 *  of it, or within three frames of it (a frame slower than the quiet time is not a quiet time gone by), as the
+	 *  control surface judges its own inputs. (Plain C++.) */
+	bool IsWithinStopQuietTime(double LastOffCentreSeconds, uint64 LastOffCentreFrame) const;
+
 private:
+	/** The backend for a write by a controller: null while a stop is latched, so that a mutator added later is
+	 *  gated by construction. The stop's own code uses Backend_. */
+	IRammsActuationBackend* WriteBackend() const;
+
+	/** The stops' state (the latches, the rest watch, what was last sent to the backend). */
+	TPimplPtr<RammsStop::FBaseState> StopState;
+	/** The value last told to each motor (PushCommand), the robot's sense; none for a motor let go since
+	 *  (ReleaseMotor). Under a stop: what the stop holds it at. */
+	TMap<FName, float> LastPushed;
+	/** The wheel brakes controllers have engaged (SetMotorBrake): their own requests, apart from the stop's. */
+	TSet<FName> ControllerBrakes;
+
+	void ApplyEmergencyStop();
+	void ApplyPowerLoss();
+	/** The books for a position motor a stop holds at Held (the robot's sense): its command, its profile, its
+	 *  offset's plane. No motor is told. */
+	void BookHeldCommand(FName MotorId, const FRammsMotorSpec& Spec, float Held);
+	/** A backend without stops of its own: a wheel's brake closed for the stop, or said to be missing. */
+	void CloseFallbackStopBrake(const FRammsMotorSpec& Spec);
+	void LeaveStopWarm();
+	void LeaveStopCold();
+	/** The tick while a latch is set: the rest watch, the stop sent again, a pending restore. */
+	void StepStop();
+	void SampleRest();
+	/** The clock the rest and hold watches go by: the poses', else the simulation's, else the world's. */
+	double StopWatchClock() const;
+	/** A latch has just been set: the hold watch starts over (its first sample now), the wheels it bears on are noted.
+	 *  bLimitsInForce: the motors held within a torque limit (Standing) are judged for giving way. */
+	void BeginHoldWatch(bool bLimitsInForce = true);
+	/** One sample of the hold watch. */
+	void SampleHold(double Time);
+	/** After a stop, until the robot bears on the wheels it stopped on again: which of them bear nothing. */
+	void StepTipWatch(double Time);
+	/** What leaving a stop waits for, as it stands now. */
+	void FillLeaveConditions(RammsStop::FLeaveConditions& Out) const;
+	/** After a reset or restore the wheels' stop brakes stay closed until a wheel is driven: this lifts them. */
+	void LiftStopBrakes();
+	/** A wheel motor is being given motor torque: the lingering stop brakes go. */
+	void NoteWheelDriven(FName MotorId);
+	void NotifyStopState(ERammsStopState Before);
+	void SetStopNote(const FString& Note, bool bRefusal);
+	/** The robot's stop participants, in their order. */
+	void GatherStopParticipants(TArray<UObject*>& Out) const;
+	/** A simulation reset seen while a stop is latched or its brakes linger (the physics clock ran backwards). */
+	void ClearStopsForSimulationReset();
+	/** A simulation reset under a latch that stays (a person's, set at the robot's own controls; or every latch where
+	 *  FRammsStopSettings::bClearOnSimulationReset is off): the robot back at its start, still stopped, everything held
+	 *  where it now stands. A latch not kept goes as the reset clears it. */
+	void KeepStopThroughSimulationReset(bool bKeepEStop, bool bKeepPower);
+	/** A refusal on the status line goes once what it was refused for no longer holds. */
+	void StepRefusalNote();
+
 	/** Load MotorTable into Motors once (idempotent; safe from any accessor, so
 	 *  callers that arrive before BeginPlay still see the configured specs). */
 	void LoadMotorRegistry() const;
@@ -413,10 +663,17 @@ private:
 	{
 		float Target = 0.0f;   // rad/s, robot sense
 		float Integral = 0.0f; // N.m accumulated by the Ki term
+		/** SetMotorVelocityFeedForward: added to the loop's output (N*m, the robot's sense). */
+		float FeedForward = 0.0f;
+		/** SetMotorVelocityLegFollow: the loop follows the motor's leg, the wheel rolling on this radius (cm). */
+		bool  bFollowLeg = false;
+		float RollRadiusCm = 0.0f;
 	};
 
 	/** Motors under velocity command, by Id. */
 	TMap<FName, FVelocityDrive> VelocityDrives;
+	/** Motors a caller's own speed loop runs on in the backend (SetMotorVelocityServo). */
+	TSet<FName> VelocityServos;
 
 	/** Velocity-commanded motors that are position servos (warned once each). */
 	TSet<FName> WarnedVelocityOnPosition;

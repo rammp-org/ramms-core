@@ -9,6 +9,7 @@
 #include "JsonObjectConverter.h"
 #include "TimerManager.h"
 #include "RammsControlSurfaceRegistry.h"
+#include "Stop/RammsStopControls.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogRammsControlSurface, Log, All);
 
@@ -300,6 +301,41 @@ void URammsRobotControlSurfaceComponent::RebuildControlSurface()
 			Surface.Add(Axis);
 			FRoute Route;
 			Route.MotorId = Spec.Id;
+			Routes.Add(Axis.Id, Route);
+		}
+	}
+
+	// The robot's stops: the Safety group, the surface's own (a robot with no
+	// robot base has no stop).
+	if (Base && bExposeSafetyControls)
+	{
+		FRammsControlSurface Safety;
+		RammsStop::DescribeControls(Safety);
+		for (const FRammsControlAxis& Axis : Safety.Axes)
+		{
+			if (!bExposeSimulatedPowerLoss && (Axis.Id == RammsStop::PowerLossControlId() || Axis.Id == RammsStop::PowerRestoreControlId()))
+			{
+				continue;
+			}
+			if (Routes.Contains(Axis.Id))
+			{
+				UE_LOG(LogRammsControlSurface, Warning, TEXT("[ControlSurface] '%s': control '%s' is taken by a contributor; the robot's own is left out."), *Owner->GetName(),
+					*Axis.Id.ToString());
+				continue;
+			}
+			FRammsControlAxis Normalized = Axis;
+			if (Normalized.IsAction())
+			{
+				// (As a contributor's: an action has no value to read back.)
+				Normalized.bReadback = false;
+			}
+			else if (Normalized.IsText())
+			{
+				Normalized.bReadOnly = true;
+			}
+			Surface.Add(Normalized);
+			FRoute Route;
+			Route.bSafety = true;
 			Routes.Add(Axis.Id, Route);
 		}
 	}
@@ -707,6 +743,20 @@ bool URammsRobotControlSurfaceComponent::ApplyAxis(FName Id, float Value, ERamms
 	{
 		return false;
 	}
+	if (IsRefusedByStop(Id))
+	{
+		// A stop is latched: nothing is commanded. A motion input held off centre is noted, for the reset to
+		// wait on (AreMotionInputsQuiet).
+		if ((Found->Kind == ERammsControlKind::Continuous || Found->Kind == ERammsControlKind::Velocity) && Found->Clamp(Value) != Found->DefaultValue)
+		{
+			RefusedMotion.bAny = true;
+			RefusedMotion.Id = Id;
+			RefusedMotion.Source = Source;
+			RefusedMotion.Time = ClockNow();
+			RefusedMotion.Frame = GFrameCounter;
+		}
+		return false;
+	}
 	// By value, and the route resolved now: a contributor may rebuild the
 	// surface from inside ApplyControl -- the drive-mode selector does exactly
 	// that -- which reallocates Surface.Axes and rehashes Routes under us.
@@ -749,19 +799,33 @@ bool URammsRobotControlSurfaceComponent::TriggerAction_Implementation(FName Id, 
 	return bTriggered;
 }
 
+bool URammsRobotControlSurfaceComponent::TriggerActionAtControls(FName Id, ERammsControlSource Device)
+{
+	const bool bTriggered = TriggerAxis(Id, Device, /*bAtControls=*/true);
+	if (bTriggered)
+	{
+		NoteHeard(Device);
+	}
+	return bTriggered;
+}
+
 bool URammsRobotControlSurfaceComponent::TriggerControlInternal(FName Id, ERammsControlSource Source)
 {
 	return TriggerAxis(Id, Source);
 }
 
-bool URammsRobotControlSurfaceComponent::TriggerAxis(FName Id, ERammsControlSource Source)
+bool URammsRobotControlSurfaceComponent::TriggerAxis(FName Id, ERammsControlSource Source, bool bAtControls)
 {
 	EnsureBuilt();
 	const FRammsControlAxis* Axis = Surface.Find(Id);
 	// An Action fires; an Enum steps to its next choice where its owner offers
 	// that -- the drive-mode selector's, for a controller's mode button.
 	const bool bTriggerable = Axis && (Axis->IsAction() || (Axis->Kind == ERammsControlKind::Enum && !Axis->bReadOnly));
-	if (!bTriggerable || !MayDrive(Id, Source))
+	if (bTriggerable && Routes.Contains(Id) && Routes[Id].bSafety)
+	{
+		return TriggerSafety(Id, Source, bAtControls);
+	}
+	if (!bTriggerable || !MayDrive(Id, Source) || IsRefusedByStop(Id))
 	{
 		return false;
 	}
@@ -784,7 +848,7 @@ bool URammsRobotControlSurfaceComponent::ReleaseHeld(FName Id, ERammsControlSour
 	EnsureBuilt();
 	const FRammsControlAxis* Found = Surface.Find(Id);
 	const FRoute*			 Route = Routes.Find(Id);
-	if (!Found || !Route || Found->IsAction())
+	if (!Found || !Route || Found->IsAction() || IsRefusedByStop(Id))
 	{
 		return false;
 	}
@@ -881,7 +945,20 @@ float URammsRobotControlSurfaceComponent::GetAxisValue_Implementation(FName Id) 
 		return 0.0f;
 	}
 	float Value = Axis->DefaultValue;
-	if (const IRammsControlContributor* C = ContributorFor(Id))
+	if (Route->bSafety)
+	{
+		if (Base && Id == RammsStop::StateControlId())
+		{
+			Value = static_cast<float>(Base->GetStopState());
+		}
+		else if (Base && Id == RammsStop::StatusControlId())
+		{
+			ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
+			Base->GetStopStatus(Severity);
+			Value = static_cast<float>(Severity);
+		}
+	}
+	else if (const IRammsControlContributor* C = ContributorFor(Id))
 	{
 		C->ReadControl(Id, Value);
 	}
@@ -984,7 +1061,13 @@ bool URammsRobotControlSurfaceComponent::GetControlTarget(FName Id, float& OutTa
 bool URammsRobotControlSurfaceComponent::GetAxisText_Implementation(FName Id, FText& OutText) const
 {
 	EnsureBuilt();
-	const FRammsControlAxis*		Axis = Surface.Find(Id);
+	const FRammsControlAxis* Axis = Surface.Find(Id);
+	if (Base && Axis && Axis->IsText() && Id == RammsStop::StatusControlId() && Routes.Contains(Id) && Routes[Id].bSafety)
+	{
+		ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
+		OutText = FText::FromString(Base->GetStopStatus(Severity));
+		return true;
+	}
 	const IRammsControlContributor* C = Axis && Axis->IsText() ? ContributorFor(Id) : nullptr;
 	if (C && C->ReadControlText(Id, OutText))
 	{
@@ -998,4 +1081,169 @@ FString URammsRobotControlSurfaceComponent::GetControlText(FName Id) const
 {
 	FText Text;
 	return GetAxisText_Implementation(Id, Text) ? Text.ToString() : FString();
+}
+
+// --- the robot's stops ---------------------------------------------------------
+
+bool URammsRobotControlSurfaceComponent::IsPerson(ERammsControlSource Source)
+{
+	return Source == ERammsControlSource::Keyboard || Source == ERammsControlSource::Gamepad || Source == ERammsControlSource::Touch;
+}
+
+bool URammsRobotControlSurfaceComponent::IsRefusedByStop(FName Id) const
+{
+	// (A surface on an actor the robot carries, with no robot base of its own, is closed by its carrier's stop.)
+	const URammsRobotBaseComponent* Governing = Base ? Base.Get() : URammsRobotBaseComponent::FindGoverningBase(this);
+	if (!Governing || !Governing->IsStopActive())
+	{
+		return false;
+	}
+	const FRoute* Route = Routes.Find(Id);
+	if (Route && Route->bSafety)
+	{
+		return false;
+	}
+	const IRammsControlContributor* C = ContributorFor(Id);
+	return !(C && C->AllowsControlWhileStopped(Id));
+}
+
+bool URammsRobotControlSurfaceComponent::TriggerSafety(FName Id, ERammsControlSource Source, bool bAtControls)
+{
+	if (!Base)
+	{
+		return false;
+	}
+	// Who asks, for the robot base: a person only at the robot's own controls (TriggerActionAtControls, C++ only). A
+	// reflected call -- a Blueprint, Remote Control, Python, a remote tool -- names its own source, so one that names a
+	// person is asked as a script: it sets a stop as anyone may, and its stop is not a person's; it does not undo one.
+	const ERammsControlSource AskedAs = bAtControls || !IsPerson(Source) ? Source : ERammsControlSource::Script;
+	const TCHAR*			  Entry = bAtControls ? TEXT("at the robot's own controls") : TEXT("by a call");
+	// The two triggers are never refused: no source's hold on anything stands in their way.
+	if (Id == RammsStop::EStopControlId())
+	{
+		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': emergency stop (source %d, %s; asked as %d)."), *GetNameSafe(GetOwner()), static_cast<int32>(Source),
+			Entry, static_cast<int32>(AskedAs));
+		// (Set by a person, a person's to undo: the robot base keeps who set it, for every path to it.)
+		Base->TriggerEmergencyStopBy(AskedAs);
+		return true;
+	}
+	if (Id == RammsStop::PowerLossControlId())
+	{
+		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': simulated power loss (source %d, %s; asked as %d)."), *GetNameSafe(GetOwner()),
+			static_cast<int32>(Source), Entry, static_cast<int32>(AskedAs));
+		Base->SimulatePowerLossBy(AskedAs);
+		return true;
+	}
+	if (!MayDrive(Id, Source))
+	{
+		return false;
+	}
+	// A stop a person set at the robot's own controls is a person's to undo (the robot base refuses anyone else,
+	// whatever path asks): no hold stands on these controls for MayDrive to weigh, and by priority a remote tool
+	// or autonomy outranks the person who stopped the robot. A call naming a person is asked as a script (above).
+	FString Words;
+	if (Id == RammsStop::ResetControlId())
+	{
+		const bool bReset = Base->ResetEmergencyStopBy(AskedAs, Words);
+		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': emergency stop reset asked (source %d, %s; asked as %d): %s"), *GetNameSafe(GetOwner()),
+			static_cast<int32>(Source), Entry, static_cast<int32>(AskedAs), bReset ? TEXT("reset") : *Words);
+		return bReset;
+	}
+	if (Id == RammsStop::PowerRestoreControlId())
+	{
+		const bool bAccepted = Base->RestorePowerBy(AskedAs, Words);
+		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': power restore asked (source %d, %s; asked as %d): %s"), *GetNameSafe(GetOwner()), static_cast<int32>(Source),
+			Entry, static_cast<int32>(AskedAs), *Words);
+		return bAccepted;
+	}
+	return false;
+}
+
+bool URammsRobotControlSurfaceComponent::AreMotionInputsQuiet(double Seconds, FString* OutWhich) const
+{
+	if (!RefusedMotion.bAny)
+	{
+		return true;
+	}
+	// The time on this surface's clock; the frames too, outside a test's clock (a slow frame-locked run can take
+	// longer than the quiet time a frame).
+	const bool bQuiet = ClockNow() - RefusedMotion.Time >= Seconds && (ClockOverride || GFrameCounter - RefusedMotion.Frame >= 3);
+	if (!bQuiet && OutWhich)
+	{
+		const UEnum* Sources = StaticEnum<ERammsControlSource>();
+		*OutWhich = FString::Printf(TEXT("%s (%s)"), *RefusedMotion.Id.ToString(),
+			Sources ? *Sources->GetNameStringByValue(static_cast<int64>(RefusedMotion.Source)) : TEXT("?"));
+	}
+	return bQuiet;
+}
+
+void URammsRobotControlSurfaceComponent::OnRobotStopped(ERammsStopCause /*Cause*/)
+{
+	EnsureBuilt();
+	RefusedMotion = FRefusedMotion();
+	// Every motion command in hand goes: a Continuous control let go, a Velocity control at its default, each
+	// straight at its contributor (the gate is closed to everything else), their holds and deadman watches
+	// dropped, so that a script's standing command does not come back with the reset. Position and Enum
+	// targets stand. By value: a contributor may rebuild the surface from inside the call.
+	struct FMotion
+	{
+		FName			  Id;
+		ERammsControlKind Kind;
+		float			  Default;
+	};
+	TArray<FMotion> Motions;
+	for (const FRammsControlAxis& Axis : Surface.Axes)
+	{
+		if ((Axis.Kind == ERammsControlKind::Continuous || Axis.Kind == ERammsControlKind::Velocity) && !Axis.bReadOnly)
+		{
+			Motions.Add({ Axis.Id, Axis.Kind, Axis.DefaultValue });
+		}
+	}
+	for (const FMotion& Motion : Motions)
+	{
+		if (IRammsControlContributor* C = ContributorFor(Motion.Id))
+		{
+			if (C->AllowsControlWhileStopped(Motion.Id))
+			{
+				continue; // (it moves nothing of the robot: left as it is)
+			}
+			if (Motion.Kind == ERammsControlKind::Velocity || !C->ReleaseControl(Motion.Id))
+			{
+				C->ApplyControl(Motion.Id, Motion.Default);
+			}
+		}
+		Holds.Remove(Motion.Id);
+		DeadmanWatch.Remove(Motion.Id);
+		if (Targets.Contains(Motion.Id))
+		{
+			Targets.Add(Motion.Id, Motion.Default);
+		}
+	}
+}
+
+void URammsRobotControlSurfaceComponent::OnRobotPowerRestored()
+{
+	// Cold: nobody holds anything and nothing is targeted.
+	Holds.Reset();
+	Targets.Reset();
+	DeadmanWatch.Reset();
+}
+
+void URammsRobotControlSurfaceComponent::OnRobotStopCleared()
+{
+	EnsureBuilt();
+	RefusedMotion = FRefusedMotion();
+	// A binding still held waits for its centre before it drives again.
+	TArray<FName> Ids;
+	for (const FRammsControlAxis& Axis : Surface.Axes)
+	{
+		if (Axis.Kind == ERammsControlKind::Continuous)
+		{
+			Ids.Add(Axis.Id);
+		}
+	}
+	for (const FName& Id : Ids)
+	{
+		RequireCentre(Id);
+	}
 }

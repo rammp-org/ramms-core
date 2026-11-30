@@ -89,6 +89,33 @@ static TAutoConsoleVariable<int32> CVarRammsCurbSeatLevelsRider(
 				TEXT("start's slope for the whole crossing (as before 2026-11-22; the plan has the rider level either way)."),
 	ECVF_Default);
 
+// The wheels' speed loops follow their own legs, or are told the legs' motion once a tick.
+static TAutoConsoleVariable<int32> CVarRammsCurbWheelFollow(
+	TEXT("ramms.Curb.WheelFollow"),
+	1,
+	TEXT("Curb crossing, the per-wheel gait: 1 (the default) has each driven wheel's speed loop follow its own leg, every physics step, where the\n")
+		TEXT("backend can (URammsRobotBaseComponent::CanFollowMotorLeg: a wheel on a link of a robot whose body floats): the turn of the link the wheel hangs from and the\n")
+			TEXT("hub's motion over the chassis are read there, and the command is the speed the wheel is to roll the chassis at.\n")
+				TEXT("0: the controller works the leg's part into each command itself (ramms.Curb.KinematicWheelFeed), from what it\n")
+					TEXT("measured over the tick before -- a tick late, so that a leg starting, stopping or shaking under its load has\n")
+						TEXT("its wheel push the ground with the loop's gain times the error, and two legs that move at different times\n")
+							TEXT("turn the robot (as before 2026-11-26; kept for comparison)."),
+	ECVF_Default);
+
+// Gravity's turning moment fed forward on the straight-rolling driven wheels' speed loops.
+static TAutoConsoleVariable<int32> CVarRammsCurbGravityFeed(
+	TEXT("ramms.Curb.GravityFeed"),
+	0,
+	TEXT("Curb crossing (per-wheel gait), what of gravity's pull along the ground is fed forward on the speed loops of the driven\n")
+		TEXT("wheels that roll straight ahead, where the backend says what the robot stands on. 0: nothing, left to the loops.\n")
+			TEXT("3: the turning moment the pull across the way has about the wheels that hold the robot sideways, from the robot's\n")
+				TEXT("mass and where its centre stands over those wheels (RammsDrive::GravityTurnForces), as forces that sum to\n")
+					TEXT("nothing along the way. 2: that moment from the loads the wheels bear instead (RammsDrive::GravityWheelForces,\n")
+						TEXT("the moment alone). 1: the loads' moment and the whole pull along the way as well -- which the wheels that\n")
+							TEXT("roll at an angle resist too, on loops of their own, so that the two push against each other (measured: a\n")
+								TEXT("climb straight up a grade held its heading worse with it)."),
+	ECVF_Default);
+
 // The carrier's turn out of the leg's own kinematics, or fitted.
 static TAutoConsoleVariable<int32> CVarRammsCurbKinematicWheelFeed(
 	TEXT("ramms.Curb.KinematicWheelFeed"),
@@ -498,6 +525,8 @@ void URammsCurbNegotiationController::BeginPlay()
 {
 	Super::BeginPlay();
 	PrimaryComponentTick.TickGroup = TG_PrePhysics;
+	AuthoredAssist = Assist;
+	AuthoredPreferences = Preferences;
 	if (URammsRobotBaseComponent* Base = EnsureBase())
 	{
 		Base->AddTickPrerequisiteComponent(this);
@@ -820,6 +849,7 @@ bool URammsCurbNegotiationController::ResolveLegs(FString& OutReason)
 			// (FExecLeg::HipMaxRate): the spec the 5-bar resolves, its table's row
 			// over its inline one.
 			State.HipMaxRate = FVector2D::ZeroVector;
+			State.HipMaxAccel = FVector2D::ZeroVector;
 			const FRamms5BarLinkageSpec* Spec = &State.FiveBar->Linkage;
 			if (State.FiveBar->KinematicTable && !State.FiveBar->LinkageRow.IsNone())
 			{
@@ -831,8 +861,17 @@ bool URammsCurbNegotiationController::ResolveLegs(FString& OutReason)
 			FRammsMotorSpec Motor;
 			if (const URammsRobotBaseComponent* Base = EnsureBase())
 			{
-				State.HipMaxRate.X = Base->GetMotorSpec(Spec->ProximalMotorA, Motor) ? FMath::Max(0.0f, Motor.MaxVelocity) : 0.0f;
-				State.HipMaxRate.Y = Base->GetMotorSpec(Spec->ProximalMotorB, Motor) ? FMath::Max(0.0f, Motor.MaxVelocity) : 0.0f;
+				// (And how hard their profiles change their rates, FExecLeg::HipMaxAccel.)
+				if (Base->GetMotorSpec(Spec->ProximalMotorA, Motor))
+				{
+					State.HipMaxRate.X = FMath::Max(0.0f, Motor.MaxVelocity);
+					State.HipMaxAccel.X = FMath::Max(0.0f, Motor.MaxAcceleration);
+				}
+				if (Base->GetMotorSpec(Spec->ProximalMotorB, Motor))
+				{
+					State.HipMaxRate.Y = FMath::Max(0.0f, Motor.MaxVelocity);
+					State.HipMaxAccel.Y = FMath::Max(0.0f, Motor.MaxAcceleration);
+				}
 			}
 			State.LoadMotors[0] = Spec->ProximalMotorA;
 			State.LoadMotors[1] = Spec->ProximalMotorB;
@@ -3513,6 +3552,11 @@ bool URammsCurbNegotiationController::CheckFeasibility(FRammsCurbProfile Profile
 	// would take the halt under way with it (its executor no longer ticked, its
 	// load caps and braking limits gone, its fault phase read as idle), and it
 	// plans on the game thread while the wheels are still turning.
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		OutReason = StopBase->IsPowerLost() ? TEXT("the robot has no power") : TEXT("the robot's emergency stop is set");
+		return false;
+	}
 	if (IsNegotiating() || bStopping)
 	{
 		OutReason = IsNegotiating() ? TEXT("a manoeuvre is already running")
@@ -3714,6 +3758,11 @@ bool URammsCurbNegotiationController::BeginNegotiation(FRammsCurbProfile Profile
 	// Refused, too, while a stopped crossing is still being braked to rest: a
 	// start that was then refused further on would already have ended the
 	// halted executor and cleared the state its braking runs on.
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		OutReason = StopBase->IsPowerLost() ? TEXT("the robot has no power") : TEXT("the robot's emergency stop is set");
+		return false;
+	}
 	if (IsNegotiating() || bStopping)
 	{
 		OutReason = IsNegotiating() ? TEXT("a manoeuvre is already running")
@@ -3834,6 +3883,7 @@ void URammsCurbNegotiationController::StartCrossingCommon(const FRammsCurbProfil
 	LateralTrim = 0.0;
 	LateralCmd = 0.0;
 	bLateralDriven = false;
+	WheelsFollowingLegs = -1;
 	bSlopedDrive = false;
 
 	// Take over the wheels from whatever mode has them, and remember it -- only
@@ -3924,6 +3974,11 @@ bool URammsCurbNegotiationController::NegotiateStepAhead(FString& OutReason)
 	// reason would replace the running crossing's status -- which the per-axle
 	// gait builds its fault text from -- or a fault's own reason while the
 	// robot brakes to rest.
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		OutReason = StopBase->IsPowerLost() ? TEXT("the robot has no power") : TEXT("the robot's emergency stop is set");
+		return false;
+	}
 	if (IsNegotiating() || bStopping)
 	{
 		OutReason = IsNegotiating() ? TEXT("a manoeuvre is already running")
@@ -3955,6 +4010,11 @@ bool URammsCurbNegotiationController::BeginNegotiationOnTerrain(FRammsCurbTerrai
 	// Refused before measuring: measuring resolves the legs afresh, which would
 	// reset the crossing under way (its legs' state, its load caps, its report)
 	// -- or the halt of one still being braked to rest.
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		OutReason = StopBase->IsPowerLost() ? TEXT("the robot has no power") : TEXT("the robot's emergency stop is set");
+		return false;
+	}
 	if (IsNegotiating() || bStopping)
 	{
 		OutReason = IsNegotiating() ? TEXT("a manoeuvre is already running")
@@ -5189,6 +5249,7 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 	}
 	const bool bCarrierTerm = CVarRammsCurbCarrierSpin.GetValueOnGameThread() != 0;
 	const int32 FeedMode = CVarRammsCurbKinematicWheelFeed.GetValueOnGameThread();
+	const bool	bFollowLegs = CVarRammsCurbWheelFollow.GetValueOnGameThread() != 0;
 	// Sideways only through wheels on both sides that roll partly sideways and
 	// carry -- through one side alone it would turn the robot -- and only with
 	// no main wheel carrying: a main wheel's tread holds the robot sideways
@@ -5208,6 +5269,92 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 		bLateralDriven = bSide[0] && bSide[1] && !bMainCarries;
 	}
 	const double Sideways = bLateralDriven ? Lateral : 0.0;
+	// (ramms.Curb.GravityFeed: see the switch.) Gravity's pull along the
+	// ground, each straight-rolling driven wheel's share (N*m), fed forward on
+	// its speed loop. Standing across a slope, the wheels that hold the robot
+	// sideways hold it where they stand, and the pull acts at the centre of
+	// mass: ahead of or behind those wheels it turns the robot about them,
+	// more as they walk away from under it.
+	TArray<float, TInlineAllocator<8>> GravityFeed;
+	GravityFeed.Init(0.0f, Legs.Num());
+	const int32 GravityMode = CVarRammsCurbGravityFeed.GetValueOnGameThread();
+	if (GravityMode != 0 && bPerWheelCrossing && ActiveTerrain.bValid)
+	{
+		TArray<FName, TInlineAllocator<8>> Motors;
+		for (const FRammsCurbLeg& Leg : Legs)
+		{
+			Motors.Add(Leg.Wheel.MotorId);
+		}
+		FRammsGroundSupport Support;
+		if (Base->GetGroundSupport(Motors, 0.1f, Support) && Support.Wheels.Num() == Legs.Num())
+		{
+			TArray<RammsDrive::FSupportWheel, TInlineAllocator<8>> Wheels;
+			for (int32 i = 0; i < Legs.Num(); ++i)
+			{
+				RammsDrive::FSupportWheel& W = Wheels.AddDefaulted_GetRef();
+				const FRammsWheelGround&   G = Support.Wheels[i];
+				W.Point = G.Point;
+				W.NormalForceN = G.bBearing ? G.NormalForceN : 0.0;
+				W.Gradient = (ActiveTerrain.DistancePastEdge(FVector2D(G.Point.X, G.Point.Y)) < 0.0 ? ActiveTerrain.Near : ActiveTerrain.Far).Gradient;
+				// (A wheel that rolls partly sideways is left to its loop.)
+				const bool bAhead = FMath::Abs(FMath::Sin(FMath::DegreesToRadians(Legs[i].Wheel.RollDirectionDeg))) < 0.2;
+				W.bDriven = Driven[i] && Roles[i].bPlanted && bAhead;
+				W.bHoldsSideways = Legs[i].Drive == ERammsCurbWheelDrive::Main;
+			}
+			TArray<double> Forces;
+			if (GravityMode >= 3)
+			{
+				// From the mass: the pull at the centre of mass about where the
+				// wheels that hold sideways stand (their middle, not their loads'
+				// centre, which swings as the robot rocks), on the surface under them.
+				TArray<FVector, TInlineAllocator<8>> Points;
+				TArray<int32, TInlineAllocator<8>>	 Index;
+				FVector								 HeldAt = FVector::ZeroVector;
+				FVector2D							 Gradient = FVector2D::ZeroVector;
+				int32								 NumHolding = 0;
+				for (int32 i = 0; i < Legs.Num(); ++i)
+				{
+					if (Wheels[i].bHoldsSideways && Roles[i].bPlanted && Support.Wheels[i].bBearing)
+					{
+						HeldAt += Wheels[i].Point;
+						Gradient += Wheels[i].Gradient;
+						++NumHolding;
+					}
+					if (Wheels[i].bDriven && Support.Wheels[i].bBearing)
+					{
+						Points.Add(Wheels[i].Point);
+						Index.Add(i);
+					}
+				}
+				Forces.Init(0.0, Legs.Num());
+				if (NumHolding > 0)
+				{
+					TArray<double> Turn;
+					RammsDrive::GravityTurnForces(Points, HeldAt / NumHolding, Support.CentreOfMass, Support.MassKg, Gradient / NumHolding, ChassisAxisX, Turn);
+					for (int32 k = 0; k < Index.Num(); ++k)
+					{
+						Forces[Index[k]] = Turn[k];
+					}
+				}
+			}
+			else
+			{
+				RammsDrive::GravityWheelForces(Wheels, ChassisAxisX, Forces, /*bAlong=*/GravityMode == 1);
+			}
+			for (int32 i = 0; i < Legs.Num(); ++i)
+			{
+				// Within what the tyre grips, where its friction is known.
+				double Force = Forces[i];
+				if (Support.Wheels[i].Friction > 0.0f)
+				{
+					const double Most = Support.Wheels[i].Friction * Wheels[i].NormalForceN;
+					Force = FMath::Clamp(Force, -Most, Most);
+				}
+				GravityFeed[i] = static_cast<float>(Force * Legs[i].WheelRadiusCm / 100.0);
+			}
+		}
+	}
+	int32 NumFollowed = 0, NumDriven = 0;
 	for (int32 i = 0; i < Legs.Num(); ++i)
 	{
 		const FRammsCurbLeg& Leg = Legs[i];
@@ -5225,33 +5372,57 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 		const double				 Dx = FMath::Cos(Theta);
 		const double				 Dy = FMath::Sin(Theta);
 		// The wheel's centre moves over the ground at the chassis speed plus
-		// however fast its leg carries it fore/aft -- as measured, brought up to
-		// the tick to come; a wheel that does not roll along with its leg drags
-		// the robot instead.
+		// however fast its leg carries it fore/aft; a wheel that does not roll
+		// along with its leg drags the robot instead. And the motor turns the
+		// wheel relative to the link it hangs from: when that link turns too --
+		// a 5-bar's as it walks the wheel fore/aft, a swing arm's as it lifts --
+		// the wheel's turn over the ground is the sum of the two, so the link's
+		// share comes off the joint's.
+		// Where the wheel's speed loop can follow its leg itself it does, every
+		// physics step, and the command carries nothing for the leg
+		// (ramms.Curb.WheelFollow). Elsewhere the leg's part is in the command:
+		// as measured over the tick gone, brought up to the tick to come
+		// (RammsCurb::WheelLegPart; ramms.Curb.KinematicWheelFeed).
 		// A carrying wheel takes the speed trim too (what its speed loop needs to
 		// carry the robot's load at the speed asked); a lifted one spun up to
 		// land goes at the ground speed alone.
-		// (ramms.Curb.KinematicWheelFeed 2: the leg's rate by its motors' own
-		// profiles, where the leg has them.)
-		const bool	 bMotionFeed = FeedMode >= 2 && Feed && Feed->HasMotionFeed();
-		const double Vx = Speed + (Roles[i].bPlanted ? Trim : 0.0f) + (Feed ? (bMotionFeed ? Feed->GetMotionLegXRate() : Feed->GetLegXRate()) : 0.0f);
+		// (The per-wheel gait's wheels only, which it was measured on: the older
+		// per-axle crossings command their wheels as they always did.)
+		const bool					   bFollowed = bFollowLegs && bPerWheelCrossing && Base->CanFollowMotorLeg(Leg.Wheel.MotorId);
+		const RammsCurb::FWheelLegPart LegPart = RammsCurb::WheelLegPart(Feed, FeedMode, bCarrierTerm, bFollowed);
+		const double				   Vx = Speed + (Roles[i].bPlanted ? Trim : 0.0f) + LegPart.LegXRate;
 		// A wheel rolling partly sideways (an omni hub turned off the heading)
 		// moves the chassis sideways too: it is asked the sideways speed.
 		const double Ground = Dx * Vx + Dy * Sideways + YawRate * (State.MeasuredX * Dy - Leg.Wheel.Position.Y * Dx);
 		double		 Rate = Ground / FMath::Max(Leg.WheelRadiusCm, 0.1f);
-		// The motor turns the wheel relative to the link it hangs from. When
-		// that link turns too -- a 5-bar's as it walks the wheel fore/aft, a
-		// swing arm's as it lifts -- the wheel's turn over the ground is the sum
-		// of the two, so the link's share comes off the joint's.
-		if (bCarrierTerm && Feed)
-		{
-			// (ramms.Curb.KinematicWheelFeed: by the link's own kinematics where
-			// the leg has links and the one that carries the wheel is told.)
-			Rate -= bMotionFeed ? Feed->GetMotionCarrierRate() : (FeedMode >= 1 && Feed->HasLinkFeed() ? Feed->GetLinkCarrierRate() : Feed->GetCarrierRate());
-		}
+		Rate -= LegPart.CarrierRate;
 		Base->SetMotorVelocityCommand(Leg.Wheel.MotorId, static_cast<float>(Leg.Wheel.bInvert ? -Rate : Rate));
+		++NumDriven;
+		if (bFollowed)
+		{
+			Base->SetMotorVelocityLegFollow(Leg.Wheel.MotorId, Leg.WheelRadiusCm);
+			++NumFollowed;
+		}
+		if (GravityFeed[i] != 0.0f)
+		{
+			Base->SetMotorVelocityFeedForward(Leg.Wheel.MotorId, Leg.Wheel.bInvert ? -GravityFeed[i] : GravityFeed[i]);
+		}
 	}
 	bWheelsDriven = true;
+	// (Said once, and again if it changes: which way the wheels are told of their legs.)
+	if (NumDriven > 0 && (WheelsFollowingLegs < 0 || (WheelsFollowingLegs > 0) != (NumFollowed > 0)))
+	{
+		const FString Line = NumFollowed > 0
+			? FString::Printf(TEXT("t=%5.2fs the driven wheels' speed loops follow their own legs (%d of %d)"), Elapsed, NumFollowed, NumDriven)
+			: FString::Printf(TEXT("t=%5.2fs the driven wheels are told their legs' motion once a tick (%s)"), Elapsed,
+				  !bFollowLegs ? TEXT("ramms.Curb.WheelFollow 0") : (bPerWheelCrossing ? TEXT("their loops cannot follow them") : TEXT("not the per-wheel gait")));
+		StepLog.Add(Line);
+		UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *Line);
+	}
+	if (NumDriven > 0)
+	{
+		WheelsFollowingLegs = NumFollowed;
+	}
 }
 
 float URammsCurbNegotiationController::PerWheelSteering(float DeltaTime, double TrimCapCmS)
@@ -6305,6 +6476,8 @@ void URammsCurbNegotiationController::GatherExecMeasure(float DeltaTime, RammsCu
 		L.bLagX = State.FiveBar != nullptr;
 		L.bValid = State.bHasWorld;
 		L.HipMaxRate = FiveBarHipTurns(State, L.HipTurnPerCmX, L.HipTurnPerCmZ) ? State.HipMaxRate : FVector2D::ZeroVector;
+		// (With its hips' turns per cm known, their accelerations bound its walk's as well.)
+		L.HipMaxAccel = L.HipMaxRate.IsZero() ? FVector2D::ZeroVector : State.HipMaxAccel;
 		L.LoadN = State.LoadN;
 		L.bLoad = State.bLoad;
 		L.CapBoundShare = State.CapBoundShare;
@@ -7310,6 +7483,17 @@ void URammsCurbNegotiationController::TickComponent(float DeltaTime, ELevelTick 
 	FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+	if (bStoppedAstride)
+	{
+		// No longer astride the curb where the stop left it: back at its start after a simulation reset (a person's stop
+		// stays through one), or a crossing begun or finished since.
+		const URammsRobotBaseComponent* AstrideBase = EnsureBase();
+		const double					AstrideNow = AstrideBase ? AstrideBase->GetSimulationTime() : -1.0;
+		if ((AstrideNow >= 0.0 && StoppedAstrideAt >= 0.0 && AstrideNow < StoppedAstrideAt - 1e-9) || (IsNegotiating() && CrossingBegun()) || Phase == ERammsCurbPhase::Done)
+		{
+			bStoppedAstride = false;
+		}
+	}
 	// The frames' interval and jitter, as the robot base's follower measures
 	// its commands' (a frame longer than its longest line -- the first after a
 	// level loads, a hitch -- is no interval there, and none here): on the
@@ -7342,6 +7526,13 @@ void URammsCurbNegotiationController::TickComponent(float DeltaTime, ELevelTick 
 	};
 	TrackChassisMotion();
 	PollReplan();
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		// The robot is stopped (its emergency stop, a power loss): no hand-back, no curb assist, no retry, no
+		// hold of its own. The clocks start afresh when the stop is left.
+		LastSimTime = IdleSimTime = IdleHoldSimTime = -1.0;
+		return;
+	}
 	if (bHandBackPending)
 	{
 		bHandBackPending = false;
@@ -8398,6 +8589,11 @@ FString URammsCurbNegotiationController::GetStatusLine(ERammsControlTextSeverity
 {
 	using ESeverity = ERammsControlTextSeverity;
 	OutSeverity = ESeverity::Info;
+	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
+	{
+		OutSeverity = ESeverity::Fault;
+		return StopBase->IsPowerLost() ? TEXT("Stopped: power lost.") : TEXT("Stopped: emergency stop.");
+	}
 	if (IsNegotiating())
 	{
 		const float	  Step = ActiveTerrain.bValid ? ActiveTerrain.StepHeightCm : ActiveProfile.StepHeightCm;
@@ -8428,6 +8624,13 @@ FString URammsCurbNegotiationController::GetStatusLine(ERammsControlTextSeverity
 	{
 		OutSeverity = ESeverity::Attention;
 		return TEXT("Faulted, trying again: ") + FirstFaultWhy;
+	}
+	// Stopped astride the curb by the robot's stop: said first, whatever was asked since.
+	const FString Astride = AstrideWords();
+	if (!Astride.IsEmpty())
+	{
+		OutSeverity = ESeverity::Attention;
+		return !Status.IsEmpty() && Status != EndStatus ? Astride + TEXT(" Not crossing: ") + Status : Astride;
 	}
 	// A start refused since the last crossing ended says why; else how that one ended.
 	if (!Status.IsEmpty() && Status != EndStatus)
@@ -8473,6 +8676,34 @@ bool URammsCurbNegotiationController::CrossingBegun() const
 		}
 	}
 	return false;
+}
+
+FString URammsCurbNegotiationController::AstrideWords() const
+{
+	FVector2D Centre, Forward;
+	if (!bStoppedAstride || IsNegotiating() || Phase == ERammsCurbPhase::Done || !LocateChassis(Centre, Forward) || FVector2D::Distance(Centre, StoppedAstrideXY) > 50.0)
+	{
+		return FString();
+	}
+	{
+		// Back at its start since (a simulation reset): astride nothing.
+		const URammsRobotBaseComponent* Base = EnsureBase();
+		const double					Now = Base ? Base->GetSimulationTime() : -1.0;
+		if (Now >= 0.0 && StoppedAstrideAt >= 0.0 && Now < StoppedAstrideAt - 1e-9)
+		{
+			return FString();
+		}
+	}
+	// What is so, and what is not yet: this crossing is not taken up again, and the planner needs every wheel on one
+	// level to begin one -- a drive stance only sets the raised wheels down on whichever level is under each.
+	// (A drive mode selected here takes its stance with each raised wheel set down on whatever is under it: measured,
+	// that can roll the robot off the curb and pitch the rider sharply.)
+	return FString::Printf(TEXT("Stopped astride the curb (%s): this crossing is not taken up again, and none can be planned from here (the planner "
+								"needs every wheel on one level). Nothing moves unless asked. Neither going on nor backing off is in the rider's "
+								"controls yet: it has to be lifted clear (in the simulator, sim.reset puts it back at its start -- still stopped where "
+								"the stop was set at the robot's own controls: reset it there). Selecting a drive mode here sets each raised wheel "
+								"down on whatever is under it, which can roll the robot and pitch it sharply."),
+		*StoppedAstrideWhy);
 }
 
 bool URammsCurbNegotiationController::RetryHere() const
@@ -9025,4 +9256,93 @@ void URammsCurbNegotiationController::LogMotorEfforts()
 		const auto At = [&Ages](double Q) { return Ages[FMath::Clamp(FMath::CeilToInt(Q * Ages.Num()) - 1, 0, Ages.Num() - 1)]; };
 		Emit(FString::Printf(TEXT("        physics readings: median %.1f ms behind the physics (p90 %.1f, max %.1f)"), At(0.5), At(0.9), Ages.Last()));
 	}
+}
+
+// --- IRammsStopParticipant ----------------------------------------------------
+
+bool URammsCurbNegotiationController::AllowsControlWhileStopped(FName Id) const
+{
+	return Id.ToString().StartsWith(TEXT("curb.view."));
+}
+
+void URammsCurbNegotiationController::OnRobotStopped(ERammsStopCause Cause)
+{
+	const FString Why = Cause == ERammsStopCause::EmergencyStop ? TEXT("emergency stop") : TEXT("power lost");
+	// Ended astride the curb (a wheel already across): said for as long as the robot stands there.
+	{
+		FVector2D Centre, Forward;
+		if (IsNegotiating() && CrossingBegun() && LocateChassis(Centre, Forward))
+		{
+			bStoppedAstride = true;
+			StoppedAstrideXY = Centre;
+			StoppedAstrideWhy = Why;
+			const URammsRobotBaseComponent* AstrideBase = EnsureBase();
+			StoppedAstrideAt = AstrideBase ? AstrideBase->GetSimulationTime() : -1.0;
+		}
+		else if (IsNegotiating())
+		{
+			bStoppedAstride = false;
+		}
+	}
+	// Nothing is tried again by itself from here, and nothing pending is handed back.
+	CancelRetry(Why, /*bForgetHere=*/true);
+	bHandBackPending = false;
+	if (IsNegotiating())
+	{
+		// Ended where it stands, without braking to rest first (the stop has the wheels on their brakes) and
+		// without a hand-back: the legs are left where the robot base holds them, a plan still being made is
+		// dropped (Finish).
+		bHandBackOnFinish = false;
+		Finish(ERammsCurbPhase::Aborted, Why, /*bRampDown=*/false);
+	}
+	else if (bStopping)
+	{
+		EndStopping(Why, EStopEnd::Asked);
+	}
+	EndHandOverHold(TEXT("the robot was stopped"), /*bLeaveCommands=*/true);
+	// Its own requests on the wheels' brakes go (the stop's hold them); it holds nothing itself meanwhile.
+	ReleaseWheelBrakes();
+	bHoldingWheels = false;
+	StickInput = FVector::ZeroVector;
+	DriveSpeed = 0.0f;
+}
+
+void URammsCurbNegotiationController::OnRobotStopCleared()
+{
+	LastSimTime = IdleSimTime = IdleHoldSimTime = -1.0;
+	if (bDriveModeActive && !IsNegotiating())
+	{
+		// This mode has the robot: its wheels held where they stand, braked once at rest (StepWheelHold). The
+		// crossing is not taken up again.
+		HoldWheels();
+	}
+}
+
+void URammsCurbNegotiationController::OnRobotPowerRestored()
+{
+	// As at BeginPlay: nothing running, nothing planned, nothing to try again; the switches as authored.
+	EndExecutor();
+	DropPerWheelPlan();
+	++PlanGeneration;
+	bAwaitingPlan = bPlanningAtRest = bReplanning = false;
+	Phase = ERammsCurbPhase::Idle;
+	Status.Reset();
+	EndStatus.Reset();
+	StickWhy.Reset();
+	bRetryPending = bRetryable = bRetriedOnce = false;
+	bStopping = false;
+	bHoldingWheels = false;
+	bHandOverHold = bHandOverBraked = false;
+	bHandBackPending = bHandBackOnFinish = false;
+	bAssistStarted = false;
+	StickInput = FVector::ZeroVector;
+	DriveSpeed = 0.0f;
+	ReleaseWheelBrakes();
+	if (AssistWatch.IsValid())
+	{
+		AssistWatch->Reset();
+	}
+	Assist = AuthoredAssist;
+	Preferences = AuthoredPreferences;
+	LastSimTime = IdleSimTime = IdleHoldSimTime = -1.0;
 }

@@ -11,6 +11,7 @@
 #include "RammsMotionProfile.h"
 #include "Templates/PimplPtr.h"
 
+#include "RammsRobotStop.h"
 #include "RammsCurbNegotiationController.generated.h"
 
 class URammsRobotBaseComponent;
@@ -323,7 +324,7 @@ namespace RammsCurb
  * lift-drive base, planned before anything moves (see the design notes above).
  */
 UCLASS(ClassGroup = (Ramms), meta = (BlueprintSpawnableComponent))
-class RAMMSCORE_API URammsCurbNegotiationController : public UActorComponent, public IRammsControlContributor, public IRammsDriveMode, public IRammsHUDPanelProvider
+class RAMMSCORE_API URammsCurbNegotiationController : public UActorComponent, public IRammsControlContributor, public IRammsDriveMode, public IRammsHUDPanelProvider, public IRammsStopParticipant
 {
 	GENERATED_BODY()
 
@@ -643,6 +644,26 @@ public:
 	virtual void  GetClaimedMotorIds(TArray<FName>& OutIds) const override;
 	virtual int32 GetControlOrder() const override { return 5; }
 
+	// --- IRammsStopParticipant: the robot's emergency stop and power loss (RammsRobotStop.h) ---
+	//
+	// A crossing under way when the robot is stopped ends there (Aborted) and
+	// is never taken up again by itself: after the reset this mode holds its
+	// wheels where they stand; after a power loss the controller is idle, as
+	// at spawn, with its switches as authored, and a crossing must be asked
+	// for again. No crossing starts while the robot is stopped.
+	virtual void  OnRobotStopped(ERammsStopCause Cause) override;
+	virtual void  OnRobotPowerRestored() override;
+	virtual void  OnRobotStopCleared() override;
+	virtual int32 GetStopOrder() const override { return -10; }
+	/** The debug view's controls move nothing of the robot: usable while it is stopped. */
+	virtual bool AllowsControlWhileStopped(FName Id) const override;
+
+private:
+	/** curb.assist and the crossing preferences as authored (copied at BeginPlay): what a power loss returns them to. */
+	FRammsCurbAssist	  AuthoredAssist;
+	FRammsCurbPreferences AuthoredPreferences;
+
+public:
 	/** Control Ids this contributes. */
 	static FName NegotiateControlId() { return FName(TEXT("curb.negotiate")); }
 	static FName AbortControlId() { return FName(TEXT("curb.abort")); }
@@ -788,6 +809,8 @@ private:
 		float GoalZ = 0.0f;
 		/** A 5-bar's hip motors' MaxVelocity (rad/s; A, B; 0 where unbounded). */
 		FVector2D HipMaxRate = FVector2D::ZeroVector;
+		/** ...and their MaxAcceleration (rad/s^2; 0 where unbounded). */
+		FVector2D HipMaxAccel = FVector2D::ZeroVector;
 		/** The surface the wheel follows: the far one (or, lifted, headed
 		 *  for it); else the near one. */
 		bool bOnFar = false;
@@ -1616,6 +1639,16 @@ private:
 	FVector2D RetryLastXY = FVector2D::ZeroVector;
 	bool	  bOwnHandBack = false; // Finish handing the robot back itself: not a rider's mode change
 	FVector2D RetryAtXY = FVector2D::ZeroVector;
+	/** The robot's stop (its emergency stop, a power loss) ended a crossing with a wheel already across: the robot stands
+	 *  astride the curb where the chassis stood (XY), for the reason given. The crossing is not taken up again, and the
+	 *  planner cannot begin one there: the status says so (AstrideWords) while the robot stands within 50 cm of it --
+	 *  until a simulation reset since (StoppedAstrideAt, on the simulation's clock), or a crossing begun or done. */
+	bool	  bStoppedAstride = false;
+	FVector2D StoppedAstrideXY = FVector2D::ZeroVector;
+	FString	  StoppedAstrideWhy;
+	double	  StoppedAstrideAt = -1.0;
+	/** Stopped astride the curb, and still there: what the status says of it (empty: not). */
+	FString	  AstrideWords() const;
 	FString	  FirstFaultWhy;
 	FString	  EndStatus = TEXT("Idle"); // Status as the last crossing ended (Status's own start): a refusal since then replaces it
 	/** Another drive mode has the robot: with curb assist on and the rider
@@ -1791,6 +1824,10 @@ private:
 	double					LateralTrim = 0.0;
 	bool					bLateralDriven = false;
 	static constexpr double LateralAuthorityShare = 0.2;
+	/** How many driven wheels' speed loops followed their own legs at the last
+	 *  wheel command (ramms.Curb.WheelFollow; -1 before a crossing's first):
+	 *  said in the run log when it changes between none and some. */
+	int32 WheelsFollowingLegs = -1;
 	/** The surface under the chassis slopes (any way) more than
 	 *  RammsCurb::SpeedTrimGradeDeg: the fallback wheels drive too whenever they
 	 *  carry. */

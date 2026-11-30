@@ -478,6 +478,13 @@ namespace RammsCurb
 		FVector2D HipTurnPerCmX = FVector2D::ZeroVector;
 		FVector2D HipTurnPerCmZ = FVector2D::ZeroVector;
 		FVector2D HipMaxRate = FVector2D::ZeroVector;
+		/** Each of those motors' MaxAcceleration (rad/s^2; 0 where unbounded, or
+		 *  for any other leg): how hard its profile lets its setpoint change
+		 *  its rate. A command that changes its own harder is not followed: the
+		 *  motor's setpoint falls behind it, by a different time on each hip,
+		 *  and the wheel leaves the path the two commands describe together
+		 *  (HipWalkAccelCmS2). */
+		FVector2D HipMaxAccel = FVector2D::ZeroVector;
 		/** What its motors put out over the last frame (ReadLegEfforts):
 		 *  the load its wheel carries, through its leg (N; bLoad: read), and
 		 *  the most of the frame a motor of it sat at the load cap sent it. */
@@ -486,6 +493,53 @@ namespace RammsCurb
 		double	  CapBoundShare = 0.0;
 		FVector2D TauMeanNm = FVector2D::ZeroVector;
 	};
+
+	/**
+	 * How hard (cm/s^2) a 5-bar's fore/aft command may change its rate for
+	 * neither hip's command to change its own harder than Share of that
+	 * motor's MaxAcceleration (FExecLeg::HipMaxAccel over what a cm of walk
+	 * turns the hip, HipTurnPerCmX). 0: nothing bounds it (no hip with a
+	 * limit, Share 0 or less, or any other leg).
+	 */
+	double HipWalkAccelCmS2(const FExecLeg& L, double Share);
+
+	/**
+	 * One tick of a command that follows a target, within a rate and a change
+	 * of rate: Cmd (moving at Rate, per second) toward a target that stood at
+	 * TargetWas a tick ago and stands at Target now, moving no more than
+	 * MaxStep this tick and changing its rate no harder than Accel. It closes
+	 * on the target and then moves with it (RammsMotion::StepTowardMoving);
+	 * where the target stops or turns back it passes it by its own stopping
+	 * distance and comes back, rather than stopping or turning in one tick.
+	 * StopAt, where given: where the target's way ends as far as the caller
+	 * can see (where it will stop, or turn back) -- the command then goes no
+	 * faster than it can stop there, and arrives at rest instead of passing
+	 * it. MaxStep 0: held -- brought to rest at Accel. Accel 0 or less: the
+	 * step toward Target within MaxStep alone, as a command with no such
+	 * bound.
+	 *
+	 * What it is for: a leg's command made of two motors' (a 5-bar's fore/aft
+	 * through its two hips). Each motor follows its own command within its
+	 * own acceleration; a command that starts, stops or turns back in one
+	 * tick leaves each hip behind by a different time, and for that long the
+	 * wheel is off the line the command meant -- higher or lower than its
+	 * height's command, which on a leg that carries the robot tips it.
+	 */
+	void ShapedStep(double& Cmd, double& Rate, double TargetWas, double Target, double MaxStep, double Accel, double Dt, const double* StopAt = nullptr);
+
+	/**
+	 * The mean of Walk (a plan's value against travel, cm) over the travel
+	 * from HalfCm short of SAt to HalfCm past it, by the trapezoid rule over
+	 * steps of StepCm at most: a plan that is a line between its samples,
+	 * with its corners rounded where they stand. (Where Walk steps -- a plan's
+	 * fore/aft at a planned stop -- the mean walks across the step: the
+	 * caller keeps the step out of what Walk gives, FExecutor::WalkPlanAt.)
+	 * Along a straight stretch it
+	 * is the plan's own value; about a corner it lies inside the corner, by a
+	 * quarter of HalfCm times the change of slope at most; it never leaves
+	 * the range the plan has over the stretch. HalfCm 0 or less: Walk(SAt).
+	 */
+	double MeanAbout(TFunctionRef<double(double)> Walk, double SAt, double HalfCm, double StepCm);
 
 	/** The robot, as measured this tick. */
 	struct FExecMeasure
@@ -560,6 +614,12 @@ namespace RammsCurb
 		double CmdZ = 0.0;
 		double CmdVz = 0.0;
 		double CmdX = 0.0;
+		/** The fore/aft command's own rate (cm/s), and where its target stood
+		 *  the tick before (bWalkToWas: it was walked then): the walk within
+		 *  its hips' acceleration (ShapedStep; Ramms.Curb.HipAccelWalk). */
+		double CmdVx = 0.0;
+		double WalkToWas = 0.0;
+		bool   bWalkToWas = false;
 		/** Where the leg's command is headed this tick (cm, chassis frame). */
 		double TargetZ = 0.0;
 		/** How much higher than it stands the chassis TargetZ was taken over
@@ -735,6 +795,10 @@ namespace RammsCurb
 		int32 LoadCapBoundTicks = 0;
 		int32 LoadCapReleases = 0;
 		int32 LoadCapOffTicks = 0;
+		/** The furthest a centre wheel's fore/aft command stood from the pose the plan stops in as a planned
+		 *  stop's rest began (cm): the plan re-poses the centre wheels there at rest, so anything of that
+		 *  re-pose walked before it was walked while the robot still rolled. */
+		double ReposeBeforeStopCm = 0.0;
 	};
 
 	class FExecutor
@@ -853,6 +917,8 @@ namespace RammsCurb
 		EExecPhase			 GetPhase() const { return Phase; }
 		const FString&		 GetStatus() const { return Status; }
 		double				 GetS() const { return S; }
+		/** The plan's fore/aft for the centre wheel on Side where the robot is (cm). */
+		double				 PlanCentreX(int32 Side) const { return Between(S).X[Side]; }
 		double				 GetEndS() const { return SEnd; }
 		double				 GetElapsed() const { return Elapsed; }
 		const FExecCounts&	 GetCounts() const { return Counts; }
@@ -913,6 +979,19 @@ namespace RammsCurb
 		 *  back, where that lets the stance's lifted wheels go up or keeps them
 		 *  up (FinishCentreGoal) --, else PlanX. */
 		double EndCentreX(double PlanX) const;
+		/** The plan's fore/aft for the centre wheel on Side, its mean over the
+		 *  travel from HalfCm short of SAt to HalfCm past it (cm): the plan's
+		 *  walk with its corners rounded (Ramms.Curb.WalkSmoothSeconds). Read
+		 *  no further than the next planned stop (WalkPlanAt). */
+		double MeanWalkAt(int32 Side, double SAt, double HalfCm) const;
+		/** The plan's fore/aft for the centre wheel on Side at SAt (cm), read no
+		 *  further than the next planned stop the robot has not yet come to rest
+		 *  at (WalkPlanCap): the plan's fore/aft steps there, by the re-pose it
+		 *  makes at rest, and a walk read ahead across the step -- by a mean
+		 *  about the place, or looking for where the walk ends -- would begin
+		 *  that re-pose while the robot still rolls. */
+		double WalkPlanAt(int32 Side, double SAt) const;
+		double WalkPlanCap() const;
 		/** MarginWithout with both centre wheels Dx (cm) further forward than
 		 *  they are measured. */
 		double MarginWithCentresAt(const FExecMeasure& Measure, uint32 Without, double Dx) const;
@@ -1332,6 +1411,15 @@ namespace RammsCurb
 		double MinSwingClearanceCm = TNumericLimits<double>::Max();
 		int32  KeepOffViolations = 0;
 		int32  IntoTerrain = 0;
+		/** The hardest a centre wheel's fore/aft command changed its rate from
+		 *  one tick to the next (cm/s^2), and the most one stood off the plan's
+		 *  fore/aft where the robot was (cm), from the level-in's end to the
+		 *  last wheel across. */
+		double MaxCentreWalkAccelCmS2 = 0.0;
+		double MaxCentreWalkOffCm = 0.0;
+		/** ...and the most one went past the span of fore/aft the plan's walk
+		 *  has for its side over the whole crossing (cm; 0: never outside it). */
+		double MaxCentreWalkPastCm = 0.0;
 		/** Lifts begun before a wheel they wait on (MustBeDownMask) had taken
 		 *  load -- or, where its touchdown is enough (TouchSufficesMask), had
 		 *  touched down (FExecutor::IsDownFor). */
@@ -1482,6 +1570,11 @@ namespace RammsCurb
 		 *  clearance blind). */
 		bool bProbes = true;
 		bool bProbeAhead = true;
+		/** The centre legs' hips as the executor is told them (FExecLeg::
+		 *  HipTurnPerCmX and HipMaxAccel, the same for both; zero: none, as a leg
+		 *  that is no 5-bar). */
+		FVector2D CentreHipTurnPerCmX = FVector2D::ZeroVector;
+		FVector2D CentreHipMaxAccel = FVector2D::ZeroVector;
 		/** The base's measured attitude is off by this (deg; pitch, roll) from
 		 *  KickAtSeconds on (a slip, a bump the model does not have). */
 		double	  KickAtSeconds = -1.0;

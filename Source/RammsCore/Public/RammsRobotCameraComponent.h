@@ -228,6 +228,8 @@ public:
 	virtual bool  TriggerControl(FName Id) override;
 	virtual bool  ReleaseControl(FName Id) override;
 	virtual int32 GetControlOrder() const override { return 90; }
+	/** Nothing of the robot moves by these: usable while its emergency stop or a power loss is latched. */
+	virtual bool AllowsControlWhileStopped(FName Id) const override { return true; }
 
 private:
 	/** Orbit / zoom rates as last set through the control surface; integrated in Tick. */

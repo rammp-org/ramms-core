@@ -521,6 +521,8 @@ namespace RammsLevel::DryRun
 				Bottoms[Index].Z = Leg.StanceZ + Gain[BottomLeg[Index]] * (Joint[BottomLeg[Index]] - Leg.StanceZ) - Leg.RadiusCm;
 			}
 		};
+		// What each leg bears (N), as of the last pose solved (FOptions::bLegLoads).
+		FLegValues LegLoadN;
 		const auto MakeLegs = [&](FLawLegs& OutLegs) {
 			OutLegs.Reset();
 			for (int32 Index = 0; Index < NumLegs; ++Index)
@@ -535,6 +537,8 @@ namespace RammsLevel::DryRun
 				Reach.MaxRateCmS = Leg.MaxRateCmS;
 				Reach.RadiusCm = Leg.RadiusCm;
 				Reach.bRoll = Leg.bRoll;
+				// (What it bears, as a plant whose backend says what the robot stands on.)
+				Reach.LoadN = Options.bLegLoads && LegLoadN.IsValidIndex(Index) ? LegLoadN[Index] : -1.0;
 			}
 			if (Robot.bStanceRests)
 			{
@@ -609,6 +613,7 @@ namespace RammsLevel::DryRun
 		Law.SpeedScale.Cap = Options.SpeedCap;
 		Law.SeatTrim.Cover = Options.SeatCover;
 		Law.Carry.Tuning = Options.Carry;
+		Law.Clear.Tuning = Options.Clear;
 		FRandomStream Random(Options.Seed);
 		FVector2D	  LastReading = FVector2D::ZeroVector;
 		bool		  bHaveReading = false;
@@ -663,7 +668,9 @@ namespace RammsLevel::DryRun
 
 		FRow FloatSpell;
 		FRow Shares;
+		FRow TouchSpell;
 		FloatSpell.Init(0.0, NumBottoms);
+		TouchSpell.Init(0.0, NumBottoms);
 		double SpeedSum = 0.0;
 		double OffLevelSpell = 0.0;
 		bool   bHasMoved = false;
@@ -945,6 +952,9 @@ namespace RammsLevel::DryRun
 				In.AttitudeDeg = Given;
 				In.bAttitudeValid = !(Time < LossUntil - TimeHair);
 				In.SpeedCmS = SpeedSeen;
+				// (Which way it is going: along its heading, signed, as the poses make it.)
+				In.ForwardCmS = Unlocked.bOn ? Motion.GetForwardCmS() : Speed;
+				In.bForwardKnown = !Unlocked.bOn || Motion.HasForward();
 				In.AskedSpeedCmS = Options.bDriveSaysWhatIsAsked ? FMath::Abs(SpeedCommand) : -1.0;
 				In.bStick = SpeedCommand != 0.0;
 				In.bSeat = Robot.bSeat;
@@ -1055,6 +1065,7 @@ namespace RammsLevel::DryRun
 				Result.LongestOffLevelSeconds = FMath::Max(Result.LongestOffLevelSeconds, OffLevelSpell);
 				Result.FinalTiltDeg = OffLevel;
 				Result.MinSpeedScale = FMath::Min(Result.MinSpeedScale, Out.SpeedScale);
+				Result.CarriedBearsSaidSeconds += Out.bCarriedBears ? FrameDt : 0.0;
 				Result.SecondsAtReach += Out.Fraction < 1.0 ? FrameDt : 0.0;
 				Result.MinReachLeft = FMath::Min(Result.MinReachLeft, Out.ReachLeft);
 				Result.MaxCorrectionDeg = FMath::Max(Result.MaxCorrectionDeg, Out.AppliedDeg.Size());
@@ -1172,6 +1183,38 @@ namespace RammsLevel::DryRun
 					}
 				}
 				Result.FloatingSeconds += bAnyFloating ? PoseSeconds : 0.0;
+
+				// The wheels the stance carries: how near the ground, and on it.
+				bool bAnyCarriedTouch = false;
+				for (int32 Index = 0; Index < NumBottoms; ++Index)
+				{
+					if (Standing[BottomLeg[Index]])
+					{
+						TouchSpell[Index] = 0.0;
+						continue;
+					}
+					Result.MinCarriedGapCm = FMath::Min(Result.MinCarriedGapCm, Pose.GapCm[Index]);
+					if (Pose.bTouching[Index])
+					{
+						TouchSpell[Index] += PoseSeconds;
+						Result.LongestCarriedTouchSeconds = FMath::Max(Result.LongestCarriedTouchSeconds, TouchSpell[Index]);
+						bAnyCarriedTouch = true;
+					}
+					else
+					{
+						TouchSpell[Index] = 0.0;
+					}
+				}
+				Result.CarriedTouchSeconds += bAnyCarriedTouch ? PoseSeconds : 0.0;
+				if (Options.bLegLoads)
+				{
+					LoadShares(Bottoms, Pose, Options.YawDeg, Robot.CentreOfMass, Shares);
+					LegLoadN.Init(0.0, NumLegs);
+					for (int32 Index = 0; Index < NumBottoms; ++Index)
+					{
+						LegLoadN[BottomLeg[Index]] += FMath::Max(0.0, Options.WeightN) * Shares[Index];
+					}
+				}
 
 				if (Options.SagCm > 0.0)
 				{

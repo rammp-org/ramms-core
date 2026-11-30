@@ -7,6 +7,7 @@
 #include "Ramms5BarLinkageSpec.h"
 #include "RammsControlContributor.h"
 #include "RammsCurbNegotiationTypes.h"
+#include "RammsRobotStop.h"
 #include "RammsSeatMechanismController.generated.h"
 
 class UDataTable;
@@ -43,7 +44,7 @@ class URammsRobotBaseComponent;
  * pitch relative to the chassis, nose up positive).
  */
 UCLASS(ClassGroup = (Ramms), meta = (BlueprintSpawnableComponent))
-class RAMMSCORE_API URammsSeatMechanismController : public UActorComponent, public IRammsControlContributor
+class RAMMSCORE_API URammsSeatMechanismController : public UActorComponent, public IRammsControlContributor, public IRammsStopParticipant
 {
 	GENERATED_BODY()
 
@@ -166,6 +167,12 @@ public:
 	virtual bool  ReadTarget(FName Id, float& OutTarget) const override;
 	virtual void  GetClaimedMotorIds(TArray<FName>& OutIds) const override;
 	virtual int32 GetControlOrder() const override { return 11; }
+
+	// --- IRammsStopParticipant: the robot's emergency stop and power loss (RammsRobotStop.h) ---
+	virtual void  OnRobotStopped(ERammsStopCause Cause) override;
+	virtual void  OnRobotPowerRestored() override;
+	virtual void  OnRobotStopCleared() override;
+	virtual int32 GetStopOrder() const override { return 0; }
 	virtual void  SetContributionSuspended(bool bInSuspended) override;
 	virtual bool  IsContributionSuspended() const override { return bSuspended; }
 	virtual bool  CanSuspendContribution() const override { return true; }

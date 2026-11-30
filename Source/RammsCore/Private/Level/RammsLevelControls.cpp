@@ -226,6 +226,14 @@ namespace RammsLevel
 			OutSeverity = ESeverity::Fault;
 			return TEXT("Level: ") + Facts.CannotLevel;
 		}
+		// A raised wheel on the ground is said before anything else about the
+		// reach: it is why the tilt is being given back, and the drive slowed.
+		const bool bLevelling = Facts.Status == EStatus::Levelling || Facts.Status == EStatus::Settled || Facts.Status == EStatus::AtReach || Facts.Status == EStatus::PastReach;
+		if (Facts.bWheelDown && bLevelling)
+		{
+			OutSeverity = ESeverity::Attention;
+			return TEXT("A raised wheel is on the ground: giving the tilt back to lift it clear");
+		}
 		switch (Facts.Status)
 		{
 			case EStatus::Levelling:

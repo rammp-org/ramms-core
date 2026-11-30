@@ -548,6 +548,7 @@ void URammsControlInputComponent::OnStarted(int32 SlotIndex, const FInputActionI
 	{
 		ERammsControlSource Device = Source;
 		Slot.PressSource = DeviceOf(Slot, Device) ? Device : Source;
+		Slot.bPressedOnDevice = IsOnDevice(Slot);
 	}
 	else if (B.Mode == ERammsControlInputMode::IncrementRate)
 	{
@@ -585,12 +586,15 @@ void URammsControlInputComponent::OnTriggered(int32 SlotIndex, const FInputActio
 			return;
 		}
 		Slot.bFired = true;
+		// A key of the player's pressed it: the robot's own controls (the entry only they reach, which a robot's
+		// stops count as a person). Injected (InjectAction, Blueprint-callable): the reflected entry, as any call.
+		const bool bAtControls = Slot.bPressedOnDevice || IsOnDevice(Slot);
 		for (const FName& Id : Slot.Ids[0])
 		{
-			const bool bOk = IRammsControlSink::Execute_TriggerAction(Sink, Id, From);
+			const bool bOk = bAtControls ? IRammsControlSink::TriggerAtControls(Sink, Id, From) : IRammsControlSink::Execute_TriggerAction(Sink, Id, From);
 			if (bLogCommands)
 			{
-				UE_LOG(LogTemp, Log, TEXT("[ControlInput] trigger %s -> %s"), *Id.ToString(), bOk ? TEXT("ok") : TEXT("refused"));
+				UE_LOG(LogTemp, Log, TEXT("[ControlInput] trigger %s%s -> %s"), *Id.ToString(), bAtControls ? TEXT("") : TEXT(" (injected)"), bOk ? TEXT("ok") : TEXT("refused"));
 			}
 		}
 		return;
@@ -655,6 +659,7 @@ void URammsControlInputComponent::OnCompleted(int32 SlotIndex, const FInputActio
 	Slot.bHeld = Slot.bFired = false;
 	Slot.bAwaitCentre[0] = Slot.bAwaitCentre[1] = Slot.bAwaitCentre[2] = false;
 	Slot.PressSource = Source;
+	Slot.bPressedOnDevice = false;
 	if (bAction)
 	{
 		return; // nothing held
@@ -714,4 +719,26 @@ bool URammsControlInputComponent::DeviceOf(const FSlot& Slot, ERammsControlSourc
 		OutSource = ERammsControlSource::Gamepad;
 	}
 	return bGamepad;
+}
+
+bool URammsControlInputComponent::IsOnDevice(const FSlot& Slot) const
+{
+	const APlayerController*				  PC = BoundPC.Get();
+	const UEnhancedInputLocalPlayerSubsystem* Subsystem = BoundSubsystem.Get();
+	const URammsControlInputMap*			  Map = Slot.Map.Get();
+	if (!PC || !Subsystem || !Map || !Map->Bindings.IsValidIndex(Slot.Index))
+	{
+		return false;
+	}
+	for (const FKey& Key : Subsystem->QueryKeysMappedToAction(Map->Bindings[Slot.Index].Action))
+	{
+		const bool bActive = Key.IsAxis1D() ? PC->GetInputAnalogKeyState(Key) != 0.0f
+			: Key.IsAnalog()				? !PC->GetInputVectorKeyState(Key).IsZero()
+											: PC->IsInputKeyDown(Key);
+		if (bActive)
+		{
+			return true;
+		}
+	}
+	return false;
 }
