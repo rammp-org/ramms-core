@@ -356,13 +356,13 @@ Any input source or remote tool fires them through the control surface's **Safet
 group, which a robot with a robot base carries unless it is authored without
 (`URammsRobotControlSurfaceComponent::bExposeSafetyControls`; the two power controls
 alone with `bExposeSimulatedPowerLoss`: a panel that draws every action as a button
-puts "Power loss" beside the emergency stop):
+puts "Cut power" beside the emergency stop):
 
 | control | label | kind | |
 |---|---|---|---|
 | `safety.estop` | E-stop | action | the emergency stop; no source's hold on anything stands in its way |
 | `safety.reset` | Reset E-stop | action | reset it; false while refused |
-| `safety.power_loss` | Power loss | action | the simulated power loss |
+| `safety.power_loss` | Cut power | action | the simulated power loss |
 | `safety.power_restore` | Restore power | action | power back |
 | `safety.state` | Stop state | read | 0 running, 1 emergency stop, 2 power lost, 3 both |
 | `safety.status` | Stop status | text | what is happening and what it waits for, with its severity |
@@ -373,7 +373,7 @@ every robot family's map) **F** (or the left stick's click) is the emergency sto
 **=** held for a second resets it, **Page Down** cuts the power and **Page Up** held
 for a second restores it, all reported as `Keyboard` (the stick's click as `Gamepad`).
 The RAMMS control HUD (RammsUI, Sim look) puts them on its panel tray in two places (each
-the one of its pair the stop state allows: E-stop or Reset E-stop, Power loss or Restore
+the one of its pair the stop state allows: E-stop or Reset E-stop, Cut power or Restore
 power), all four on its Safety tab, and the stop state on its status strip; its buttons
 act as `Touch`. A stop set at either is undone
 at the other.

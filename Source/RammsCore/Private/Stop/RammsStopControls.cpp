@@ -48,7 +48,7 @@ namespace RammsStop
 		};
 		Action(EStopControlId(), NSLOCTEXT("Ramms", "SafetyEStop", "E-stop"));
 		Action(ResetControlId(), NSLOCTEXT("Ramms", "SafetyReset", "Reset E-stop"));
-		Action(PowerLossControlId(), NSLOCTEXT("Ramms", "SafetyPowerLoss", "Power loss"));
+		Action(PowerLossControlId(), NSLOCTEXT("Ramms", "SafetyPowerLoss", "Cut power"));
 		Action(PowerRestoreControlId(), NSLOCTEXT("Ramms", "SafetyPowerRestore", "Restore power"));
 
 		FRammsControlAxis State;
