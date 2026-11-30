@@ -45,6 +45,30 @@ namespace RammsCurb
 		return Status;
 	}
 
+	float AssistStopRoomCm(float SpeedCmS, float DecelCmS2, float RunOnSeconds, float MarginCm)
+	{
+		const double V = FMath::Max(0.0, static_cast<double>(SpeedCmS));
+		const double A = FMath::Max(1.0, static_cast<double>(DecelCmS2));
+		return static_cast<float>(V * FMath::Max(0.0, static_cast<double>(RunOnSeconds)) + V * V / (2.0 * A) + FMath::Max(0.0f, MarginCm));
+	}
+
+	bool AssistStartsNow(const FRammsCurbAssist& Assist, float EdgeAheadCm, float RoomCm, float NeedCm)
+	{
+		return EdgeAheadCm <= Assist.TriggerDistanceCm || RoomCm <= NeedCm;
+	}
+
+	float AssistReachCm(const FRammsCurbAssist& Assist, float NeedCm, float HubsToStopCm)
+	{
+		return FMath::Max(Assist.TriggerDistanceCm, NeedCm + FMath::Max(0.0f, HubsToStopCm));
+	}
+
+	float AssistEntryCapCmS(float EdgeAheadCm, float TriggerCm, float EntryCmS, float SpeedCmS, float DecelCmS2, float LagSeconds)
+	{
+		const double Entry = FMath::Max(0.0, static_cast<double>(EntryCmS));
+		const double Room = static_cast<double>(EdgeAheadCm) - static_cast<double>(TriggerCm) - FMath::Max(0.0, static_cast<double>(SpeedCmS)) * FMath::Max(0.0, static_cast<double>(LagSeconds));
+		return static_cast<float>(FMath::Sqrt(Entry * Entry + 2.0 * FMath::Max(1.0, static_cast<double>(DecelCmS2)) * FMath::Max(0.0, Room)));
+	}
+
 	void FAssistWatch::Reset()
 	{
 		bArmed = true;

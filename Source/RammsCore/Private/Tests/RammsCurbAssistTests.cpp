@@ -80,4 +80,55 @@ bool FRammsCurbAssistControlTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+// Catches: the room curb assist starts a crossing on the move with not growing with the speed (run on for the next
+// look, the take-over and the lag, then the braking distance, with the margin); a start that waits for the fixed reach
+// while the robot is too fast to stop by then, or starts a slow robot further out than the reach; the look not reaching
+// as far as the speed needs; and the speed a robot is slowed to for a step ahead (RAMMP Gen2) not coming down to the
+// entry speed at the reach on a braking curve that allows for the lag -- driven down it, a robot that lags its command
+// by that much and brakes as hard is there at the entry speed.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbAssistRoomTest, "Ramms.Curb.Assist.RoomFromTheSpeed",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsCurbAssistRoomTest::RunTest(const FString& Parameters)
+{
+	using namespace RammsCurb;
+	// From rest the margin alone; the run on and the braking distance add.
+	TestEqual(TEXT("at rest: the margin"), AssistStopRoomCm(0.0f, 200.0f, 0.5f, 5.0f), 5.0f, 1e-4f);
+	TestEqual(TEXT("100 cm/s, 0.5 s on, 200 cm/s^2: 50 + 25 + 5"), AssistStopRoomCm(100.0f, 200.0f, 0.5f, 5.0f), 80.0f, 1e-3f);
+	TestEqual(TEXT("going backward needs no room"), AssistStopRoomCm(-50.0f, 200.0f, 0.5f, 5.0f), 5.0f, 1e-4f);
+	TestTrue(TEXT("no deceleration: no real stop"), AssistStopRoomCm(10.0f, 0.0f, 0.0f, 0.0f) >= 49.9f);
+	TestTrue(TEXT("faster needs more"), AssistStopRoomCm(120.0f, 212.0f, 0.475f, 5.0f) > AssistStopRoomCm(60.0f, 212.0f, 0.475f, 5.0f) + 30.0f);
+
+	FRammsCurbAssist Assist; // reach 80
+	TestTrue(TEXT("within the reach: started"), AssistStartsNow(Assist, 79.0f, 60.0f, 20.0f));
+	TestFalse(TEXT("beyond the reach with room to spare: not yet"), AssistStartsNow(Assist, 120.0f, 100.0f, 90.0f));
+	TestTrue(TEXT("beyond the reach, too fast to wait for it: started"), AssistStartsNow(Assist, 120.0f, 100.0f, 101.0f));
+	TestEqual(TEXT("the look reaches as far as the assist does when slow"), AssistReachCm(Assist, 20.0f, 13.0f), 80.0f, 1e-4f);
+	TestEqual(TEXT("...and as far as the speed needs when fast"), AssistReachCm(Assist, 100.0f, 13.0f), 113.0f, 1e-4f);
+
+	// The entry cap: at and inside the reach, the entry speed; further out, a braking curve less the lag's run.
+	TestEqual(TEXT("at the reach: the entry speed"), AssistEntryCapCmS(80.0f, 80.0f, 60.0f, 120.0f, 200.0f, 0.15f), 60.0f, 1e-3f);
+	TestEqual(TEXT("inside it: the entry speed"), AssistEntryCapCmS(40.0f, 80.0f, 60.0f, 60.0f, 200.0f, 0.15f), 60.0f, 1e-3f);
+	TestEqual(TEXT("further: sqrt(60^2 + 2 200 (130 - 80 - 0.15 100))"), AssistEntryCapCmS(130.0f, 80.0f, 60.0f, 100.0f, 200.0f, 0.15f), FMath::Sqrt(3600.0f + 400.0f * 35.0f), 1e-2f);
+	// Driven down it from 150 cm/s: the robot follows the cap as a first-order lag of 0.15 s, braking no harder than
+	// 200 cm/s^2; at the reach it goes no faster than the entry speed and half what the lag holds it over its command
+	// while it brakes (200 x 0.15 / 2 = 15 cm/s), and it was slowed (from 150, not let run on).
+	double		 X = 0.0, V = 150.0;
+	const double Edge = 400.0, Lag = 0.15, Dt = 1.0 / 30.0;
+	double		 AtReach = -1.0;
+	for (int32 i = 0; i < 300 && AtReach < 0.0; ++i)
+	{
+		const double Ahead = Edge - X;
+		if (Ahead <= 80.0)
+		{
+			AtReach = V;
+			break;
+		}
+		const double Asked = FMath::Min(150.0, static_cast<double>(AssistEntryCapCmS(static_cast<float>(Ahead), 80.0f, 60.0f, static_cast<float>(V), 200.0f, static_cast<float>(Lag))));
+		V += FMath::Clamp((Asked - V) * (1.0 - FMath::Exp(-Dt / Lag)), -200.0 * Dt, 200.0 * Dt);
+		X += V * Dt;
+	}
+	TestTrue(FString::Printf(TEXT("slowed from 150: at the reach at %.1f cm/s (entry 60)"), AtReach), AtReach >= 0.0 && AtReach <= 75.0);
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

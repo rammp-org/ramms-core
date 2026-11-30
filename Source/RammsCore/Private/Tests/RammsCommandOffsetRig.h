@@ -104,6 +104,8 @@ namespace RammsCommandOffsetTests
 		 *  that has arrived. */
 		TMap<FName, float> Joints;
 		TMap<FName, float> Told;
+		/** A joint's rate (its own sense, per second), where a test sets one; else 0, as a joint at rest. */
+		TMap<FName, float> Rates;
 		/** Whether the backend eases profiles itself (as the MuJoCo one) or leaves that to the base (as Chaos). */
 		bool bProfiles = true;
 		/** Where a motor's joint is in the world, where a test puts one; else at the world's origin. */
@@ -181,7 +183,7 @@ namespace RammsCommandOffsetTests
 			const float* Value = Log->Told.Find(MotorId);
 			return Value ? *Value : 0.0f;
 		}
-		virtual float  GetVelocity(FName) const override { return 0.0f; }
+		virtual float  GetVelocity(FName MotorId) const override { return Log->Rates.FindRef(MotorId); }
 		virtual double GetSimulationTime() const override { return Log->SimTime; }
 		virtual double GetTransformTime() const override { return Log->TransformTime.Get(Log->SimTime); }
 		virtual bool  ReleaseMotor(FName MotorId) override
