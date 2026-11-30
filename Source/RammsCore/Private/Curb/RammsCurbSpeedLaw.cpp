@@ -50,6 +50,33 @@ namespace RammsCurb
 		return DistanceCm - FMath::Max(0.0f, SpeedCmS) * FMath::Max(0.0f, LagSeconds);
 	}
 
+	float ArrivalSpeed(float DistanceCm, float SpeedCmS, float ArriveSeconds, float LagSeconds, float DecelCmS2)
+	{
+		const double T = FMath::Max(1.0e-3, static_cast<double>(ArriveSeconds));
+		const double D = static_cast<double>(DistanceCm);
+		const double V = FMath::Max(0.0, static_cast<double>(SpeedCmS));
+		const double Lag = FMath::Max(0.0, static_cast<double>(LagSeconds));
+		// The run on behind the command by then (k <= T, so T - k >= 0).
+		const double K = Lag > 0.0 ? Lag * (1.0 - FMath::Exp(-T / Lag)) : 0.0;
+		const double Room = D - V * K;
+		if (Room <= 0.0)
+		{
+			return 0.0f;
+		}
+		double		 C = Room / FMath::Max(T - K, 1.0e-3);
+		const double A = static_cast<double>(DecelCmS2);
+		if (A > 0.0 && V - C > A * Lag)
+		{
+			// Slowing by more than A * Lag, the lag would brake it harder than A: it brakes at A until it is A * Lag over
+			// its command, then follows as the lag does. Its run on beyond the command's own c T by then is
+			// ((V - c)^2 - (A Lag)^2) / (2 A) + A Lag k; no more than D - c T for c up to the larger root of
+			// c^2 + 2 (A T - V) c + V^2 - (A Lag)^2 + 2 A^2 Lag k - 2 A D = 0. None: it gets there sooner whatever it is told.
+			const double Disc = A * A * T * T - 2.0 * A * T * V + A * A * Lag * Lag - 2.0 * A * A * Lag * K + 2.0 * A * D;
+			C = Disc < 0.0 ? 0.0 : V - A * T + FMath::Sqrt(Disc);
+		}
+		return static_cast<float>(FMath::Max(0.0, C));
+	}
+
 	float AwaitingPlanCap(float ToWindowCm, float LevelInCm, float SpeedCmS, float Deceleration)
 	{
 		const float Window = BrakingSpeed(LagBrakingDistance(ToWindowCm, SpeedCmS, DriveLagSeconds), Deceleration);

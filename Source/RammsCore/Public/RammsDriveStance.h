@@ -84,10 +84,26 @@ struct RAMMSCORE_API FRammsDriveStance
 	 * corners go up (with the mass still forward, lifting the front corners
 	 * tips the robot onto them). Empty (the default): everything together, as
 	 * before. A change from one drive mode's stance to another's keeps its two
-	 * stages (wheels down before wheels up) and moves these with the rest.
+	 * stages (wheels down before wheels up) and moves these with the rest --
+	 * unless bLeadsBeforeHandOver.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stance")
 	TArray<FName> LeadMotorIds;
+
+	/**
+	 * In a change from another drive mode's stance too, LeadMotorIds move in
+	 * the change's first stage -- with this stance's wheels going down, while
+	 * the outgoing mode still drives (at rest, while this mode is held for its
+	 * wheels) -- rather than with the rest after the hand-over, so that this
+	 * mode never drives before they are where it carries them. A seat
+	 * carrying the rider is the case: a mode whose wheels cannot take the
+	 * rider forward (a differential drive on centre tyres, its front corners
+	 * up) takes over once the seat is back, where the mode it comes from (a
+	 * holonomic drive on all four corners) could carry it forward. The
+	 * hand-over waits for them. False (the default): with the rest, as before.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stance")
+	bool bLeadsBeforeHandOver = false;
 
 	/**
 	 * The fastest the lead motors turn in their own stage (rad/s, at the

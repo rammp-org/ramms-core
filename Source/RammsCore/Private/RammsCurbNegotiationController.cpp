@@ -30,6 +30,7 @@
 #include "Engine/DataTable.h"
 #include "RammsDriveHandOver.h"
 #include "RammsControlIds.h"
+#include "RammsDifferentialDriveController.h"
 #include "RammsDriveModeSelector.h"
 #include "RammsHolonomicDriveController.h"
 #include "RammsLevelAssistComponent.h"
@@ -4136,6 +4137,8 @@ void URammsCurbNegotiationController::StepAssist(float DeltaTime)
 	}
 	const URammsRobotControlSurfaceComponent* Surface = URammsRobotControlSurfaceComponent::FindGoverningSurface(this);
 	const float								  Forward = Surface ? Surface->GetControlValue(RammsControlIds::Drive::Forward()) : 0.0f;
+	// Slowing for a step seen at the last look, between looks.
+	StepAssistSlowDown();
 	if (!AssistWatch->Step(Assist, Stick, Forward, DeltaTime))
 	{
 		return;
@@ -4146,13 +4149,46 @@ void URammsCurbNegotiationController::StepAssist(float DeltaTime)
 	FString			  Why;
 	if (!DetectStepAhead(Profile, Why))
 	{
+		EndAssistSlowDown();
 		return;
+	}
+	// A step ahead: faster than a crossing can be begun from, the robot is slowed for it from here, to be at
+	// Assist.EntrySpeedCmS by the time it is within reach (StepAssistSlowDown, every tick until the next look).
+	{
+		FVector2D Here, Ahead;
+		if (Assist.EntrySpeedCmS > 0.0f && AssistSlowPlace(Here, Ahead))
+		{
+			if (!bAssistSlowing)
+			{
+				AssistSlowLastTime = -1.0; // (its speed taken afresh from the next tick)
+			}
+			else
+			{
+				// The way driven is measured from here on: carried over so the speed is not lost at a look.
+				AssistSlowLastAlong -= FVector2D::DotProduct(Here - AssistSlowFromXY, AssistSlowHeading);
+			}
+			bAssistSlowing = true;
+			AssistSlowEdgeCm = Profile.EdgeDistanceCm;
+			AssistSlowFromXY = Here;
+			AssistSlowHeading = Ahead;
+			StepAssistSlowDown();
+		}
 	}
 	// Where a crossing stopped with nothing across, pushing forward again tries again: the robot may have rolled on
 	// closer to the edge than a crossing would begin from, which it can still do.
 	const bool bRetry = RetryHere();
 	if (!bRetry && Profile.EdgeDistanceCm > Assist.TriggerDistanceCm)
 	{
+		return;
+	}
+	// Within reach but still well over the entry speed (the step seen late, or a drive slower to slow than asked): not
+	// begun yet, the slow-down going on -- begun now, its plan could not fit and the crossing would stop the robot hard.
+	// Begun once it is down to a quarter over the entry speed, or at the least distance.
+	if (!bRetry && bAssistSlowing && Assist.EntrySpeedCmS > 0.0f && AssistSlowSpeedCmS > 1.25f * Assist.EntrySpeedCmS
+		&& Profile.EdgeDistanceCm > Assist.MinDistanceCm + 0.5f * (Assist.TriggerDistanceCm - Assist.MinDistanceCm))
+	{
+		UE_LOG(LogRammsCurb, Verbose, TEXT("[Curb] '%s': curb assist: %.0f cm/s, slowing for the step %.0f cm ahead before beginning it"),
+			*GetNameSafe(GetOwner()), AssistSlowSpeedCmS, Profile.EdgeDistanceCm);
 		return;
 	}
 	if (!bRetry && Profile.EdgeDistanceCm < Assist.MinDistanceCm)
@@ -4172,8 +4208,146 @@ void URammsCurbNegotiationController::StepAssist(float DeltaTime)
 	}
 	bAssistStarted = true;
 	bRetriedOnce = false; // the rider's own start, made: a fault in it is tried again once, as any
-	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': curb assist began the crossing (edge %.0f cm ahead)"), *GetNameSafe(GetOwner()),
-		Profile.EdgeDistanceCm);
+	EndAssistSlowDown();
+	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': curb assist began the crossing (edge %.0f cm ahead, %.0f cm/s)"), *GetNameSafe(GetOwner()),
+		Profile.EdgeDistanceCm, AssistSlowSpeedCmS);
+}
+
+namespace
+{
+	/** The drive mode that has the robot, other than Self (a curb controller), on Owner: none while Self has it. */
+	IRammsDriveMode* CurbAssistActiveMode(const AActor* Owner, const UObject* Self)
+	{
+		if (!Owner)
+		{
+			return nullptr;
+		}
+		for (UActorComponent* C : Owner->GetComponents())
+		{
+			IRammsDriveMode* Mode = Cast<IRammsDriveMode>(C);
+			if (Mode && C != Self && Mode->IsDriveModeActive())
+			{
+				return Mode;
+			}
+		}
+		return nullptr;
+	}
+
+	FName CurbAssistSlowRequester()
+	{
+		return FName(TEXT("curb.assist"));
+	}
+} // namespace
+
+bool URammsCurbNegotiationController::AssistSlowPlace(FVector2D& OutXY, FVector2D& OutHeading) const
+{
+	const URammsRobotBaseComponent* Base = EnsureBase();
+	if (!Base || Legs.Num() == 0)
+	{
+		return false;
+	}
+	FVector2D All = FVector2D::ZeroVector, Fronts = FVector2D::ZeroVector, Rears = FVector2D::ZeroVector;
+	int32	  NAll = 0, NFront = 0, NRear = 0;
+	for (const FRammsCurbLeg& Leg : Legs)
+	{
+		FTransform Wheel;
+		if (!Base->GetMotorTransform(Leg.Wheel.MotorId, Wheel))
+		{
+			return false;
+		}
+		const FVector2D XY(Wheel.GetLocation().X, Wheel.GetLocation().Y);
+		All += XY;
+		++NAll;
+		if (Leg.Axle == ERammsCurbAxle::Front)
+		{
+			Fronts += XY;
+			++NFront;
+		}
+		else if (Leg.Axle == ERammsCurbAxle::Rear)
+		{
+			Rears += XY;
+			++NRear;
+		}
+	}
+	if (NFront == 0 || NRear == 0)
+	{
+		return false;
+	}
+	OutXY = All / NAll;
+	OutHeading = Fronts / NFront - Rears / NRear;
+	return OutHeading.Normalize();
+}
+
+void URammsCurbNegotiationController::EndAssistSlowDown()
+{
+	if (bAssistSlowing)
+	{
+		if (IRammsDriveMode* Mode = CurbAssistActiveMode(GetOwner(), this))
+		{
+			Mode->SetDriveSpeedScale(CurbAssistSlowRequester(), 1.0f, 0.0f); // withdrawn
+		}
+	}
+	bAssistSlowing = false;
+	AssistSlowLastTime = -1.0;
+}
+
+void URammsCurbNegotiationController::StepAssistSlowDown()
+{
+	if (!bAssistSlowing)
+	{
+		return;
+	}
+	const AActor*							  Owner = GetOwner();
+	IRammsDriveMode*						  Mode = CurbAssistActiveMode(Owner, this);
+	FVector2D								  Here, Ahead;
+	const bool								  bPlaced = AssistSlowPlace(Here, Ahead);
+	const URammsRobotControlSurfaceComponent* Surface = URammsRobotControlSurfaceComponent::FindGoverningSurface(this);
+	const float								  Forward = Surface ? Surface->GetControlValue(RammsControlIds::Drive::Forward()) : 0.0f;
+	// Not for a robot the rider is not driving forward, nor with curb assist off, nor once the step is reached.
+	const double Along = bPlaced ? FVector2D::DotProduct(Here - AssistSlowFromXY, AssistSlowHeading) : 0.0;
+	const float	 EdgeCm = AssistSlowEdgeCm - static_cast<float>(Along);
+	if (!bPlaced || !Mode || !Assist.bEnabled || Assist.EntrySpeedCmS <= 0.0f || Forward < Stick.EngageFraction || EdgeCm < 0.0f)
+	{
+		EndAssistSlowDown();
+		return;
+	}
+	const float Asked = Mode->GetAskedSpeedCmS();
+	// Braked at the crossing's own deceleration (Tuning.Deceleration), never harder than what the robot's stop brakes at
+	// as it stands now (a differential drive says): a drive asked to go slower slows through its speed loop, not its
+	// stop, and that loop, closed once a frame, follows a gentle curve but not its stop's (at that, the robot was still
+	// at twice the entry speed at the reach).
+	float Decel = Tuning.Deceleration;
+	if (const URammsDifferentialDriveController* Differential = Cast<URammsDifferentialDriveController>(Mode))
+	{
+		Decel = FMath::Min(Decel, Differential->GetStopDecelerationNowCmS2(1.0f));
+	}
+	// Its speed from the way it drives, tick to tick on the backend's clock (the legs' state, which the wheels' own measure
+	// reads, is a crossing's); until there are two ticks, what the stick asks.
+	const URammsRobotBaseComponent* ClockBase = EnsureBase();
+	const double					Now = ClockBase && ClockBase->GetSimulationTime() >= 0.0 ? ClockBase->GetSimulationTime() : (GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0);
+	if (AssistSlowLastTime >= 0.0 && Now > AssistSlowLastTime)
+	{
+		AssistSlowSpeedCmS = static_cast<float>((Along - AssistSlowLastAlong) / (Now - AssistSlowLastTime));
+	}
+	else if (AssistSlowLastTime < 0.0 || Now < AssistSlowLastTime)
+	{
+		AssistSlowSpeedCmS = FMath::Max(0.0f, Asked);
+	}
+	if (Now != AssistSlowLastTime)
+	{
+		AssistSlowLastAlong = Along;
+		AssistSlowLastTime = Now;
+	}
+	const float Speed = FMath::Max(0.0f, AssistSlowSpeedCmS);
+	// (A speed loop asked for less answers later than the drive command a crossing gives: twice the lag a crossing allows.)
+	const float Cap = RammsCurb::AssistEntryCapCmS(EdgeCm, Assist.TriggerDistanceCm, Assist.EntrySpeedCmS, Speed, Decel, 2.0f * RammsCurb::DriveLagSeconds);
+	if (Asked <= 0.0f || Cap >= Asked)
+	{
+		Mode->SetDriveSpeedScale(CurbAssistSlowRequester(), 1.0f, 0.0f); // nothing to slow (kept watching until the next look)
+		return;
+	}
+	// Renewed every tick; lapses on its own a little after it is no longer asked.
+	Mode->SetDriveSpeedScale(CurbAssistSlowRequester(), Cap / Asked, 0.25f);
 }
 
 void URammsCurbNegotiationController::CancelByRider(const FString& Why)

@@ -154,6 +154,10 @@ namespace RammsDrive
 		 *  S-curve's peak), under the switch's own limit; 0: that limit
 		 *  (FRammsDriveStance::LeadMaxMotorRate for a lead). */
 		double MaxRate = 0.0;
+		/** A lead of a stance whose leads move before the hand-over in a change
+		 *  from another drive mode's stance too (FRammsDriveStance::
+		 *  bLeadsBeforeHandOver): in that change's first stage. */
+		bool bBeforeHandOver = false;
 	};
 
 	/** A lead moving less than this (its units: radians for a hinge) is as good
@@ -174,7 +178,8 @@ namespace RammsDrive
 	 * linkage endpoints (the main wheels) go down -- their heights falling, on
 	 * the whole -- the linkage axes first and the motors (the corner legs)
 	 * after; where they go up, the motors first and the linkage axes after.
-	 * With no linkage height moving, all of it in the first stage.
+	 * With no linkage height moving, all of it in the first stage. A channel
+	 * bBeforeHandOver is in the first stage either way.
 	 */
 	void SplitStanceStages(const TArray<FStanceChannel>& Channels, TArray<FStanceChannel>& OutFirst, TArray<FStanceChannel>& OutSecond);
 

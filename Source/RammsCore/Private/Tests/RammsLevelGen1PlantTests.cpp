@@ -17,6 +17,7 @@
 #include "CoreMinimal.h"
 #include "Misc/AutomationTest.h"
 
+#include "Components/BoxComponent.h"
 #include "Components/SceneComponent.h"
 #include "Level/RammsLevelAllocate.h"
 #include "Level/RammsLevelAttitude.h"
@@ -28,6 +29,7 @@
 #include "RammsDifferentialDriveController.h"
 #include "RammsLevelAssistComponent.h"
 #include "RammsRammpGen1CurbController.h"
+#include "RammsRobotControlSurfaceComponent.h"
 #include "Tests/RammsCommandOffsetRig.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -186,7 +188,8 @@ namespace RammsLevelGen1Tests
 		double	  YawDeg = 0.0;
 		double	  TranslatorCm[2] = { 0.0, 0.0 };
 
-		explicit FGen1Rig(bool bWithLevel = true)
+		/** Tune: changes to the curb controller's config before it begins (it reads the lifts' speeds then). */
+		explicit FGen1Rig(bool bWithLevel = true, TFunction<void(FRammsRammpGen1CurbConfig&)> Tune = nullptr)
 			: FRig(Gen1Motors())
 		{
 			if (Actor == nullptr || Base == nullptr)
@@ -218,6 +221,10 @@ namespace RammsLevelGen1Tests
 			Config.FrameBackCm = -5.0f;
 			Config.FrameFrontCm = 55.0f;
 			Config.FrameHalfWidthCm = 15.0f;
+			if (Tune)
+			{
+				Tune(Config);
+			}
 			BeginPlayOf(*Curb);
 			Drive = NewObject<URammsDifferentialDriveController>(Actor, TEXT("Differential"));
 			IRammsDriveMode* DriveMode = Drive;
@@ -2232,6 +2239,655 @@ bool FRammsStopGen1FrontHubs::RunTest(const FString& Parameters)
 			TestTrue(TEXT("...and is still meant"), FRammsRammpGen1CurbTestAccess::IsHoldingHubsUntilDown(*R.Curb));
 		}
 	}
+	return true;
+}
+
+namespace RammsLevelGen1Tests
+{
+	/** What one approach to the curb came to (RunApproach). */
+	struct FApproachRun
+	{
+		bool	bReady = false;		// the rig and its ground were made
+		bool	bTook = false;		// the crossing had the robot (the curb mode active)
+		bool	bClear = false;		// climbing: the front omni wheels' bottom over the curb's top; descending: down on the road
+		bool	bBad = false;		// climbing: they met the face first; descending: the drive wheels' hubs passed the edge first
+		double	TookGapCm = 0.0;	// the gap (the front tyres to the face, or the drive hubs to the edge) as the crossing took over
+		double	TookRoomCm = 0.0;	// ...the room then to its first stop (the front tyres ApproachFirstStopCm short of the face or edge)
+		double	TookSpeedCmS = 0.0; // ...and the robot's speed then
+		double	LeastGapCm = 0.0;	// ...and the least of it until clear
+		double	BadCm = 0.0;		// how far past, at the most
+		FString Ended, Trace;		// the crossing's phase and status at the end; a few frames of the run
+		// From the take-over (s): the chassis at its crossing height; the front tyres more than half a centimetre past the
+		// crossing's first stop (ApproachFirstStopCm short of the face or edge); at the face or edge. Under 0: not.
+		double RaisedAt = -1.0;
+		double PastStopAt = -1.0;
+		double FaceAt = -1.0;
+		double NearAt = -1.0;		  // ...and the front tyres within 10 cm of the face or edge
+		double LeastSpeedCmS = 0.0;	  // the robot's least speed from the take-over until its crossing height
+		double LeastFrontCm = 0.0;	  // ...and its front tyres' least gap to the face or edge till then
+		bool   bPaused = false;		  // the stick let go paused the crossing
+		double SlowAskedCmS = -1.0;	  // the most the drive wheels were told over the three ticks after it began (cm/s)
+		double FirstRestGapCm = -1.0; // the gap as it first came to rest after the take-over (under 0: it did not)
+	};
+
+	/** RunApproach's robot and rider: the lifts' speeds (deg/s), the crossing's style, and the rider letting go of the
+	 *  stick for LetGoSeconds once the front tyres are LetGoAtCm short of the face or edge after the take-over (the stick
+	 *  then drives the crossing; under 0 it does not, and is never let go). */
+	struct FApproachTune
+	{
+		float  ElevatorDegS = 4.0f;
+		float  FrontArmDegS = 6.0f;
+		bool   bStepped = false;
+		double LetGoAtCm = -1.0;
+		double LetGoSeconds = 1.0;
+		/** From the take-over the lifts follow what they are told this far behind (s; a servo's lag, taken as first order;
+		 *  0: at once), or with bLiftsStall stay where they were whatever they are told (stalled servos). */
+		double LiftLagSeconds = 0.0;
+		bool   bLiftsStall = false;
+	};
+
+	constexpr float	 ApproachStepCm = 14.0f;	 // the front omni wheels start 5.5 cm under its top
+	constexpr double ApproachFaceX = 400.0;		 // the curb's face, climbing; the platform's edge, descending (square to +X)
+	constexpr double ApproachLagSeconds = 0.25;	 // the robot: how far its chassis runs behind its drive's command (s)
+	constexpr float	 ApproachBrakeCmS2 = 212.0f; // ...and the most it brakes at: what its drive's stop is authored at
+	constexpr double ApproachFirstStopCm = 5.0;	 // a crossing's first stop: the front tyres this short until its crossing height
+
+	/**
+	 * The made-up robot of the Gen1 kind rolling at Speed (cm/s) toward a curb ApproachStepCm high (bClimb) or off a
+	 * platform's edge, the front omni wheels' tyres StartCm short of it, at Fps frames a second, the rider's stick held
+	 * forward. With bAssist curb assist starts the crossing; else it is asked for by hand (StartCrossing) once the tyres
+	 * are AskCm short. The ground is two boxes the controller traces; the robot is driven along it by hand, at the
+	 * rider's speed until the crossing has it, then as the crossing's command asks (the drive wheels' speed command, or
+	 * with them let go, the front omni wheels'), through a first-order lag of ApproachLagSeconds, braking no harder than
+	 * ApproachBrakeCmS2, its bodies posed where the lifts' commands put them, level on its drive wheels. The lifts are
+	 * slow (the elevators 4 deg/s, the front arm 6, unless Tune says), so that a crossing taken over fast must stop short
+	 * and wait for them, or roll on slowly enough to get there as they arrive: about three and a half seconds to its
+	 * crossing height.
+	 */
+	FApproachRun RunApproach(bool bClimb, double Fps, double Speed, double StartCm, bool bAssist, double AskCm = -1.0, const FApproachTune& Tune = FApproachTune())
+	{
+		FApproachRun Out;
+		FGen1Rig	 R(/*bWithLevel=*/false, [&Tune](FRammsRammpGen1CurbConfig& Config) {
+			Config.ElevatorSpeedDegS = Tune.ElevatorDegS;
+			Config.FrontArmSpeedDegS = Tune.FrontArmDegS;
+		});
+		if (!R.IsReady())
+		{
+			return Out;
+		}
+		const auto Box = [&R](const FVector& Centre, const FVector& Extent) {
+			AActor*		   Ground = R.World->SpawnActor<AActor>();
+			UBoxComponent* Shape = NewObject<UBoxComponent>(Ground, TEXT("Ground"));
+			Shape->SetBoxExtent(Extent);
+			Shape->SetCollisionProfileName(TEXT("BlockAll"));
+			Shape->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+			Ground->SetRootComponent(Shape);
+			Shape->SetWorldLocation(Centre);
+			Shape->RegisterComponent();
+		};
+		Box(FVector(ApproachFaceX, 0.0, -50.0), FVector(1500.0, 600.0, 50.0));
+		Box(FVector(bClimb ? ApproachFaceX + 750.0 : ApproachFaceX - 750.0, 0.0, 0.5 * (ApproachStepCm - 50.0)), FVector(750.0, 600.0, 0.5 * (ApproachStepCm + 50.0)));
+		R.World->Tick(LEVELTICK_All, 0.01f); // (the scene's queries see what was added)
+		const auto GroundAt = [bClimb](double X) { return (bClimb ? X >= ApproachFaceX : X <= ApproachFaceX) ? static_cast<double>(ApproachStepCm) : 0.0; };
+		{
+			FHitResult			  Hit;
+			FCollisionQueryParams Params;
+			const double		  Probe = ApproachFaceX + (bClimb ? 20.0 : -20.0);
+			if (!R.World->LineTraceSingleByChannel(Hit, FVector(Probe, 0.0, 100.0), FVector(Probe, 0.0, -100.0), ECC_Visibility, Params)
+				|| !FMath::IsNearlyEqual(Hit.ImpactPoint.Z, GroundAt(Probe), 0.1))
+			{
+				return Out;
+			}
+		}
+		URammsRobotControlSurfaceComponent* Surface = NewObject<URammsRobotControlSurfaceComponent>(R.Actor, TEXT("Surface"));
+		Surface->RegisterComponent();
+		static_cast<UActorComponent*>(Surface)->BeginPlay();
+		Surface->RebuildControlSurface();
+		R.Curb->Assist.bEnabled = bAssist;
+		// (The stick drives the crossing once begun: looked at only where the rider lets go of it.)
+		const bool bLetGo = Tune.LetGoAtCm >= 0.0;
+		R.Curb->Stick.bRequired = bLetGo;
+		if (Tune.bStepped)
+		{
+			R.Curb->Style = ERammsRammpGen1CurbStyle::Stepped;
+		}
+		R.Drive->BrakeDeceleration = ApproachBrakeCmS2;
+		Out.bReady = true;
+		IRammsDriveMode* CurbMode = R.Curb;
+		const double	 Dt = 1.0 / Fps;
+		double			 X = ApproachFaceX - StartCm - FrontX - SmallRadius;
+		double			 V = Speed;
+		bool			 bAsked = false;
+		double			 TookAt = 0.0, LetGoAt = -1.0;
+		bool			 bLagging = false;
+		double			 LiftAt[4] = { 0.0, 0.0, 0.0, 0.0 };
+		Out.LeastGapCm = TNumericLimits<double>::Max();
+		Out.LeastSpeedCmS = Out.LeastFrontCm = TNumericLimits<double>::Max();
+		R.Log->SimTime = 50.0;
+		for (int32 Frame = 0; Frame < FMath::RoundToInt32(40.0 * Fps); ++Frame)
+		{
+			R.Log->SimTime += Dt;
+			// The wheels turn at the robot's speed (a joint's rate; the made-up robot's motors all turn forward).
+			for (const TCHAR* Wheel : { TEXT("drive_l"), TEXT("drive_r") })
+			{
+				R.Log->Rates.Add(Wheel, static_cast<float>(V / DriveRadius));
+			}
+			for (const TCHAR* Wheel : { TEXT("front_omni_l"), TEXT("front_omni_r") })
+			{
+				R.Log->Rates.Add(Wheel, static_cast<float>(V / SmallRadius));
+			}
+			R.Origin = FVector(X, 0.0, 30.0);
+			R.PoseAt(FVector2D::ZeroVector);
+			const double DriveBottom = DriveHeight(R.Effective(ElevatorL));
+			const double ZRef = GroundAt(X + DriveX) - DriveBottom;
+			const double FrontBottom = ZRef + FrontHeight(R.Effective(FrontArm));
+			const auto	 Lift = [&R](const TCHAR* Name, double Z) {
+				  USceneComponent* Body = R.Bodies.FindRef(Name);
+				  Body->SetWorldLocation(FVector(Body->GetComponentLocation().X, Body->GetComponentLocation().Y, Z));
+			};
+			Lift(TEXT("drive_wheel_l"), ZRef + DriveBottom + DriveRadius);
+			Lift(TEXT("drive_wheel_r"), ZRef + DriveBottom + DriveRadius);
+			Lift(TEXT("front_omni_l"), FrontBottom + SmallRadius);
+			Lift(TEXT("front_omni_r"), FrontBottom + SmallRadius);
+			Lift(TEXT("rear_omni_l"), ZRef + RearHeight(R.Effective(RearLift)) + SmallRadius);
+			Lift(TEXT("rear_omni_r"), ZRef + RearHeight(R.Effective(RearLift)) + SmallRadius);
+			Lift(TEXT("chassis"), ZRef + 30.0);
+			// Where it stands: the front omni wheels' tyres' foremost point and their bottom; the drive wheels' hubs.
+			const double FrontLead = X + FrontX + SmallRadius;
+			const double DriveHub = X + DriveX;
+			const double Gap = bClimb ? ApproachFaceX - FrontLead : ApproachFaceX - DriveHub;
+			Out.bClear |= bClimb ? FrontBottom >= ApproachStepCm : (FrontLead > ApproachFaceX + SmallRadius && FrontBottom <= 0.8);
+			if (!Out.bClear)
+			{
+				Out.LeastGapCm = FMath::Min(Out.LeastGapCm, Gap);
+				if (Gap < 0.0)
+				{
+					Out.bBad = true;
+					Out.BadCm = FMath::Max(Out.BadCm, -Gap);
+				}
+			}
+			if (bClimb ? FrontLead > ApproachFaceX + 5.0 : (Out.bClear && !Out.bBad))
+			{
+				break; // over the curb's face; or the front omni wheels down on the road, the drive wheels short of the edge
+			}
+			if (Frame % FMath::Max(1, FMath::RoundToInt32(Fps / 4.0)) == 0)
+			{
+				Out.Trace += FString::Printf(TEXT("\n  %.2fs x %.1f v %.1f front lead %.1f bottom %.1f, drive hub %.1f, %s"), Frame * Dt, X, V, FrontLead - ApproachFaceX,
+					FrontBottom, DriveHub - ApproachFaceX, *R.Curb->GetStatus());
+			}
+			if (Out.bTook)
+			{
+				// Taken over: when it is at its crossing height (the phase on from levelling), past its first stop, at the
+				// face or edge; how slow it went until its crossing height.
+				const double				   Since = Frame * Dt - TookAt;
+				const ERammsRammpGen1CurbPhase Phase = FRammsRammpGen1CurbTestAccess::GetPhase(*R.Curb);
+				if (Out.RaisedAt < 0.0 && Phase != ERammsRammpGen1CurbPhase::Idle && Phase != ERammsRammpGen1CurbPhase::Level)
+				{
+					Out.RaisedAt = Since;
+				}
+				if (Out.PastStopAt < 0.0 && FrontLead > ApproachFaceX - ApproachFirstStopCm + 0.5)
+				{
+					Out.PastStopAt = Since;
+				}
+				if (Out.FaceAt < 0.0 && FrontLead >= ApproachFaceX)
+				{
+					Out.FaceAt = Since;
+				}
+				if (Out.NearAt < 0.0 && FrontLead >= ApproachFaceX - 10.0)
+				{
+					Out.NearAt = Since;
+				}
+				if (Out.FirstRestGapCm < 0.0 && V < 0.5)
+				{
+					Out.FirstRestGapCm = FMath::Max(0.0, Gap);
+				}
+				if (Out.RaisedAt < 0.0)
+				{
+					Out.LeastSpeedCmS = FMath::Min(Out.LeastSpeedCmS, V);
+					Out.LeastFrontCm = FMath::Min(Out.LeastFrontCm, ApproachFaceX - FrontLead);
+				}
+				if (bLetGo && LetGoAt < 0.0 && ApproachFaceX - FrontLead <= Tune.LetGoAtCm)
+				{
+					LetGoAt = Frame * Dt;
+				}
+				Out.bPaused |= FRammsRammpGen1CurbTestAccess::IsStickPaused(*R.Curb);
+			}
+			// The rider holds the stick forward; where told, lets go of it a while.
+			const float Stick = LetGoAt >= 0.0 && Frame * Dt < LetGoAt + Tune.LetGoSeconds ? 0.0f : 1.0f;
+			Surface->SetControl(RammsControlIds::Drive::Forward(), Stick);
+			if (bLetGo && CurbMode->IsDriveModeActive())
+			{
+				static_cast<IRammsControlContributor*>(R.Curb)->ApplyControl(RammsControlIds::Drive::Forward(), Stick);
+			}
+			if (!bAssist && !bAsked && AskCm >= 0.0 && ApproachFaceX - FrontLead <= AskCm)
+			{
+				bAsked = true;
+				FString Why;
+				R.Curb->StartCrossing(Why);
+			}
+			R.CurbTick(static_cast<float>(Dt));
+			if ((Tune.bLiftsStall || Tune.LiftLagSeconds > 0.0) && CurbMode->IsDriveModeActive())
+			{
+				// From where they were as the crossing took over, after (or never to) what they are told: the difference an
+				// offset on their commands, so that the joints read where they are.
+				const TArray<FName> Ids = FGen1Rig::Lifts();
+				if (!bLagging)
+				{
+					bLagging = true;
+					R.Base->ClaimCommandOffsetLayer(R.Layer(), Ids);
+					for (int32 Index = 0; Index < 4; ++Index)
+					{
+						LiftAt[Index] = R.Effective(Ids[Index]);
+					}
+				}
+				for (int32 Index = 0; Index < 4; ++Index)
+				{
+					if (!Tune.bLiftsStall)
+					{
+						LiftAt[Index] += (R.Baseline(Ids[Index]) - LiftAt[Index]) * (1.0 - FMath::Exp(-Dt / Tune.LiftLagSeconds));
+					}
+					R.Base->SetMotorCommandOffset(Ids[Index], static_cast<float>(LiftAt[Index] - R.Baseline(Ids[Index])), R.Layer());
+				}
+			}
+			R.Tick(static_cast<float>(Dt));
+			if (!Out.bTook && CurbMode->IsDriveModeActive())
+			{
+				Out.bTook = true;
+				TookAt = Frame * Dt;
+				Out.TookGapCm = Gap;
+				Out.TookRoomCm = ApproachFaceX - FrontLead - ApproachFirstStopCm;
+				Out.TookSpeedCmS = V;
+			}
+			if (CurbMode->IsDriveModeActive())
+			{
+				float  Rate = 0.0f;
+				double Asked = V;
+				if (R.Base->GetMotorVelocityCommand(TEXT("drive_l"), Rate))
+				{
+					Asked = Rate * DriveRadius;
+				}
+				else if (R.Base->GetMotorVelocityCommand(TEXT("front_omni_l"), Rate))
+				{
+					Asked = Rate * SmallRadius;
+				}
+				if (Frame * Dt - TookAt > 1.5 * Dt && Frame * Dt - TookAt < 4.5 * Dt)
+				{
+					Out.SlowAskedCmS = FMath::Max(Out.SlowAskedCmS, Asked);
+				}
+				const double Change = (Asked - V) * (1.0 - FMath::Exp(-Dt / ApproachLagSeconds));
+				V = FMath::Max(0.0, V + FMath::Clamp(Change, -ApproachBrakeCmS2 * Dt, ApproachBrakeCmS2 * Dt));
+			}
+			X += V * Dt;
+		}
+		Out.Ended = FString::Printf(TEXT("[%s: %s]"), *UEnum::GetValueAsString(FRammsRammpGen1CurbTestAccess::GetPhase(*R.Curb)), *R.Curb->GetStatus());
+		return Out;
+	}
+
+	/** A crossing taken over on the move: when it got to its crossing height, past its first stop and to the face or edge,
+	 *  and how slowly it went till then. With bExpectRoll, its lifts at its crossing height in time for it to roll on to its
+	 *  first stop as they get there: it was not brought to rest before its crossing height, and its front tyres went no
+	 *  further than its first stop before then. */
+	void TestRolledThrough(FAutomationTestBase& Test, const FString& Case, const FApproachRun& Run, bool bExpectRoll)
+	{
+		Test.AddInfo(FString::Printf(TEXT("%s: at its crossing height %.2f s after the take-over, past its first stop %.2f s, the front tyres at the face or edge %.2f s; "
+										  "least speed till its crossing height %.1f cm/s"),
+			*Case, Run.RaisedAt, Run.PastStopAt, Run.FaceAt, Run.LeastSpeedCmS));
+		if (!bExpectRoll)
+		{
+			return;
+		}
+		Test.TestTrue(*FString::Printf(TEXT("%s: the front tyres not past the crossing's first stop before its crossing height (there %.2f s, past %.2f s)"), *Case, Run.RaisedAt,
+						  Run.PastStopAt),
+			Run.RaisedAt >= 0.0 && (Run.PastStopAt < 0.0 || Run.PastStopAt >= Run.RaisedAt));
+		Test.TestTrue(*FString::Printf(TEXT("%s: rolled on, not brought to rest before its crossing height (least %.1f cm/s)"), *Case, Run.LeastSpeedCmS),
+			Run.LeastSpeedCmS >= 2.0);
+	}
+} // namespace RammsLevelGen1Tests
+
+// Catches: curb assist starting a crossing on the move at the same distance whatever the speed (and that distance taken
+// from the front omni wheels' hubs, not their tyres), or with no allowance for the chassis running on behind the
+// crossing's command: from a full stick the front omni wheels met a curb's face before they were up, and going down
+// the drive wheels rolled off the edge before the front omni wheels were down. Each way, from a walk to past the top
+// speed (a full-stick start runs over it), at 16 and 30 frames a second, each started a few centimetres apart so that
+// some look ahead falls just short of where it would start the crossing (RunApproach). The crossing must also have been
+// begun with room for the robot to stop short of its first stop at its own braking, the take-over's ticks and the
+// chassis' lag run at speed (catches the room measured from the front omni wheels' hubs rather than their tyres, or no
+// allowance for the take-over, even where this plant's margins keep the tyres off the face).
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbGen1AssistApproach, "Ramms.Curb.RammpGen1.AssistBeginsInTimeToStopShortOfTheCurb",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbGen1AssistApproach::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelGen1Tests;
+	int32 Cases = 0;
+	for (const bool bClimb : { true, false })
+	{
+		for (const double Fps : { 16.0, 30.0 })
+		{
+			for (const double Speed : { 30.0, 60.0, 90.0, 120.0, 150.0 })
+			{
+				for (const double Offset : { 0.0, 2.5, 5.0, 7.5, 10.0, 12.5 })
+				{
+					const FString	   Case = FString::Printf(TEXT("%s at %.0f cm/s, %.0f frames a second, started %.1f cm on"), bClimb ? TEXT("climbing") : TEXT("descending"), Speed, Fps, Offset);
+					const FApproachRun Run = RunApproach(bClimb, Fps, Speed, 140.0 + Speed - Offset, /*bAssist=*/true);
+					if (!TestTrue(*FString::Printf(TEXT("%s: the made-up robot and its ground can be traced"), *Case), Run.bReady))
+					{
+						return false;
+					}
+					++Cases;
+					// Its lifts some three and a half seconds from its crossing height: curb assist takes it over at a walk with
+					// room to roll on to its first stop as they get there; faster, where its look ahead falls late the room left
+					// takes a near stop to use up that long, and it brakes to rest there (checked with room to spare in
+					// ACrossingBegunOnTheMoveBrakesShortOfTheCurb).
+					TestRolledThrough(*this, Case, Run, /*bExpectRoll=*/Speed <= 60.0);
+					if (Run.bBad || !Run.bClear)
+					{
+						AddInfo(Case + Run.Trace);
+					}
+					// The room a stop from the take-over needs: on at the speed for the take-over's two ticks (selected, begun;
+					// the first command the tick after) and the chassis' lag, then braked at the robot's own braking.
+					const double StopNeedCm = Run.TookSpeedCmS * (2.0 / Fps + ApproachLagSeconds) + FMath::Square(Run.TookSpeedCmS) / (2.0 * ApproachBrakeCmS2);
+					AddInfo(FString::Printf(TEXT("%s: taken over %.1f cm short at %.0f cm/s (room %.1f to the first stop, a stop needs %.1f), at least %.1f cm short%s"), *Case, Run.TookGapCm,
+						Run.TookSpeedCmS, Run.TookRoomCm, StopNeedCm, Run.LeastGapCm, Run.bBad ? *FString::Printf(TEXT(", %.1f cm past"), Run.BadCm) : TEXT("")));
+					TestTrue(*FString::Printf(TEXT("%s: curb assist began the crossing on the move %s"), *Case, *Run.Ended), Run.bTook);
+					TestTrue(*FString::Printf(TEXT("%s: begun with room to stop short of the crossing's first stop at the robot's braking (room %.1f cm, needs %.1f)"), *Case,
+								 Run.TookRoomCm, StopNeedCm),
+						Run.TookRoomCm >= StopNeedCm - 0.25);
+					TestTrue(*FString::Printf(TEXT("%s: %s (taken over %.0f cm short, at least %.1f cm short%s) %s"), *Case,
+								 bClimb ? TEXT("the front omni wheels never met the curb's face before they cleared its top")
+										: TEXT("the drive wheels' hubs stayed short of the edge until the front omni wheels were down"),
+								 Run.TookGapCm, Run.LeastGapCm, Run.bBad ? *FString::Printf(TEXT("; %.1f cm past"), Run.BadCm) : TEXT(""), *Run.Ended),
+						!Run.bBad && Run.bClear);
+				}
+			}
+		}
+	}
+	TestEqual(TEXT("every case was run"), Cases, 120);
+	return true;
+}
+
+// Catches: a crossing taken over on the move slowing no harder than its own gentle law (three times BlendAccelCmS2), not
+// at what the robot stops at, or braked toward its stops with no allowance for the chassis running on behind its
+// command: asked for by hand at speed with only the room a stop at the robot's braking needs (the take-over's two ticks
+// and the chassis' lag run at speed, then braked to rest a few centimetres short of the crossing's first stop), it ran
+// the front omni wheels into the curb's face, or the drive wheels off the edge. Each way, at 90 to 150 cm/s, 16 and
+// 30 frames a second. Then, the rolling on through a stop: with room to spare it does not stop where its lifts will
+// be there in time (and stays short of the stop till they are); with its lifts slow it still brakes to rest and waits;
+// let go of the stick mid-roll it stops short; and the stepped style, which brakes at once, also stops short.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbGen1BegunOnTheMove, "Ramms.Curb.RammpGen1.ACrossingBegunOnTheMoveBrakesShortOfTheCurb",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbGen1BegunOnTheMove::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelGen1Tests;
+	int32 Cases = 0;
+	for (const bool bClimb : { true, false })
+	{
+		for (const double Fps : { 16.0, 30.0 })
+		{
+			for (const double Speed : { 90.0, 120.0, 150.0 })
+			{
+				const FString Case = FString::Printf(TEXT("%s at %.0f cm/s, %.0f frames a second"), bClimb ? TEXT("climbing") : TEXT("descending"), Speed, Fps);
+				// Asked with the front omni wheels' tyres only this far short of the edge: the crossing's first stop, 5 cm
+				// short until the chassis is at its crossing height, and the room to it the take-over's two ticks and the lag
+				// at speed need, then braked at the robot's stop, 3 cm in hand.
+				const double	   Need = Speed * (2.0 / Fps + ApproachLagSeconds) + Speed * Speed / (2.0 * ApproachBrakeCmS2) + 3.0;
+				const FApproachRun Run = RunApproach(bClimb, Fps, Speed, 5.0 + Need + Speed * 0.5, /*bAssist=*/false, 5.0 + Need);
+				if (!TestTrue(*FString::Printf(TEXT("%s: the made-up robot and its ground can be traced"), *Case), Run.bReady))
+				{
+					return false;
+				}
+				++Cases;
+				TestRolledThrough(*this, Case, Run, /*bExpectRoll=*/false);
+				if (Run.bBad || !Run.bClear)
+				{
+					AddInfo(Case + Run.Trace);
+				}
+				AddInfo(FString::Printf(TEXT("%s: asked %.1f cm short, taken over %.1f cm short, at least %.1f cm short%s"), *Case, 5.0 + Need, Run.TookGapCm, Run.LeastGapCm,
+					Run.bBad ? *FString::Printf(TEXT(", %.1f cm past"), Run.BadCm) : TEXT("")));
+				TestTrue(*FString::Printf(TEXT("%s: the crossing began %s"), *Case, *Run.Ended), Run.bTook);
+				TestTrue(*FString::Printf(TEXT("%s: %s (at least %.1f cm short%s) %s"), *Case,
+							 bClimb ? TEXT("the front omni wheels never met the curb's face before they cleared its top")
+									: TEXT("the drive wheels' hubs stayed short of the edge until the front omni wheels were down"),
+							 Run.LeastGapCm, Run.bBad ? *FString::Printf(TEXT("; %.1f cm past"), Run.BadCm) : TEXT(""), *Run.Ended),
+					!Run.bBad && Run.bClear);
+			}
+		}
+	}
+	TestEqual(TEXT("every case was run"), Cases, 12);
+
+	// Asked for with 40 cm to spare over that (as far as the look ahead reaches: up to 120 cm/s), so that it would reach
+	// its first stop seconds before its lifts have it at its crossing height: it rolls on to get there as they do, never
+	// brought to rest, never past it before then. Catches: braking to rest at a stop whose wait the lifts will have ended
+	// by the time it gets there.
+	int32 Spare = 0;
+	for (const bool bClimb : { true, false })
+	{
+		for (const double Fps : { 16.0, 30.0 })
+		{
+			for (const double Speed : { 60.0, 90.0, 120.0 })
+			{
+				const FString	   Case = FString::Printf(TEXT("40 cm to spare, %s at %.0f cm/s, %.0f frames a second"), bClimb ? TEXT("climbing") : TEXT("descending"), Speed, Fps);
+				const double	   Need = Speed * (2.0 / Fps + ApproachLagSeconds) + Speed * Speed / (2.0 * ApproachBrakeCmS2) + 3.0 + 40.0;
+				const FApproachRun Run = RunApproach(bClimb, Fps, Speed, 5.0 + Need + Speed * 0.5, /*bAssist=*/false, 5.0 + Need);
+				if (!TestTrue(*FString::Printf(TEXT("%s: the made-up robot and its ground can be traced"), *Case), Run.bReady))
+				{
+					return false;
+				}
+				++Spare;
+				if (Run.bBad || !Run.bClear)
+				{
+					AddInfo(Case + Run.Trace);
+				}
+				TestTrue(*FString::Printf(TEXT("%s: the crossing began %s"), *Case, *Run.Ended), Run.bTook);
+				TestTrue(*FString::Printf(TEXT("%s: no contact (at least %.1f cm short%s) %s"), *Case, Run.LeastGapCm, Run.bBad ? *FString::Printf(TEXT("; %.1f cm past"), Run.BadCm) : TEXT(""),
+							 *Run.Ended),
+					!Run.bBad && Run.bClear);
+				TestRolledThrough(*this, Case, Run, /*bExpectRoll=*/true);
+			}
+		}
+	}
+	TestEqual(TEXT("every case with room to spare was run"), Spare, 12);
+
+	// Its lifts too slow to be at its crossing height by the time it gets to its first stop at anything but a creep (the
+	// elevators at 0.8 deg/s: about seventeen seconds): it still brakes to rest at that stop, as its braking curve has it
+	// (within the centimetre or two that curve runs over from a full-stick take-over: its front tyres at least 1.5 cm short
+	// of the face or edge), and waits there. Catches: a roll on through a stop whose lifts will not be there in time (held
+	// only by the bound, half a centimetre short of the face or edge), or no floor under how slowly it rolls.
+	int32 Slow = 0;
+	for (const bool bClimb : { true, false })
+	{
+		for (const double Fps : { 16.0, 30.0 })
+		{
+			const double  Speed = 120.0;
+			const FString Case = FString::Printf(TEXT("its lifts slow, %s at %.0f cm/s, %.0f frames a second"), bClimb ? TEXT("climbing") : TEXT("descending"), Speed, Fps);
+			const double  Need = Speed * (2.0 / Fps + ApproachLagSeconds) + Speed * Speed / (2.0 * ApproachBrakeCmS2) + 3.0;
+			FApproachTune Tune;
+			Tune.ElevatorDegS = 0.8f;
+			const FApproachRun Run = RunApproach(bClimb, Fps, Speed, 5.0 + Need + Speed * 0.5, /*bAssist=*/false, 5.0 + Need, Tune);
+			if (!TestTrue(*FString::Printf(TEXT("%s: the made-up robot and its ground can be traced"), *Case), Run.bReady))
+			{
+				return false;
+			}
+			++Slow;
+			if (Run.bBad || !Run.bClear)
+			{
+				AddInfo(Case + Run.Trace);
+			}
+			AddInfo(FString::Printf(TEXT("%s: at its crossing height %.2f s after the take-over, past its first stop %.2f s; till then least speed %.1f cm/s, the front tyres at "
+										 "least %.1f cm short of the face or edge; at least %.1f cm short%s"),
+				*Case, Run.RaisedAt, Run.PastStopAt, Run.LeastSpeedCmS, Run.LeastFrontCm, Run.LeastGapCm, Run.bBad ? *FString::Printf(TEXT(", %.1f cm past"), Run.BadCm) : TEXT("")));
+			TestTrue(*FString::Printf(TEXT("%s: the crossing began %s"), *Case, *Run.Ended), Run.bTook);
+			TestTrue(*FString::Printf(TEXT("%s: went on to its first stop at its own pace (within 10 cm of the face or edge %.2f s after the take-over) and braked to rest there to wait for its crossing height (least %.1f cm/s), its front tyres short of the face or edge (at least %.1f cm)"),
+						 *Case, Run.NearAt, Run.LeastSpeedCmS, Run.LeastFrontCm),
+				Run.RaisedAt >= 0.0 && Run.NearAt >= 0.0 && Run.NearAt < 4.0 && Run.NearAt < Run.RaisedAt && Run.LeastSpeedCmS < 1.0 && Run.LeastFrontCm >= 1.5);
+			TestTrue(*FString::Printf(TEXT("%s: no contact (at least %.1f cm short%s) %s"), *Case, Run.LeastGapCm, Run.bBad ? *FString::Printf(TEXT("; %.1f cm past"), Run.BadCm) : TEXT(""),
+						 *Run.Ended),
+				!Run.bBad && Run.bClear);
+		}
+	}
+	TestEqual(TEXT("every slow-lift case was run"), Slow, 4);
+
+	// Its lifts a little slow (the elevators at 2.4 deg/s: about six seconds), asked for with only a stop's room at 90 and
+	// 120 cm/s: from that speed with that room it could only get to its first stop as they arrive at a creep under its
+	// floor, so it brakes to rest there as the stop's braking curve has it (its front tyres at least 1.5 cm short of the
+	// face or edge) and waits. Catches: a roll through a stop that it cannot slow down for in time (it would run on past
+	// it, held only by the bound, half a centimetre short of the face or edge).
+	int32 Little = 0;
+	for (const bool bClimb : { true, false })
+	{
+		for (const double Fps : { 16.0, 30.0 })
+		{
+			for (const double Speed : { 90.0, 120.0 })
+			{
+				const FString Case = FString::Printf(TEXT("its lifts a little slow, %s at %.0f cm/s, %.0f frames a second"), bClimb ? TEXT("climbing") : TEXT("descending"), Speed, Fps);
+				const double  Need = Speed * (2.0 / Fps + ApproachLagSeconds) + Speed * Speed / (2.0 * ApproachBrakeCmS2) + 3.0;
+				FApproachTune Tune;
+				Tune.ElevatorDegS = 2.4f;
+				const FApproachRun Run = RunApproach(bClimb, Fps, Speed, 5.0 + Need + Speed * 0.5, /*bAssist=*/false, 5.0 + Need, Tune);
+				if (!TestTrue(*FString::Printf(TEXT("%s: the made-up robot and its ground can be traced"), *Case), Run.bReady))
+				{
+					return false;
+				}
+				++Little;
+				if (Run.bBad || !Run.bClear)
+				{
+					AddInfo(Case + Run.Trace);
+				}
+				AddInfo(FString::Printf(TEXT("%s: at its crossing height %.2f s after the take-over, past its first stop %.2f s; till then least speed %.1f cm/s, the front tyres at least %.1f cm short of the face or edge; at least %.1f cm short%s %s"),
+					*Case, Run.RaisedAt, Run.PastStopAt, Run.LeastSpeedCmS, Run.LeastFrontCm, Run.LeastGapCm, Run.bBad ? *FString::Printf(TEXT(", %.1f cm past"), Run.BadCm) : TEXT(""), *Run.Ended));
+				TestTrue(*FString::Printf(TEXT("%s: the crossing began %s"), *Case, *Run.Ended), Run.bTook);
+				TestTrue(*FString::Printf(TEXT("%s: braked to rest to wait for its crossing height (least %.1f cm/s), its front tyres held short of the face or edge (at least %.1f cm)"), *Case,
+							 Run.LeastSpeedCmS, Run.LeastFrontCm),
+					Run.RaisedAt >= 0.0 && Run.LeastSpeedCmS < 1.0 && Run.LeastFrontCm >= 1.5);
+				TestTrue(*FString::Printf(TEXT("%s: no contact (at least %.1f cm short%s) %s"), *Case, Run.LeastGapCm, Run.bBad ? *FString::Printf(TEXT("; %.1f cm past"), Run.BadCm) : TEXT(""), *Run.Ended),
+					!Run.bBad && Run.bClear);
+			}
+		}
+	}
+	TestEqual(TEXT("every little-slow case was run"), Little, 8);
+
+	// With that room to spare, the rider lets go of the stick a second while it rolls on, at places from well short of its
+	// first stop to past it: it pauses (braked) and stops short, then goes on when held forward again. Catches: a roll too
+	// fast near a stop to stop short of the face or edge when it must, or one that passes its first stop before its
+	// crossing height.
+	int32 Paused = 0;
+	for (const bool bClimb : { true, false })
+	{
+		for (const double Fps : { 16.0, 30.0 })
+		{
+			for (const double LetGoAtCm : { 40.0, 20.0, 10.0, 6.0, 3.0 })
+			{
+				const double  Speed = 120.0;
+				const FString Case = FString::Printf(TEXT("let go %.0f cm short, %s at %.0f cm/s, %.0f frames a second"), LetGoAtCm, bClimb ? TEXT("climbing") : TEXT("descending"), Speed, Fps);
+				const double  Need = Speed * (2.0 / Fps + ApproachLagSeconds) + Speed * Speed / (2.0 * ApproachBrakeCmS2) + 3.0 + 40.0;
+				FApproachTune Tune;
+				Tune.LetGoAtCm = LetGoAtCm;
+				const FApproachRun Run = RunApproach(bClimb, Fps, Speed, 5.0 + Need + Speed * 0.5, /*bAssist=*/false, 5.0 + Need, Tune);
+				if (!TestTrue(*FString::Printf(TEXT("%s: the made-up robot and its ground can be traced"), *Case), Run.bReady))
+				{
+					return false;
+				}
+				++Paused;
+				if (Run.bBad || !Run.bClear)
+				{
+					AddInfo(Case + Run.Trace);
+				}
+				AddInfo(FString::Printf(TEXT("%s: at least %.1f cm short%s; at its crossing height %.2f s, past its first stop %.2f s"), *Case, Run.LeastGapCm,
+					Run.bBad ? *FString::Printf(TEXT(", %.1f cm past"), Run.BadCm) : TEXT(""), Run.RaisedAt, Run.PastStopAt));
+				TestTrue(*FString::Printf(TEXT("%s: the crossing began %s"), *Case, *Run.Ended), Run.bTook);
+				TestTrue(*FString::Printf(TEXT("%s: the stick let go paused it"), *Case), Run.bPaused);
+				TestTrue(*FString::Printf(TEXT("%s: never past its first stop before its crossing height (there %.2f s, past %.2f s)"), *Case, Run.RaisedAt, Run.PastStopAt),
+					Run.RaisedAt >= 0.0 && (Run.PastStopAt < 0.0 || Run.PastStopAt >= Run.RaisedAt));
+				TestTrue(*FString::Printf(TEXT("%s: no contact, and on across once held forward again (at least %.1f cm short%s) %s"), *Case, Run.LeastGapCm,
+							 Run.bBad ? *FString::Printf(TEXT("; %.1f cm past"), Run.BadCm) : TEXT(""), *Run.Ended),
+					!Run.bBad && Run.bClear);
+			}
+		}
+	}
+	TestEqual(TEXT("every let-go case was run"), Paused, 20);
+
+	// With that room to spare, climbing, the lifts do not do as they are told: their servos run 2 s behind (the front
+	// omni wheels clear the curb that much after the crossing foresees), or stall as it takes over (they never rise,
+	// though the crossing's commands have them up and it is at its crossing height by them). It rolls on toward the curb
+	// as for lifts that come, and stops short of the face all the same, then goes on once they are up (stalled, it waits
+	// and faults). Catches: a roll through a stop with nothing to stop it short of the face should what it waits for not
+	// come when foreseen.
+	int32 Failing = 0;
+	for (const bool bStall : { false, true })
+	{
+		for (const double Fps : { 16.0, 30.0 })
+		{
+			for (const double Speed : { 60.0, 90.0, 120.0 })
+			{
+				const FString Case = FString::Printf(TEXT("the lifts %s, climbing at %.0f cm/s, %.0f frames a second"), bStall ? TEXT("stalled") : TEXT("2 s behind"), Speed, Fps);
+				const double  Need = Speed * (2.0 / Fps + ApproachLagSeconds) + Speed * Speed / (2.0 * ApproachBrakeCmS2) + 3.0 + 40.0;
+				FApproachTune Tune;
+				Tune.bLiftsStall = bStall;
+				Tune.LiftLagSeconds = 2.0;
+				const FApproachRun Run = RunApproach(/*bClimb=*/true, Fps, Speed, 5.0 + Need + Speed * 0.5, /*bAssist=*/false, 5.0 + Need, Tune);
+				if (!TestTrue(*FString::Printf(TEXT("%s: the made-up robot and its ground can be traced"), *Case), Run.bReady))
+				{
+					return false;
+				}
+				++Failing;
+				if (Run.bBad)
+				{
+					AddInfo(Case + Run.Trace);
+				}
+				AddInfo(FString::Printf(TEXT("%s: the front tyres at least %.1f cm short of the face%s %s"), *Case, Run.LeastGapCm,
+					Run.bBad ? *FString::Printf(TEXT(", %.1f cm past"), Run.BadCm) : TEXT(""), *Run.Ended));
+				TestTrue(*FString::Printf(TEXT("%s: the crossing began %s"), *Case, *Run.Ended), Run.bTook);
+				TestTrue(*FString::Printf(TEXT("%s: the front omni wheels never met the face (at least %.1f cm short%s) %s"), *Case, Run.LeastGapCm,
+							 Run.bBad ? *FString::Printf(TEXT("; %.1f cm past"), Run.BadCm) : TEXT(""), *Run.Ended),
+					!Run.bBad && Run.LeastGapCm > 0.0 && Run.bClear != bStall);
+			}
+		}
+	}
+	TestEqual(TEXT("every case of lifts that do not do as told was run"), Failing, 12);
+
+	// The stepped style, taken over on the move: it is slowed to rest at the robot's braking as it levels (not braked at
+	// once: the brakes stop it in a fraction of a second), well short of the curb, then steps on (going down, its own
+	// approach at ApproachSpeedCmS then ends its drive wheels' hubs within a centimetre or so of the edge on this plant's
+	// lag, from rest as well: reported, not looked at here). Catches: the drive wheels told to stop on the tick the
+	// crossing begins.
+	int32 Stepped = 0;
+	for (const bool bClimb : { true, false })
+	{
+		for (const double Fps : { 16.0, 30.0 })
+		{
+			for (const double Speed : { 90.0, 120.0, 150.0 })
+			{
+				const FString Case = FString::Printf(TEXT("stepped, %s at %.0f cm/s, %.0f frames a second"), bClimb ? TEXT("climbing") : TEXT("descending"), Speed, Fps);
+				const double  Need = Speed * (2.0 / Fps + ApproachLagSeconds) + Speed * Speed / (2.0 * ApproachBrakeCmS2) + 3.0;
+				FApproachTune Tune;
+				Tune.bStepped = true;
+				const FApproachRun Run = RunApproach(bClimb, Fps, Speed, 5.0 + Need + Speed * 0.5, /*bAssist=*/false, 5.0 + Need, Tune);
+				if (!TestTrue(*FString::Printf(TEXT("%s: the made-up robot and its ground can be traced"), *Case), Run.bReady))
+				{
+					return false;
+				}
+				++Stepped;
+				if (Run.bBad || !Run.bClear)
+				{
+					AddInfo(Case + Run.Trace);
+				}
+				AddInfo(FString::Printf(TEXT("%s: taken over %.1f cm short, at rest %.1f cm short, at least %.1f cm short%s; the front tyres at the face or edge %.2f s after the take-over %s"), *Case,
+					Run.TookGapCm, Run.FirstRestGapCm, Run.LeastGapCm, Run.bBad ? *FString::Printf(TEXT(", %.1f cm past"), Run.BadCm) : TEXT(""), Run.FaceAt, *Run.Ended));
+				TestTrue(*FString::Printf(TEXT("%s: the crossing began %s"), *Case, *Run.Ended), Run.bTook);
+				TestTrue(*FString::Printf(TEXT("%s: brought to rest well short of the curb from its speed (%.1f cm short)"), *Case, Run.FirstRestGapCm), Run.FirstRestGapCm >= 5.0);
+				if (bClimb)
+				{
+					TestTrue(*FString::Printf(TEXT("%s: no contact (at least %.1f cm short%s) %s"), *Case, Run.LeastGapCm, Run.bBad ? *FString::Printf(TEXT("; %.1f cm past"), Run.BadCm) : TEXT(""),
+								 *Run.Ended),
+						!Run.bBad && Run.bClear);
+				}
+				TestTrue(*FString::Printf(TEXT("%s: slowed from its speed, not stopped at once (told %.1f cm/s just after it began, at %.0f)"), *Case, Run.SlowAskedCmS, Run.TookSpeedCmS),
+					Run.SlowAskedCmS > 0.6 * Run.TookSpeedCmS);
+			}
+		}
+	}
+	TestEqual(TEXT("every stepped case was run"), Stepped, 12);
 	return true;
 }
 

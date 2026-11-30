@@ -1654,6 +1654,21 @@ private:
 	/** Another drive mode has the robot: with curb assist on and the rider
 	 *  driving forward, look for a curb to cross and begin it. */
 	void StepAssist(float DeltaTime);
+	/** Curb assist slowing the robot to Assist.EntrySpeedCmS for a step ahead: every tick between looks, the edge's
+	 *  distance from the last look less the way driven since (along the heading then), the drive mode that has the
+	 *  robot asked to go no faster than the braking curve allows (SetDriveSpeedScale), or the ask withdrawn. */
+	void StepAssistSlowDown();
+	void EndAssistSlowDown();
+	/** Where the robot stands for that and which way it heads, from its wheels as the base reads them (the actor of a
+	 *  simulated robot need not move with it): the wheels' middle, and from the rear axle's to the front's. */
+	bool	  AssistSlowPlace(FVector2D& OutXY, FVector2D& OutHeading) const;
+	bool	  bAssistSlowing = false;
+	float	  AssistSlowEdgeCm = 0.0f;
+	FVector2D AssistSlowFromXY = FVector2D::ZeroVector;
+	FVector2D AssistSlowHeading = FVector2D(1.0, 0.0);
+	double	  AssistSlowLastAlong = 0.0; // the way driven since the look, last tick (cm), and when (s; under 0: not yet)
+	double	  AssistSlowLastTime = -1.0;
+	float	  AssistSlowSpeedCmS = 0.0f; // the robot's speed along the heading, tick to tick (cm/s)
 
 	/** The level base: the attitude loop, the surfaces' biases and whether
 	 *  the level-in is done (Private/Curb). */

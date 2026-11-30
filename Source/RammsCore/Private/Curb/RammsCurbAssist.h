@@ -29,6 +29,36 @@ namespace RammsCurb
 	FRammsControlAxis MakeStatusControl(int32 Order);
 
 	/**
+	 * How far (cm) a robot driving forward at SpeedCmS goes on from where curb assist looks before a crossing begun
+	 * there has it at rest, braked at DecelCmS2: on at its speed for RunOnSeconds -- until the next look
+	 * (Assist.ScanIntervalSeconds), while the crossing takes the robot over and its first command reaches the wheels,
+	 * and the chassis' run on behind that command -- then braked to rest, with MarginCm in hand. A speed at or under 0
+	 * needs MarginCm alone; a deceleration at or under 0 is taken as 1 cm/s^2 (no real stop: as good as never).
+	 */
+	float AssistStopRoomCm(float SpeedCmS, float DecelCmS2, float RunOnSeconds, float MarginCm);
+
+	/**
+	 * Whether curb assist begins the crossing it found on this look: the curb's edge within Assist.TriggerDistanceCm of
+	 * the front wheels' hubs (EdgeAheadCm), or -- sooner, the faster the robot goes -- the room from the robot's leading
+	 * point to the crossing's first stop short of the curb (RoomCm) no more than it needs to stop there from the speed
+	 * it has (NeedCm, AssistStopRoomCm): waiting for the next look, it would not.
+	 */
+	bool AssistStartsNow(const FRammsCurbAssist& Assist, float EdgeAheadCm, float RoomCm, float NeedCm);
+
+	/** How far ahead of the front wheels' hubs (cm) curb assist looks for a curb to start a crossing of: its
+	 *  Assist.TriggerDistanceCm, or further while the robot needs more room to stop (NeedCm, from its leading point to
+	 *  the first stop short of the curb, HubsToStopCm behind the edge seen from the hubs). */
+	float AssistReachCm(const FRammsCurbAssist& Assist, float NeedCm, float HubsToStopCm);
+
+	/**
+	 * The most a robot driving at a step ahead may go (cm/s) for curb assist to take it over at EntryCmS
+	 * (Assist.EntrySpeedCmS): braked at DecelCmS2 to be at EntryCmS once the edge is TriggerCm ahead (EdgeAheadCm now),
+	 * the chassis' run on behind its drive's command allowed for (SpeedCmS, its speed now, for LagSeconds). EntryCmS at
+	 * and inside the trigger; a deceleration at or under 0 is taken as 1 cm/s^2.
+	 */
+	float AssistEntryCapCmS(float EdgeAheadCm, float TriggerCm, float EntryCmS, float SpeedCmS, float DecelCmS2, float LagSeconds);
+
+	/**
 	 * When curb assist looks ahead, read once a tick while another drive mode has the robot: with the switch on and
 	 * the rider's stick forward past Stick.EngageFraction, every Assist.ScanIntervalSeconds. A crossing it started
 	 * that did not finish (stopped, cancelled, refused) leaves it waiting until the stick has been let go (under

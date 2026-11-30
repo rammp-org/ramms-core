@@ -230,6 +230,14 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Drive|Braking")
 	ERammsStopBound GetLastStopBound() const { return LastStopBound; }
 
+	/** How hard (cm/s^2) a stop begun now would brake, heading forward (TravelSign above 0) or back: as the torque
+	 *  hold's stop does (GetLastStopDecelerationCmS2), the least of the programmed deceleration, the motor torque share
+	 *  and, where the backend says this tick what the robot stands on, the wheels' grip and the pitch share; where the
+	 *  hold does not run (a backend that does not simulate the wheels' joints), the programmed deceleration. A curb
+	 *  crossing begun on the move slows the robot by it. 0 for a TravelSign of 0. */
+	UFUNCTION(BlueprintPure, Category = "Drive|Braking")
+	float GetStopDecelerationNowCmS2(float TravelSign = 1.0f) const;
+
 	/**
 	 * With the input at centre, bring the robot to rest -- both drive wheels
 	 * braked together from its forward speed, at no more than 30 cm/s^2
@@ -852,6 +860,9 @@ private:
 	static constexpr double HoldDecelerationCmS2 = 30.0;
 	/** One tick of holding still: the torque to each wheel. */
 	void StepHold(double DeltaSeconds);
+	/** The most torque (N.m) the hold may give a drive wheel: the motor model's, or with a robot base the whole range
+	 *  its actuator takes, if more (a slope's pull on a wheel can be more than the stick's torque). */
+	double HoldTorqueNm(FName MotorId, const FMotorParameters& Motor) const;
 	/** Let go of a hold, its torque fading out into the control mode's. */
 	void ReleaseHold();
 	/** Add what is left of a released hold's torque. */

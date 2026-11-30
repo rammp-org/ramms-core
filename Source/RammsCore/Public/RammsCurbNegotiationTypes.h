@@ -346,7 +346,7 @@ struct RAMMSCORE_API FRammsCurbStick
  * Curb assist, on a curb controller (URammsCurbNegotiationController::Assist, URammsRammpGen1CurbController::Assist):
  * the switch curb.assist on the control surface, Off/On. On, a rider driving forward at a curb that controller can
  * cross -- the stick past its Stick.EngageFraction, in whichever drive mode has the robot -- has the crossing started
- * for them once the edge is within TriggerDistanceCm, on the move; from there the stick drives it as FRammsCurbStick
+ * for them once the edge is within TriggerDistanceCm (sooner at speed: StopMarginCm), on the move; from there the stick drives it as FRammsCurbStick
  * says. It does not steer: a curb the controller would refuse (too high, too far off square) is not taken, and the
  * robot drives on as the rider steers it. After a crossing it started that did not finish (stopped, cancelled), it
  * waits for the stick to be let go before it starts another.
@@ -360,9 +360,28 @@ struct RAMMSCORE_API FRammsCurbAssist
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Assist")
 	bool bEnabled = false;
 
-	/** The crossing is started once the curb's edge is this close ahead of the front wheels (cm). */
+	/** The crossing is started once the curb's edge is this close ahead of the front wheels' hubs (cm) -- or sooner, the
+	 *  faster the robot goes: early enough that, braked from the speed it has at what the robot stops at, its leading
+	 *  wheels (their tyres' foremost point) are at rest StopMarginCm short of the crossing's first stop short of the
+	 *  curb, even if the next look comes too late and the crossing takes a tick or two to take the robot over. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Assist", meta = (ClampMin = "10.0"))
 	float TriggerDistanceCm = 80.0f;
+
+	/** What a crossing curb assist starts on the move keeps in hand (cm): the robot, braked from the speed it had at
+	 *  what it stops at, would come to rest this much short of the crossing's first stop short of the curb. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Assist", meta = (ClampMin = "0.0"))
+	float StopMarginCm = 5.0f;
+
+	/** A RAMMP Gen2 crossing is planned from the speed it is taken over at, and from much faster than its own pace no
+	 *  plan fits the room curb assist starts it with (refused on the move, and the robot stopped hard where it was):
+	 *  driving forward faster than this (cm/s) at a step ahead, the robot is slowed -- the drive mode that has it asked
+	 *  to go slower, on a braking curve at the crossing's own deceleration -- to be at it by the time the edge is within
+	 *  TriggerDistanceCm, and the crossing is not begun while it is still a quarter over it (unless the edge is half
+	 *  way from there to MinDistanceCm). Steering, the stick's other axes and a stick let go are the rider's as ever.
+	 *  0: never slowed.
+	 *  Not read by a RAMMP Gen1 crossing, which brakes to its own stops when it is taken over on the move. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Assist", meta = (ClampMin = "0.0"))
+	float EntrySpeedCmS = 60.0f;
 
 	/** Nor once it is closer than this (cm): the rider has driven up to the curb (one the controller would not take
 	 *  further out, say, as they turned to face it), and a crossing begun there would lift the front wheels against

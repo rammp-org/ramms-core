@@ -4,6 +4,7 @@
 
 #include "Curb/RammsCurbAssist.h"
 #include "Curb/RammsCurbScope.h"
+#include "Curb/RammsCurbSpeedLaw.h"
 #include "Curb/RammsCurbStick.h"
 #include "Curb/RammsRammpGen1Curb.h"
 #include "Curb/RammsRammpGen1CurbMeter.h"
@@ -11,9 +12,11 @@
 #include "Debug/DebugDrawService.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "HAL/IConsoleManager.h"
 #include "Misc/ScopeExit.h"
 #include "RammsControlIds.h"
 #include "RammsControlInputResolve.h"
+#include "RammsDifferentialDriveController.h"
 #include "RammsDriveHandOver.h"
 #include "RammsDriveModeSelector.h"
 #include "RammsLevelAssistComponent.h"
@@ -25,6 +28,29 @@ DEFINE_LOG_CATEGORY_STATIC(LogRammsRammpGen1Curb, Log, All);
 
 namespace
 {
+	/** The rolling crossing's stops short of the edge (cm): the front omni wheels' foremost point until the chassis is
+	 *  at its crossing height, either way (the first: curb assist measures the room it starts a crossing on the move
+	 *  with to it); climbing, until they are clear of the curb's top; descending, the drive wheels' hubs (they bear on
+	 *  the upper level under them) until the front omni wheels are down on the road. A crossing taken over on the move
+	 *  brakes to each at what the robot stops at. */
+	constexpr float RammpGen1CurbHeightStopCm = 5.0f;
+	constexpr float RammpGen1CurbFrontClearStopCm = 2.0f;
+	constexpr float RammpGen1CurbDriveDownStopCm = 2.0f;
+	/** Rolled through, a stop is never passed faster than the robot could still brake to rest this far short of the face
+	 *  or edge its own stop is short of (cm), should what it waits for not come. */
+	constexpr float RammpGen1CurbRollKeepOffCm = 0.5f;
+	/** ...and is rolled through only where that is no slower than this share of the crawl speed: a stop it would have to
+	 *  creep to slower still to get there in time, it brakes to rest at and waits. */
+	constexpr float RammpGen1CurbRollFloorShare = 0.25f;
+
+	TAutoConsoleVariable<int32> CVarRammpGen1CurbRollThrough(TEXT("Ramms.Curb.Gen1RollThrough"), 1,
+		TEXT("Development: 1 (the default) a RAMMP Gen1 rolling crossing begun on the move rolls on through a stop short of the "
+			 "edge whose wait its lifts will have ended by the time it gets there (FRammsRammpGen1CurbConfig::"
+			 "RollThroughMarginSeconds), and eases its slowdown into the speed it settles at (TakeOverEaseSeconds); a stepped crossing "
+			 "begun on the move is slowed to rest at what the robot stops at as it levels. 0: it brakes to rest at every stop and slows "
+			 "at its firm rate right down, and a stepped one brakes at once, as before. Kept for comparison."),
+		ECVF_Default);
+
 	FName RammpGen1CurbNegotiateId()
 	{
 		return FName("curb.negotiate");
@@ -575,6 +601,28 @@ bool URammsRammpGen1CurbController::WatchStall(float Dt)
 		return true;
 	}
 	const float AlongNow = Along(BodyPos(Config.ChassisBody));
+	// Its own speed, tick to tick, over the time between the poses read (URammsRobotBaseComponent::GetTransformTime):
+	// a simulator stepping on its own thread hands a tick poses that may be a frame older than the clock it reads, and
+	// over the clock's step the speed swings -- read a frame late, then caught up, to three times what it is, which the
+	// braking curves below took for a robot they could not stop and cut the drive to rest. The same poses as the last
+	// tick: the speed as it was. With no such clock, over the tick.
+	const double PoseAt = Base->GetTransformTime();
+	if (!bChassisSpeedValid)
+	{
+		ChassisRunCmS = 0.0f;
+		ChassisPoseAlong = AlongNow;
+		ChassisPoseAt = PoseAt;
+	}
+	else if (PoseAt < 0.0 || ChassisPoseAt < 0.0)
+	{
+		ChassisRunCmS = (AlongNow - ChassisAlong) / Dt;
+	}
+	else if (PoseAt > ChassisPoseAt + 1.0e-4)
+	{
+		ChassisRunCmS = static_cast<float>((AlongNow - ChassisPoseAlong) / (PoseAt - ChassisPoseAt));
+		ChassisPoseAlong = AlongNow;
+		ChassisPoseAt = PoseAt;
+	}
 	if (bChassisSpeedValid)
 	{
 		ChassisSpeedCmS += FMath::Clamp(Dt / 0.25f, 0.0f, 1.0f) * ((AlongNow - ChassisAlong) / Dt - ChassisSpeedCmS);
@@ -1137,6 +1185,8 @@ bool URammsRammpGen1CurbController::PlanAhead(FPlan& OutPlan, FString& OutReason
 bool URammsRammpGen1CurbController::Commit(const FPlan& Plan, FString& OutReason)
 {
 	StartRefusal.Reset();
+	// What the robot stops at, read now, while the drive mode that has it still reads the ground it stands on.
+	CommitStopDecelCmS2 = Plan.StopDecelCmS2 > 0.0f ? Plan.StopDecelCmS2 : StopDecelNow();
 	EdgePoint = Plan.EdgePoint;
 	EdgeNormal = Plan.EdgeNormal;
 	StepCm = Plan.StepCm;
@@ -1508,12 +1558,17 @@ void URammsRammpGen1CurbController::Begin()
 	// Taken over on the move (curb assist starts a crossing while the rider drives at the curb), a crossing that rolls
 	// carries on from the speed the robot has: braked here and started from rest, the drive wheels would lock at that
 	// speed and the speed loops pull it to a stop, a hard jolt for the rider, only to roll on again. Under 2 cm/s it is
-	// at rest, and begins as a crossing asked for at rest does. A stepped crossing brakes as before.
-	const float ForwardCmS = 0.5f * (Base->GetMotorVelocity(Config.DriveLeft) + Base->GetMotorVelocity(Config.DriveRight)) * Config.DriveWheelRadiusCm;
+	// at rest, and begins as a crossing asked for at rest does. A stepped crossing taken over on the move is slowed to
+	// rest at what the robot stops at (CommitStopDecelCmS2) as it levels, rather than braked at once (the brakes stop it
+	// in a fraction of a second, the rider pitched forward and the chassis rocked back, then rolled back), and steps on
+	// once at rest and level (SteppedSlowCmS).
+	const float ForwardCmS = ForwardSpeedCmS();
 	const float SeedCmS = bBlended && ForwardCmS > 2.0f ? ForwardCmS : 0.0f;
-	if (SeedCmS > 0.0f)
+	bSteppedSlowing = !bBlended && ForwardCmS > 2.0f && CVarRammpGen1CurbRollThrough.GetValueOnGameThread() != 0;
+	SteppedSlowCmS = bSteppedSlowing ? ForwardCmS : 0.0f;
+	if (SeedCmS > 0.0f || bSteppedSlowing)
 	{
-		// Nothing braked or commanded: RollAt commands every wheel on the first step.
+		// Nothing braked or commanded: RollAt (or the stepped slowdown) commands every wheel on the first step.
 		DriveCmS = 0.0f;
 		bDriveWheels = bDriveFront = bFrontHubsHeld = bDriveApproach = false;
 	}
@@ -1533,6 +1588,11 @@ void URammsRammpGen1CurbController::Begin()
 	if (SeedCmS > 0.0f)
 	{
 		PhaseLog.Add(FString::Printf(TEXT("        taken over at %.0f cm/s: it rolls on from that speed"), SeedCmS));
+	}
+	if (bSteppedSlowing)
+	{
+		PhaseLog.Add(FString::Printf(TEXT("        taken over at %.0f cm/s: slowed to rest at %.0f cm/s^2 as it levels"), SteppedSlowCmS,
+			CommitStopDecelCmS2 > 0.0f ? CommitStopDecelCmS2 : 3.0f * Config.BlendAccelCmS2));
 	}
 	StowArm();
 	if (Style == ERammsRammpGen1CurbStyle::Blended && !bPowered)
@@ -1760,6 +1820,34 @@ void URammsRammpGen1CurbController::Step(float Dt)
 		return;
 	}
 
+	// Taken over on the move: slowed to rest at what the robot stops at, every wheel at the speed as it falls, and at 0
+	// until the drive wheels are all but still (braked running on, the chassis would be thrown as by braking at once);
+	// then held, as a stepped crossing holds its wheels while it levels.
+	if (bSteppedSlowing)
+	{
+		SteppedSlowCmS = FMath::Max(0.0f, SteppedSlowCmS - (CommitStopDecelCmS2 > 0.0f ? CommitStopDecelCmS2 : 3.0f * Config.BlendAccelCmS2) * Dt);
+		if (SteppedSlowCmS > 0.0f || FMath::Abs(ForwardSpeedCmS()) > 2.0f)
+		{
+			RammsDrive::ReleaseBrakes(*Base, Braked);
+			for (FName M : { Config.DriveLeft, Config.DriveRight })
+			{
+				Base->SetMotorVelocityCommand(M, SteppedSlowCmS / Config.DriveWheelRadiusCm);
+			}
+			if (bPowered)
+			{
+				for (FName M : { Config.FrontOmniLeft, Config.FrontOmniRight })
+				{
+					Base->SetMotorVelocityCommand(M, SteppedSlowCmS / Config.FrontOmniRadiusCm);
+				}
+			}
+		}
+		else
+		{
+			bSteppedSlowing = false;
+			HoldWheels();
+		}
+	}
+
 	// Driving: the drive wheels (and the powered front omni wheels) at the speed asked; nothing else commanded.
 	if (!FMath::IsNearlyZero(DriveCmS))
 	{
@@ -1811,7 +1899,7 @@ void URammsRammpGen1CurbController::Step(float Dt)
 	switch (Phase)
 	{
 		case ERammsRammpGen1CurbPhase::Level:
-			if (!Moving())
+			if (!Moving() && !bSteppedSlowing)
 			{
 				EnterPhase(ERammsRammpGen1CurbPhase::Approach);
 			}
@@ -2036,7 +2124,8 @@ void URammsRammpGen1CurbController::BeginBlended(float SeedCmS)
 	// this close to the curb: until it first is not, it slows more firmly than a crossing otherwise changes speed
 	// (StepBlended).
 	BlendV = SeedCmS;
-	bBlendSeeded = SeedCmS > 2.0f;
+	bBlendSeeded = bBlendOnTheMove = SeedCmS > 2.0f;
+	BlendBrakeCmS2 = CommitStopDecelCmS2 > 0.0f ? CommitStopDecelCmS2 : 3.0f * Config.BlendAccelCmS2;
 	BlendSpeed = EBlendSpeed::Starting;
 	BlendStop = FBlendStop();
 	BlendFrontAt = BlendRearOn = -1.0;
@@ -2281,35 +2370,112 @@ void URammsRammpGen1CurbController::StepBlended(float Dt)
 	// holds it there.
 	FBlendStop Lowest;
 	bool	   bHeld = false;
-	const auto StopAt = [this, &Want, &Lowest, &bHeld](float Lead, float At, const FBlendStop& Stop) {
-		const float Cap = FMath::Max(0.0f, Config.BlendStopGain * (At - Lead));
+	// Begun on the move and still faster than the law asks: also braked to rest short of each stop at what the robot
+	// stopped at as it was started, allowing for the chassis running on behind its command (the law's own caps are
+	// gentler than the robot's braking, and its speed changes no faster than three times BlendAccelCmS2: from a drive
+	// mode's top speed that ran the front omni wheels into the curb's face before they were up, and the drive wheels off
+	// its edge before the front omni wheels were down). The stop for the crossing height too: going down, a robot that
+	// ran past it reached the edge with the chassis still high, and the front omni wheels could not reach the road. Its
+	// own speed, tick to tick, or what it is told if more.
+	float		BrakeCap = TNumericLimits<float>::Max();
+	float		StopsCap = TNumericLimits<float>::Max(); // the stops' own caps alone (Want is the cruise as well)
+	const float RunCmS = FMath::Max(ChassisRunCmS, BlendV);
+	// Begun on the move, a stop whose wait its lifts will have ended by the time it gets there (ReadySeconds, at least 0;
+	// under 0: not foreseen) is rolled through rather than braked to rest at: no faster than gets it there
+	// Config.RollThroughMarginSeconds after they are due, the chassis' lag allowed for (RammsCurb::ArrivalSpeed) -- and
+	// within BlendNearCm of the edge it is at the crawl at most, which is time it takes anyway -- nor than it could still
+	// brake to rest RoomCm past the stop, short of the face or edge, at what it stops at (that bound held hard, every
+	// tick), should what it waits for not come; a stop it would have to crawl to slower than a quarter of the crawl speed to
+	// arrive in time, it brakes to rest at, as before. The arrival is the law's to slow to, as the stops' own caps are
+	// (a cap held hard drops the command at once, and the drive wheels' speed loops, braked hard to a speed, run the
+	// chassis on down below it); the bound is held hard.
+	const bool bRollThrough = bBlendOnTheMove && CVarRammpGen1CurbRollThrough.GetValueOnGameThread() != 0;
+	float	   RollBound = TNumericLimits<float>::Max();
+	bool	   bLowestRolled = false;
+	const auto StopAt = [this, &Want, &Lowest, &bHeld, &BrakeCap, &StopsCap, &RollBound, &bLowestRolled, RunCmS, FrontNear, bRollThrough](
+							float Lead, float At, const FBlendStop& Stop, float ReadySeconds, float RoomCm) {
+		const float Distance = At - Lead;
+		float		Cap = FMath::Max(0.0f, Config.BlendStopGain * Distance);
+		bool		bThrough = false;
+		if (bRollThrough && ReadySeconds >= 0.0f)
+		{
+			const float Due = ReadySeconds + Config.RollThroughMarginSeconds;
+			const float Crawl = FMath::Max(Config.CrawlSpeedCmS, 1.0f);
+			// The part of the way still short of BlendNearCm from the edge; past that it goes at the crawl at most, which
+			// leaves the part before it the time that is left over (a little less, for the chassis running on into the
+			// crawl from the speed it comes in at: what it is held to, or the approach speed and what the chassis runs
+			// over its command while still slowing firmly from the take-over).
+			const float Outside = FMath::Clamp(FrontNear - Config.BlendNearCm, 0.0f, FMath::Max(0.0f, Distance));
+			float		Arrive = TNumericLimits<float>::Max();
+			if (Outside <= 0.0f)
+			{
+				Arrive = RammsCurb::ArrivalSpeed(Distance, RunCmS, Due, Config.DriveLagSeconds, BlendBrakeCmS2);
+			}
+			else
+			{
+				float Enter = FMath::Min(RunCmS, Config.ApproachSpeedCmS + (bBlendSeeded ? 3.0f * Config.BlendAccelCmS2 * Config.DriveLagSeconds : 0.0f));
+				for (int32 Pass = 0; Pass < 2; ++Pass)
+				{
+					const float Crawling = FMath::Max(0.0f, Distance - Outside - FMath::Max(0.0f, Enter - Crawl) * Config.DriveLagSeconds) / Crawl;
+					Arrive = Due > Crawling ? RammsCurb::ArrivalSpeed(Outside, RunCmS, Due - Crawling, Config.DriveLagSeconds, BlendBrakeCmS2) : TNumericLimits<float>::Max();
+					Enter = FMath::Min(Enter, Arrive);
+				}
+			}
+			if (Arrive >= RammpGen1CurbRollFloorShare * Crawl)
+			{
+				bThrough = true;
+				const float Bound = RammsCurb::BrakingSpeed(RammsCurb::LagBrakingDistance(Distance + RoomCm, RunCmS, Config.DriveLagSeconds), BlendBrakeCmS2);
+				RollBound = FMath::Min(RollBound, Bound);
+				Cap = FMath::Min(Arrive, Bound);
+			}
+		}
+		StopsCap = FMath::Min(StopsCap, Cap);
 		if (Cap < Want)
 		{
 			Want = Cap;
 			Lowest = Stop;
 			bHeld = Cap < 0.5f;
+			bLowestRolled = bThrough;
+		}
+		if (bBlendSeeded && !bThrough)
+		{
+			BrakeCap = FMath::Min(BrakeCap, RammsCurb::BrakingSpeed(RammsCurb::LagBrakingDistance(Distance, RunCmS, Config.DriveLagSeconds), BlendBrakeCmS2));
 		}
 	};
 	const auto NotUp = [](EPair P) { return P == EPair::Near || P == EPair::Lifting; };
+	// What each stop waits for, foreseen where it is the lifts' own moves: the crossing height, the end of the move to it;
+	// a lifted pair clear of the level, its move's rise (the front omni wheels', climbing, the end of the move to the
+	// crossing height at the latest: that leaves them ClearanceCm over the curb). Touchdowns and the rear-lift rule are not
+	// foreseen.
+	const float ToHeight = bRaised ? 0.0f : MoveSecondsLeft();
+	const auto	ClearIn = [this](EPair P, ESupport S, float LevelZ) { return P == EPair::Lifting ? SecondsToClear(S, LevelZ) : -1.0f; };
+	const float KeepOff = RammpGen1CurbRollKeepOffCm;
 	if (!bRaised)
 	{
-		StopAt(FrontLead, -5.0f, { EBlendStopFor::Height });
+		StopAt(FrontLead, -RammpGen1CurbHeightStopCm, { EBlendStopFor::Height }, ToHeight, RammpGen1CurbHeightStopCm - KeepOff);
 	}
 	if (bClimb)
 	{
 		if (PF == EPair::Near)
 		{
-			StopAt(FrontLead, -2.0f, { EBlendStopFor::Clear, ESupport::Front, FarZ });
+			float FrontIn = SecondsToClear(ESupport::Front, FarZ);
+			if (!bRaised && Config.ClearanceCm >= Config.BlendClearCm)
+			{
+				FrontIn = FrontIn >= 0.0f ? FMath::Min(FrontIn, ToHeight) : ToHeight;
+			}
+			StopAt(FrontLead, -RammpGen1CurbFrontClearStopCm, { EBlendStopFor::Clear, ESupport::Front, FarZ }, FrontIn, RammpGen1CurbFrontClearStopCm - KeepOff);
 		}
 		if (NotUp(PD))
 		{
 			StopAt(LeadingAlong(ESupport::Drive) + RD, -1.0f,
-				PD == EPair::Lifting ? FBlendStop{ EBlendStopFor::Clear, ESupport::Drive, UpperZ } : FBlendStop{ EBlendStopFor::FrontDownFirst });
+				PD == EPair::Lifting ? FBlendStop{ EBlendStopFor::Clear, ESupport::Drive, UpperZ } : FBlendStop{ EBlendStopFor::FrontDownFirst },
+				ClearIn(PD, ESupport::Drive, UpperZ), 1.0f - KeepOff);
 		}
 		if (NotUp(PR))
 		{
 			StopAt(LeadingAlong(ESupport::Rear) + RR, -3.0f,
-				PR == EPair::Lifting ? FBlendStop{ EBlendStopFor::Clear, ESupport::Rear, UpperZ } : FBlendStop{ EBlendStopFor::DriveDownFirst });
+				PR == EPair::Lifting ? FBlendStop{ EBlendStopFor::Clear, ESupport::Rear, UpperZ } : FBlendStop{ EBlendStopFor::DriveDownFirst },
+				ClearIn(PR, ESupport::Rear, UpperZ), 3.0f - KeepOff);
 		}
 	}
 	else
@@ -2317,13 +2483,15 @@ void URammsRammpGen1CurbController::StepBlended(float Dt)
 		// On the upper level a pair touches it under its hubs.
 		if (NotUp(PD))
 		{
-			StopAt(LeadingAlong(ESupport::Drive), -2.0f,
-				PD == EPair::Lifting ? FBlendStop{ EBlendStopFor::Clear, ESupport::Drive, UpperZ } : FBlendStop{ EBlendStopFor::FrontDownFirst });
+			StopAt(LeadingAlong(ESupport::Drive), -RammpGen1CurbDriveDownStopCm,
+				PD == EPair::Lifting ? FBlendStop{ EBlendStopFor::Clear, ESupport::Drive, UpperZ } : FBlendStop{ EBlendStopFor::FrontDownFirst },
+				ClearIn(PD, ESupport::Drive, UpperZ), RammpGen1CurbDriveDownStopCm - KeepOff);
 		}
 		if (NotUp(PR))
 		{
 			StopAt(LeadingAlong(ESupport::Rear), -2.0f,
-				PR == EPair::Lifting ? FBlendStop{ EBlendStopFor::Clear, ESupport::Rear, UpperZ } : FBlendStop{ EBlendStopFor::DriveDownFirst });
+				PR == EPair::Lifting ? FBlendStop{ EBlendStopFor::Clear, ESupport::Rear, UpperZ } : FBlendStop{ EBlendStopFor::DriveDownFirst },
+				ClearIn(PR, ESupport::Rear, UpperZ), 2.0f - KeepOff);
 		}
 	}
 	if (BlendEnd == 3)
@@ -2337,7 +2505,7 @@ void URammsRammpGen1CurbController::StepBlended(float Dt)
 	BlendFrontNearCm = FrontNear;
 	BlendSpeed = BlendEnd == 3	? EBlendSpeed::Stopping
 		: bHeld					? EBlendSpeed::Held
-		: Want < Cruise - 0.01f ? EBlendSpeed::Slowing
+		: Want < Cruise - 0.01f ? (bLowestRolled ? EBlendSpeed::Rolling : EBlendSpeed::Slowing)
 		: bApproach				? EBlendSpeed::Approach
 								: EBlendSpeed::Crawl;
 	// Held there, the status says what for; held with nothing moving -- no lift going anywhere, so nothing that could
@@ -2368,7 +2536,35 @@ void URammsRammpGen1CurbController::StepBlended(float Dt)
 	{
 		bBlendSeeded = false;
 	}
-	BlendV += FMath::Clamp(Want - BlendV, bBlendSeeded ? -3.0f * MaxDv : -MaxDv, MaxDv);
+	// Begun on the move, still on the approach: it comes down to the approach speed BlendNearCm short of the edge,
+	// along a braking curve at that firmer rate, the chassis' run on behind its command allowed for -- not to it at
+	// once wherever it was taken over (curb assist starts a fast robot further out than a slow one: rolling the extra
+	// distance at the approach speed cost seconds), never faster than it was going, nor than the stops ask.
+	float Toward = Want;
+	if (bBlendSeeded && bApproach && BlendEnd != 3)
+	{
+		const float Ahead = FMath::Max(0.0f, RammsCurb::LagBrakingDistance(FrontNear - Config.BlendNearCm, RunCmS, Config.DriveLagSeconds));
+		const float Curve = FMath::Sqrt(FMath::Square(Config.ApproachSpeedCmS) + 2.0f * 3.0f * Config.BlendAccelCmS2 * Ahead);
+		Toward = FMath::Min3(FMath::Max(Want, Curve), StopsCap, BlendV);
+		BlendWantCmS = Toward;
+	}
+	// ...eased off as it nears the speed it settles at (Config.TakeOverEaseSeconds): braked firmly right down to it and
+	// left there, the drive wheels' speed loops run the chassis on down below it, to rest and back (rolling, the roll
+	// then stops; the hard caps below keep the stops whatever the easing leaves).
+	float Down = bBlendSeeded ? 3.0f * MaxDv : MaxDv;
+	if (bBlendSeeded && bRollThrough && Config.TakeOverEaseSeconds > 0.0f)
+	{
+		Down = FMath::Clamp((BlendV - Want) / Config.TakeOverEaseSeconds * Dt, 0.5f * MaxDv, 3.0f * MaxDv);
+	}
+	BlendV += FMath::Clamp(Toward - BlendV, -Down, MaxDv);
+	if (bBlendSeeded && BlendV > BrakeCap)
+	{
+		BlendV = BrakeCap; // braking at what the robot stops at, its lag allowed for: the stop short of the edge is kept
+	}
+	if (BlendV > RollBound)
+	{
+		BlendV = RollBound; // rolling through: it could still brake to rest short of the face or edge
+	}
 	if (BlendEnd == 3 && BlendV <= 0.01f)
 	{
 		BlendV = 0.0f;
@@ -2558,6 +2754,50 @@ float URammsRammpGen1CurbController::TimeToTouch(ESupport S, float LevelZ) const
 	return FMath::Abs(To - From) / FMath::Max(Lifts[Ids[0]].MaxRate, KINDA_SMALL_NUMBER);
 }
 
+float URammsRammpGen1CurbController::MoveSecondsLeft() const
+{
+	// Every lift's command ramps to its goal at its rate (StepLifts), then the move's settle runs down.
+	float Ramp = 0.0f;
+	for (const FLift& L : Lifts)
+	{
+		Ramp = FMath::Max(Ramp, FMath::Abs(L.Goal - L.Cmd) / FMath::Max(L.Rate, KINDA_SMALL_NUMBER));
+	}
+	return Ramp + SettleLeft;
+}
+
+float URammsRammpGen1CurbController::SecondsToClear(ESupport S, float LevelZ) const
+{
+	// As measured, the rise still wanted; the lifts' command climbs at the move's rate and the joints follow it a servo's
+	// lag behind, rising as fast: that rise takes as long at the commanded height's rate. A move whose goal leaves the
+	// wheels short of it does not get there; one commanded there already has only the servo to wait for.
+	const float Rise = Config.BlendClearCm - LowGap(S, LevelZ);
+	if (Rise <= 0.0f)
+	{
+		return 0.0f;
+	}
+	const TArray<int32> Ids = LiftsOf(S);
+	float				Cmd = 0.0f, Goal = 0.0f;
+	for (int32 Index : Ids)
+	{
+		Cmd += Lifts[Index].Cmd;
+		Goal += Lifts[Index].Goal;
+	}
+	Cmd /= Ids.Num();
+	Goal /= Ids.Num();
+	const RammsRammpGen1Curb::FSupportTable Table = RammpGen1CurbTable(TableOf(S));
+	const float								GoalH = Table.HeightAt(Goal), CmdH = Table.HeightAt(Cmd);
+	if (GoalH < HeightNow(S) + Rise)
+	{
+		return -1.0f;
+	}
+	const float RampLeft = FMath::Abs(Goal - Cmd) / FMath::Max(Lifts[Ids[0]].Rate, KINDA_SMALL_NUMBER);
+	if (RampLeft <= KINDA_SMALL_NUMBER || GoalH - CmdH <= KINDA_SMALL_NUMBER)
+	{
+		return 0.0f;
+	}
+	return Rise / ((GoalH - CmdH) / RampLeft);
+}
+
 // --- primitives ----------------------------------------------------------------------------------
 
 // --- the rider's stick and curb assist ------------------------------------------------------------
@@ -2607,6 +2847,8 @@ void URammsRammpGen1CurbController::PauseCrossing()
 	// omni wheels' hubs hold the robot); the lifts are held where they are by Step.
 	bStickPaused = true;
 	BlendV = 0.0f; // rolling, it pulls away again from rest
+	bSteppedSlowing = false;
+	SteppedSlowCmS = 0.0f;
 	SavedDriveCmS = DriveCmS;
 	bSavedDriveWheels = bDriveWheels;
 	bSavedDriveFront = bDriveFront;
@@ -2651,12 +2893,43 @@ float URammsRammpGen1CurbController::RiderForward() const
 	return Surface ? Surface->GetControlValue(RammsControlIds::Drive::Forward()) : 0.0f;
 }
 
+float URammsRammpGen1CurbController::ForwardSpeedCmS() const
+{
+	return Base ? 0.5f * (Base->GetMotorVelocity(Config.DriveLeft) + Base->GetMotorVelocity(Config.DriveRight)) * Config.DriveWheelRadiusCm : 0.0f;
+}
+
+float URammsRammpGen1CurbController::StopDecelNow() const
+{
+	// The differential drive that has the robot (curb assist starts a crossing from it), else the owner's first: how
+	// hard its stop would brake going forward, as the robot stands now.
+	const AActor* Owner = GetOwner();
+	if (!Owner)
+	{
+		return 0.0f;
+	}
+	TInlineComponentArray<URammsDifferentialDriveController*> Drives(Owner);
+	const URammsDifferentialDriveController*				  Pick = nullptr;
+	for (const URammsDifferentialDriveController* D : Drives)
+	{
+		if (D && (Pick == nullptr || static_cast<const IRammsDriveMode*>(D)->IsDriveModeActive()))
+		{
+			Pick = D;
+		}
+	}
+	return Pick ? Pick->GetStopDecelerationNowCmS2(1.0f) : 0.0f;
+}
+
 void URammsRammpGen1CurbController::StepAssist(float Dt)
 {
 	if (!AssistWatch.IsValid())
 	{
 		AssistWatch = MakePimpl<RammsCurb::FAssistWatch>();
 	}
+	// A tick's step on the backend's clock (a simulator behind real time, or locked to the frame, steps by its own), which
+	// a crossing's take-over is timed by below; the game's where it keeps none.
+	const double Now = Base ? Base->GetSimulationTime() : -1.0;
+	const float	 TickSeconds = Now >= 0.0 && AssistLastSim >= 0.0 && Now > AssistLastSim ? static_cast<float>(FMath::Min(Now - AssistLastSim, 0.1)) : Dt;
+	AssistLastSim = Now;
 	if (!AssistWatch->Step(Assist, Stick, RiderForward(), Dt))
 	{
 		return;
@@ -2685,9 +2958,24 @@ void URammsRammpGen1CurbController::StepAssist(float Dt)
 		}
 	}
 	const bool bRetry = RetryHere();
-	FString	   Why;
-	FPlan	   Plan;
-	if (!CanStart(Why) || !PlanAhead(Plan, Why, bRetry ? TNumericLimits<float>::Max() : Assist.TriggerDistanceCm))
+	// The room the robot needs from its speed: on at it until the next look, while the crossing takes it over (the tick
+	// this one commits it, the tick it begins, then its first command) and the chassis runs on behind that, then braked
+	// at what it stops at -- to rest the assist's margin short of the crossing's first stop short of the curb: the front
+	// omni wheels' foremost point RammpGen1CurbHeightStopCm short of the edge until the chassis is at its crossing
+	// height, either way. (Its stops that keep a wheel off the curb come later: climbing, the front omni tyres 2 cm short
+	// of the face until they are clear of its top; descending, the drive wheels' hubs, which bear on the upper level,
+	// 2 cm short of the edge until the front omni wheels are down.) Reached for that much further ahead than the
+	// assist's own reach while it is fast; begun once the edge is within that reach, or the room left would not do by
+	// the next look. A crossing begun with too little room still brakes to its stops as hard as the robot stops
+	// (StepBlended): it is never the worse for being begun.
+	const float SpeedCmS = FMath::Max(0.0f, ForwardSpeedCmS());
+	const float StopDecel = StopDecelNow();
+	const float NeedCm = RammsCurb::AssistStopRoomCm(SpeedCmS, StopDecel > 0.0f ? StopDecel : 3.0f * Config.BlendAccelCmS2,
+		Assist.ScanIntervalSeconds + 2.0f * TickSeconds + Config.DriveLagSeconds, Assist.StopMarginCm);
+	const float HubsToStopCm = Config.FrontOmniRadiusCm + RammpGen1CurbHeightStopCm;
+	FString		Why;
+	FPlan		Plan;
+	if (!CanStart(Why) || !PlanAhead(Plan, Why, bRetry ? TNumericLimits<float>::Max() : RammsCurb::AssistReachCm(Assist, NeedCm, HubsToStopCm)))
 	{
 		if (!Why.StartsWith(TEXT("no curb ahead")))
 		{
@@ -2700,7 +2988,7 @@ void URammsRammpGen1CurbController::StepAssist(float Dt)
 		}
 		return;
 	}
-	if (!bRetry && Plan.EdgeAheadCm > Assist.TriggerDistanceCm)
+	if (!bRetry && !RammsCurb::AssistStartsNow(Assist, Plan.EdgeAheadCm, Plan.EdgeAheadCm - HubsToStopCm, NeedCm))
 	{
 		return;
 	}
@@ -2711,6 +2999,9 @@ void URammsRammpGen1CurbController::StepAssist(float Dt)
 		UE_LOG(LogRammsRammpGen1Curb, Verbose, TEXT("%s: curb assist: not crossing the curb ahead: %s"), *GetNameSafe(GetOwner()), *Status);
 		return;
 	}
+	Plan.StopDecelCmS2 = StopDecel;
+	UE_LOG(LogRammsRammpGen1Curb, Log, TEXT("%s: curb assist: %.0f cm/s, the front omni wheels %.0f cm from the crossing's first stop (it needs %.0f, braking at %.0f cm/s^2)"),
+		*GetNameSafe(GetOwner()), SpeedCmS, Plan.EdgeAheadCm - HubsToStopCm, NeedCm, StopDecel);
 	if (!Commit(Plan, Why))
 	{
 		Status = StartRefusal = Why;
@@ -3335,6 +3626,8 @@ FString URammsRammpGen1CurbController::SpeedSetBy() const
 				return TEXT("held short of the edge for ") + BlendStopWords(BlendStop);
 			case EBlendSpeed::Slowing:
 				return TEXT("slowing short of the edge for ") + BlendStopWords(BlendStop);
+			case EBlendSpeed::Rolling:
+				return TEXT("rolling on to get there as it is ready, for ") + BlendStopWords(BlendStop);
 			case EBlendSpeed::Approach:
 				return FString::Printf(TEXT("the approach speed (the front omni wheels %.0f cm from the edge)"), BlendFrontNearCm);
 			case EBlendSpeed::Crawl:

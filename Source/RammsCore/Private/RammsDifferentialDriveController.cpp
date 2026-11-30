@@ -1198,25 +1198,59 @@ bool URammsDifferentialDriveController::HeldLoads(FVector2D& OutHeld) const
 	return true;
 }
 
+double URammsDifferentialDriveController::HoldTorqueNm(FName MotorId, const FMotorParameters& Motor) const
+{
+	// A brake, not a drive: with a robot base the hold may use the whole torque
+	// the actuator takes (its registry range), not only the MaxTorque the stick
+	// scales to -- a slope's pull on a wheel can be more than that. Without
+	// one, the motor model's.
+	double			Most = Motor.MaxTorque * TorqueMultiplier;
+	FRammsMotorSpec Spec;
+	if (UsesBase() && BaseComponent->GetMotorSpec(MotorId, Spec) && Spec.ControlRange.X < Spec.ControlRange.Y)
+	{
+		Most = FMath::Max(Most, FMath::Min(FMath::Abs(static_cast<double>(Spec.ControlRange.X)), FMath::Abs(static_cast<double>(Spec.ControlRange.Y))));
+	}
+	return Most;
+}
+
+float URammsDifferentialDriveController::GetStopDecelerationNowCmS2(float TravelSign) const
+{
+	if (TravelSign == 0.0f)
+	{
+		return 0.0f;
+	}
+	// As StepHold brakes a stop's targets: the programmed deceleration, within the grip and pitching bounds (read
+	// here from this tick's ground, as ReadHoldGrip reads them when a hold begins), then the motors' torque share.
+	const bool bRamp = BrakeDeceleration > 0.0f;
+	double	   Decel = bRamp ? static_cast<double>(BrakeDeceleration) : HoldDecelerationCmS2;
+	if (!CanHoldWithTorque())
+	{
+		return static_cast<float>(Decel);
+	}
+	if ((RammsDrive::DriveFixes() & RammsDrive::FixGrip) != 0 && bGravityKnown)
+	{
+		const double Bound = RammsDrive::GripBrakingDecel(*DriveGround, TravelSign > 0.0f ? 1.0 : -1.0, RammsDrive::BrakingGripShare,
+			RammsDrive::BrakingPitchShareNow(BrakePitchShare));
+		if (Bound >= 0.0)
+		{
+			Decel = FMath::Min(Decel, FMath::Max(Bound, HoldDecelerationCmS2));
+		}
+	}
+	const double Radius = FMath::Max(WheelRadius, 1.0f);
+	const double Inertia = 0.5 * FMath::Max(VehicleMass, 1.0f) * FMath::Square(Radius / 100.0);
+	const double TorqueShare = RammsDrive::TorqueDecelShareNow(BrakeMotorTorqueShare);
+	const double Left = RammsDrive::TorqueHoldGains(Inertia, HoldTorqueNm(LeftMotorId, LeftMotorParams), Radius, Decel, 0.0, 0.0, TorqueShare).Decel;
+	const double Right = RammsDrive::TorqueHoldGains(Inertia, HoldTorqueNm(RightMotorId, RightMotorParams), Radius, Decel, 0.0, 0.0, TorqueShare).Decel;
+	return static_cast<float>(FMath::Min(Left, Right) * Radius);
+}
+
 void URammsDifferentialDriveController::StepHold(double DeltaSeconds)
 {
 	// The wheel's share of the robot about its axle: half the mass at the
 	// wheel's radius. The loop's gains follow from it (RammsDrive::TorqueHoldGains).
 	const double Radius = FMath::Max(WheelRadius, 1.0f);
 	const double Inertia = 0.5 * FMath::Max(VehicleMass, 1.0f) * FMath::Square(Radius / 100.0);
-	// A brake, not a drive: with a robot base the hold may use the whole torque
-	// the actuator takes (its registry range), not only the MaxTorque the stick
-	// scales to -- a slope's pull on a wheel can be more than that. Without
-	// one, the motor model's.
-	const auto HoldTorque = [this](FName MotorId, const FMotorParameters& Motor) {
-		double			Most = Motor.MaxTorque * TorqueMultiplier;
-		FRammsMotorSpec Spec;
-		if (UsesBase() && BaseComponent->GetMotorSpec(MotorId, Spec) && Spec.ControlRange.X < Spec.ControlRange.Y)
-		{
-			Most = FMath::Max(Most, FMath::Min(FMath::Abs(static_cast<double>(Spec.ControlRange.X)), FMath::Abs(static_cast<double>(Spec.ControlRange.Y))));
-		}
-		return Most;
-	};
+	const auto	 HoldTorque = [this](FName MotorId, const FMotorParameters& Motor) { return HoldTorqueNm(MotorId, Motor); };
 	// Braked to rest as the brake ramp brakes (BrakeDeceleration, eased in over
 	// BrakeRampInSeconds and, the stick let go, eased out as long), so a robot stops
 	// alike on either backend; without the ramp, gently, as before (HoldDecelerationCmS2).

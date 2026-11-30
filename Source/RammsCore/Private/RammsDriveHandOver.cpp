@@ -797,11 +797,12 @@ namespace RammsDrive
 		}
 		// Down: the main wheels reach the ground before the corner legs let go
 		// of it. Up: the corner legs take the ground before the main wheels
-		// leave it.
+		// leave it. A lead the incoming mode must not drive before (a seat
+		// carrying the rider) goes with the first, before the hand-over.
 		const bool bLinkageFirst = Fall > 0.0;
 		for (const FStanceChannel& C : Channels)
 		{
-			(C.bMotor != bLinkageFirst ? OutFirst : OutSecond).Add(C);
+			(C.bBeforeHandOver || C.bMotor != bLinkageFirst ? OutFirst : OutSecond).Add(C);
 		}
 	}
 

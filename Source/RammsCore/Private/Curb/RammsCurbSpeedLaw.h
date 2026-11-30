@@ -94,6 +94,22 @@ namespace RammsCurb
 	float LagBrakingDistance(float DistanceCm, float SpeedCmS, float LagSeconds);
 
 	/**
+	 * The most the drive may be commanded (cm/s) for the chassis to reach a
+	 * point DistanceCm ahead no sooner than ArriveSeconds from now, when it
+	 * follows its command as a first-order lag of LagSeconds from SpeedCmS
+	 * (its speed now, never taken below 0): held from now, a command c has it
+	 * cover c * t + (SpeedCmS - c) * k by then, k = LagSeconds * (1 -
+	 * exp(-t / LagSeconds)). Rolling on at that command it gets there just as
+	 * ArriveSeconds runs out; slowing to it, the chassis' run on is allowed
+	 * for -- and, with DecelCmS2 above 0, that it brakes no harder than that:
+	 * a slowdown the lag would take faster brakes at DecelCmS2 until the
+	 * chassis is DecelCmS2 * LagSeconds over its command, and runs on the
+	 * further for it. 0 when it is there, or would get there sooner even
+	 * commanded to rest now.
+	 */
+	float ArrivalSpeed(float DistanceCm, float SpeedCmS, float ArriveSeconds, float LagSeconds, float DecelCmS2 = 0.0f);
+
+	/**
 	 * The drive speed's cap (cm/s) while a plan made on the move is pending,
 	 * the robot rolling on in its drive stance: braked, allowing for the
 	 * chassis' lag (LagBrakingDistance, DriveLagSeconds), short of the line

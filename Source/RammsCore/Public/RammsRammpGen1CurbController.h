@@ -235,6 +235,24 @@ struct RAMMSCORE_API FRammsRammpGen1CurbConfig
 	/** Descents: the drive wheels start up off the upper level when their hubs are this far from the edge. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb|Blended", meta = (ClampMin = "0.0"))
 	float BlendLeadDownCm = 10.0f;
+	/** How far behind the drive wheels' speed command the chassis runs (s), taken as first order: the speed loops, the
+	 *  tyres and the drive wheels' plates. A crossing begun on the move (curb assist) is braked to rest this much of
+	 *  its speed short of each stop short of the edge, and curb assist starts it early enough for that. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb|Blended", meta = (ClampMin = "0.0"))
+	float DriveLagSeconds = 0.25f;
+	/** A crossing begun on the move rolls on through a stop short of the edge whose wait -- the chassis to reach its
+	 *  crossing height, a lifted pair to clear the level -- its lifts will have ended by the time it gets there: slowed
+	 *  only as far as gets it there this long (s) after they are due (the chassis' lag allowed for), and never faster
+	 *  than it could still brake to rest short of the curb's face or edge should they not come. A stop it would have to
+	 *  crawl to slower than a quarter of CrawlSpeedCmS to arrive in time, or whose wait cannot be foreseen (a touchdown, the
+	 *  rear-lift rule), it brakes to rest at, as before. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb|Blended", meta = (ClampMin = "0.05"))
+	float RollThroughMarginSeconds = 0.2f;
+	/** Begun on the move, its slowdown to the speed it settles at eases off over about this long (s) as it nears it,
+	 *  rather than braking firmly right down to it: the drive wheels' speed loops, braked hard to a speed and left
+	 *  there, run the chassis on down below it, to rest and back. 0: no easing. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb|Blended", meta = (ClampMin = "0.0"))
+	float TakeOverEaseSeconds = 0.4f;
 
 	// --- faults: a crossing that has stopped getting anywhere says so within seconds, rather than waiting out its
 	// phase's minute
@@ -353,7 +371,9 @@ struct RAMMSCORE_API FRammsRammpGen1CurbStats
  * touchdown is one move, to contact and the preload. The drive wheels go over with the translators where they are and
  * are drawn aft once down, as it rolls on to the rear's step; the translators re-centre as it rolls on after it. The
  * phase (curb.phase) is the step begun last: pairs overlap. It needs the powered front omni wheels, which keep it
- * rolling while the drive wheels are up; without them a crossing steps.
+ * rolling while the drive wheels are up; without them a crossing steps. Begun on the move (curb assist at speed), it
+ * slows from that speed along the robot's braking curves, and rolls on through a stop whose wait its lifts will have
+ * ended by the time it gets there rather than braking to rest at it (Config.RollThroughMarginSeconds).
  *
  * The rider's stick drives a crossing (Stick): it goes on only while drive.forward is held, pauses when it is let go,
  * and before any wheel has lifted for the curb, held back, cancels it. Curb assist (Assist, curb.assist) starts one when
@@ -539,6 +559,9 @@ private:
 		float	StepCm = 0.0f;
 		float	NearZ = 0.0f;
 		float	HeightCm = 0.0f;
+		/** What the robot stops at as it is started (cm/s^2, its drive mode's; 0: not known): a crossing begun on the
+		 *  move slows by it. */
+		float StopDecelCmS2 = 0.0f;
 	};
 
 	// Starting: what stops a start, the curb ahead, and the start on it.
@@ -564,6 +587,8 @@ private:
 	void  CancelByRider(const FString& Why);
 	void  StepAssist(float Dt);
 	float RiderForward() const; // the drive.forward the rider holds, as the drive mode that has the robot reads it
+	float ForwardSpeedCmS() const; // the drive wheels' speed along the heading (cm/s)
+	float StopDecelNow() const;	   // what the drive mode that has the robot would stop it at now (cm/s^2; 0: not known)
 
 	// Primitives: lift moves (synchronised ramps), touchdowns, driving.
 	void StartMove(const TMap<int32, float>& Goals, float SettleSeconds);
@@ -674,6 +699,7 @@ private:
 		Approach, // the approach speed, the front omni wheels still short of BlendNearCm from the edge
 		Crawl,	  // the crawl speed
 		Slowing,  // under it, for a stop short of the edge (BlendStop)
+		Rolling,  // under it, to roll through a stop short of the edge as what it waits for comes (begun on the move)
 		Held,	  // stopped short of the edge for it
 		Stopping  // after the crossing, to rest in the starting pose
 	};
@@ -709,6 +735,11 @@ private:
 	float CmdHeight(ESupport S) const;				   // its table height at the lift's command
 	float TimeToTouch(ESupport S, float LevelZ) const; // its lift's time to lower it onto LevelZ at full speed (s)
 	void  RearGateBlended(float LiftCm);
+	/** Begun on the move (Config.RollThroughMarginSeconds): how long (s) until the lifts' moves have ended, settling too;
+	 *  and until the pair's lower wheel is Config.BlendClearCm over LevelZ, as measured, on the move its lifts are making
+	 *  (under 0: that move does not take it there). */
+	float MoveSecondsLeft() const;
+	float SecondsToClear(ESupport S, float LevelZ) const;
 
 	UPROPERTY(Transient)
 	TObjectPtr<URammsRobotBaseComponent> Base;
@@ -779,8 +810,22 @@ private:
 	FBlendStop	BlendStop;
 	float		BlendFrontNearCm = 0.0f;
 
-	// Begun on the move and still above what its speed law asks: it slows more firmly until it first is not.
-	bool bBlendSeeded = false;
+	// Begun on the move and still above what its speed law asks: it slows more firmly until it first is not, and is
+	// braked to each stop short of the edge at BlendBrakeCmS2 (what the robot stopped at as it was started), allowing for
+	// the chassis' lag (Config.DriveLagSeconds); ChassisRunCmS is the chassis' own speed, tick to tick (cm/s).
+	bool  bBlendSeeded = false;
+	bool  bBlendOnTheMove = false; // begun on the move: its stops are rolled through where their waits will be over in time
+	// A stepped crossing begun on the move: slowing to rest at what the robot stops at (the speed now, cm/s), not yet still.
+	bool  bSteppedSlowing = false;
+	float SteppedSlowCmS = 0.0f;
+	float BlendBrakeCmS2 = 0.0f;
+	float CommitStopDecelCmS2 = 0.0f; // the start's (FPlan::StopDecelCmS2), for the crossing it begins
+	float ChassisRunCmS = 0.0f;
+	// ...taken between the poses read and when they were taken (the backend's GetTransformTime; under 0: no such clock).
+	float  ChassisPoseAlong = 0.0f;
+	double ChassisPoseAt = -1.0;
+	// Curb assist's look at the backend's clock: the step between ticks it times the take-over by (s; under 0: none yet).
+	double AssistLastSim = -1.0;
 
 	// Touchdown.
 	ESupport TouchSupport = ESupport::Drive;

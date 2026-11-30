@@ -4,9 +4,65 @@
 
 #include "Curb/RammsCurbSeat.h"
 #include "Engine/DataTable.h"
+#include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "RammsCurbNegotiationController.h"
+#include "RammsDriveMode.h"
 #include "RammsRobotBaseComponent.h"
+
+namespace
+{
+	/** How long (simulated s) one ask to go slower stands: renewed every tick while the seat is forward, so a seat
+	 *  controller that stops asking (stood down, torn down) leaves nothing behind for long. */
+	constexpr float SpeedLimitHoldSeconds = 0.25f;
+
+	/** How long (simulated s) seat.status tells of a move forward kept back. */
+	constexpr double KeptBackNoteSeconds = 3.0;
+
+	/** A target this far (cm) past the limit is noted as kept back (closer is the limit itself, in float). */
+	constexpr double KeptBackNoteCm = 1e-3;
+
+	/** The top speed (cm/s) a limit's table gives Forward cm forward of it: straight between its points, the first
+	 *  point's speed before it and the last's past it; never below 0. */
+	float TopSpeedAt(const TArray<FVector2D>& Points, double Forward)
+	{
+		check(Points.Num() > 0);
+		double Speed = Points.Last().Y;
+		if (Forward <= Points[0].X)
+		{
+			Speed = Points[0].Y;
+		}
+		else
+		{
+			for (int32 i = 1; i < Points.Num(); ++i)
+			{
+				if (Forward <= Points[i].X)
+				{
+					const double Span = Points[i].X - Points[i - 1].X;
+					const double Along = Span > UE_SMALL_NUMBER ? (Forward - Points[i - 1].X) / Span : 1.0;
+					Speed = FMath::Lerp(Points[i - 1].Y, Points[i].Y, FMath::Clamp(Along, 0.0, 1.0));
+					break;
+				}
+			}
+		}
+		return static_cast<float>(FMath::Max(Speed, 0.0));
+	}
+
+	UActorComponent* ActiveDriveModeComponent(const AActor* Owner)
+	{
+		if (Owner)
+		{
+			for (UActorComponent* Component : Owner->GetComponents())
+			{
+				if (const IRammsDriveMode* Mode = Cast<IRammsDriveMode>(Component); Mode && Mode->IsDriveModeActive())
+				{
+					return Component;
+				}
+			}
+		}
+		return nullptr;
+	}
+} // namespace
 
 URammsSeatMechanismController::URammsSeatMechanismController()
 {
@@ -69,6 +125,108 @@ bool URammsSeatMechanismController::IsBusy() const
 	const AActor*						   Owner = GetOwner();
 	const URammsCurbNegotiationController* Curb = Owner ? Owner->FindComponentByClass<URammsCurbNegotiationController>() : nullptr;
 	return Curb && Curb->IsNegotiating();
+}
+
+IRammsDriveMode* URammsSeatMechanismController::ActiveDriveMode() const
+{
+	return Cast<IRammsDriveMode>(ActiveDriveModeComponent(GetOwner()));
+}
+
+const FRammsSeatModeLimit* URammsSeatMechanismController::ActiveLimit(FName* OutModeId) const
+{
+	const IRammsDriveMode* Mode = ActiveDriveMode();
+	const FName			   Id = Mode ? Mode->GetDriveModeId() : NAME_None;
+	if (OutModeId)
+	{
+		*OutModeId = Id;
+	}
+	return Id.IsNone() ? nullptr : ModeLimits.FindByPredicate([Id](const FRammsSeatModeLimit& Limit) { return Limit.ModeId == Id; });
+}
+
+FVector2D URammsSeatMechanismController::WithinLimit(FVector2D Target, bool& bClamped) const
+{
+	bClamped = false;
+	if (const FRammsSeatModeLimit* Limit = ActiveLimit(); Limit && FMath::IsFinite(Target.X) && Target.X > Limit->MaxForeAftCm)
+	{
+		bClamped = Target.X > Limit->MaxForeAftCm + KeptBackNoteCm;
+		Target.X = Limit->MaxForeAftCm;
+	}
+	return Target;
+}
+
+void URammsSeatMechanismController::NoteKeptBack(double AskedX)
+{
+	KeptBackAt = ClockNow();
+	KeptBackAskedX = AskedX;
+}
+
+double URammsSeatMechanismController::ClockNow() const
+{
+	const URammsRobotBaseComponent* Base = EnsureBase();
+	if (Base && Base->GetSimulationTime() >= 0.0)
+	{
+		return Base->GetSimulationTime();
+	}
+	const UWorld* World = GetWorld();
+	return World ? World->GetTimeSeconds() : 0.0;
+}
+
+bool URammsSeatMechanismController::GetForeAftLimit(float& OutMaxForeAftCm) const
+{
+	const FRammsSeatModeLimit* Limit = ActiveLimit();
+	OutMaxForeAftCm = Limit ? Limit->MaxForeAftCm : 0.0f;
+	return Limit != nullptr;
+}
+
+float URammsSeatMechanismController::GetDriveSpeedLimit() const
+{
+	return SpeedLimitCmS;
+}
+
+void URammsSeatMechanismController::WithdrawSpeedLimit()
+{
+	if (IRammsDriveMode* Mode = Cast<IRammsDriveMode>(SlowedMode.Get()))
+	{
+		Mode->SetDriveSpeedScale(SpeedLimitRequester(), 1.0f, 0.0f); // withdrawn
+	}
+	SlowedMode = nullptr;
+	SpeedLimitCmS = -1.0f;
+}
+
+void URammsSeatMechanismController::StepSpeedLimit()
+{
+	UActorComponent* ModeComponent = ActiveDriveModeComponent(GetOwner());
+	IRammsDriveMode* Mode = Cast<IRammsDriveMode>(ModeComponent);
+	if (SlowedMode.IsValid() && SlowedMode.Get() != ModeComponent)
+	{
+		WithdrawSpeedLimit(); // asked of a mode no longer active (it dropped it as it stood down)
+	}
+	FName							 ModeId;
+	const FRammsSeatModeLimit* const Limit = ActiveLimit(&ModeId);
+	FVector2D						 Pivot;
+	double							 Pitch = 0.0;
+	// Where its motors are commanded (by anyone: a stance bringing it back, a crossing, this): what the seat is put
+	// at, not how far its loaded linkage gives as the robot brakes.
+	if (!Mode || !Limit || Limit->TopSpeedByForwardCm.Num() == 0 || !CommandedPose(Pivot, Pitch))
+	{
+		ForwardOfLimitCm = 0.0f;
+		WithdrawSpeedLimit();
+		return;
+	}
+	ForwardOfLimitCm = static_cast<float>(Pivot.X - Limit->MaxForeAftCm);
+	if (!(ForwardOfLimitCm > Limit->ToleranceCm))
+	{
+		WithdrawSpeedLimit();
+		return;
+	}
+	const float Cap = TopSpeedAt(Limit->TopSpeedByForwardCm, ForwardOfLimitCm);
+	const float Asked = Mode->GetAskedSpeedCmS();
+	// Under what the operator asks, the rest of the way: a mode that cannot say what that is (its stick asks a
+	// torque) is asked for the least it gives.
+	const float Scale = Asked < 0.0f ? 0.0f : (Asked > Cap ? Cap / Asked : 1.0f);
+	SpeedLimitCmS = Cap;
+	SlowedMode = ModeComponent;
+	Mode->SetDriveSpeedScale(SpeedLimitRequester(), Scale, SpeedLimitHoldSeconds); // (1: nothing to slow, withdrawn)
 }
 
 double URammsSeatMechanismController::CommandOf(FName MotorId) const
@@ -173,12 +331,23 @@ bool URammsSeatMechanismController::TakeOver()
 
 bool URammsSeatMechanismController::SetPivotTarget(FVector2D TargetXZ)
 {
-	FVector2D Angles;
-	if (!TakeOver() || !Reachable(TargetXZ, HeldAngles, Angles))
+	if (!TakeOver())
 	{
 		return false;
 	}
-	PivotGoal = TargetXZ;
+	// No further forward than the active drive mode lets the seat be.
+	bool			bKept = false;
+	const FVector2D Goal = WithinLimit(TargetXZ, bKept);
+	if (bKept)
+	{
+		NoteKeptBack(TargetXZ.X);
+	}
+	FVector2D Angles;
+	if (!Reachable(Goal, HeldAngles, Angles))
+	{
+		return false;
+	}
+	PivotGoal = Goal;
 	return true;
 }
 
@@ -194,12 +363,22 @@ bool URammsSeatMechanismController::SetTiltDeg(float Deg)
 
 bool URammsSeatMechanismController::ResetSeat()
 {
-	FVector2D Angles;
-	if (!TakeOver() || !Reachable(RestPivot, HeldAngles, Angles))
+	if (!TakeOver())
 	{
 		return false;
 	}
-	PivotGoal = RestPivot;
+	bool			bKept = false;
+	const FVector2D Rest = WithinLimit(RestPivot, bKept);
+	if (bKept)
+	{
+		NoteKeptBack(RestPivot.X);
+	}
+	FVector2D Angles;
+	if (!Reachable(Rest, HeldAngles, Angles))
+	{
+		return false;
+	}
+	PivotGoal = Rest;
 	if (!Mechanism.TiltMotor.IsNone())
 	{
 		TiltGoalRad = FMath::DegreesToRadians(
@@ -242,8 +421,15 @@ void URammsSeatMechanismController::TickComponent(float DeltaTime, ELevelTick Ti
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 	if (bSuspended || DeltaTime <= 0.0f)
 	{
+		if (bSuspended)
+		{
+			WithdrawSpeedLimit();
+		}
 		return;
 	}
+	// Whoever has put the seat where it is -- a stance bringing it back, a crossing that ended part way, this -- the
+	// active mode drives no faster than its limit allows while it stands forward of it.
+	StepSpeedLimit();
 	if (const URammsRobotBaseComponent* StopBase = EnsureBase(); StopBase && StopBase->IsStopActive())
 	{
 		// The robot is stopped: the seat stays where it is held; nothing of a stick is saved up.
@@ -266,17 +452,30 @@ void URammsSeatMechanismController::StepHold(float DeltaTime)
 {
 	if (!Jog.IsNearlyZero() && TakeOver())
 	{
-		// The stick moves the goal; against the edge of the reach it slides
-		// along it on whichever axis still moves.
+		// The stick moves the goal; against the edge of the reach -- or the
+		// active drive mode's forward limit -- it slides along it on whichever
+		// axis still moves.
 		const FVector2D Step = Jog * (JogRateCmPerSecond * DeltaTime);
 		FVector2D		Angles;
+		bool			bKeptForward = false;
 		for (const FVector2D& Try : { Step, FVector2D(Step.X, 0.0), FVector2D(0.0, Step.Y) })
 		{
-			if (!Try.IsNearlyZero() && Reachable(PivotGoal + Try, HeldAngles, Angles))
+			if (Try.IsNearlyZero())
 			{
-				PivotGoal += Try;
+				continue;
+			}
+			bool			bKept = false;
+			const FVector2D To = WithinLimit(PivotGoal + Try, bKept);
+			bKeptForward |= bKept && Try.X > 0.0;
+			if (!(To - PivotGoal).IsNearlyZero(1e-6) && Reachable(To, HeldAngles, Angles))
+			{
+				PivotGoal = To;
 				break;
 			}
+		}
+		if (bKeptForward)
+		{
+			NoteKeptBack(PivotGoal.X + Step.X);
 		}
 	}
 	URammsRobotBaseComponent* Base = EnsureBase();
@@ -290,6 +489,26 @@ void URammsSeatMechanismController::StepHold(float DeltaTime)
 		// crossing): theirs now, until the next command here.
 		bHolding = false;
 		return;
+	}
+	{
+		// A goal set before a drive mode with a forward limit came in: taken
+		// back to it (at its height, else the rest pivot's), not walked on to.
+		bool	  bKept = false;
+		FVector2D Kept = WithinLimit(PivotGoal, bKept);
+		if (bKept)
+		{
+			FVector2D Angles;
+			bool	  bRestKept = false;
+			if (!Reachable(Kept, HeldAngles, Angles))
+			{
+				Kept = WithinLimit(RestPivot, bRestKept);
+			}
+			if (Reachable(Kept, HeldAngles, Angles))
+			{
+				NoteKeptBack(PivotGoal.X);
+				PivotGoal = Kept;
+			}
+		}
 	}
 
 	// The pivot walked toward its goal, all three motors solved at each step.
@@ -351,6 +570,7 @@ bool URammsSeatMechanismController::MeasureRegion() const
 	}
 	bRegionMeasured = true;
 	CachedOutline.Reset();
+	CachedRows.Reset();
 	// The image of the motors' ranges, sampled: every pose the 5-bar closes in
 	// with its knees inside their ranges (SeatSolve from the pose itself checks
 	// them), binned by the pivot's height. Sampling the motors rather than
@@ -397,6 +617,7 @@ bool URammsSeatMechanismController::MeasureRegion() const
 	for (const int32 Z : Heights)
 	{
 		CachedOutline.Add(FVector2D(Rows[Z].X, Z));
+		CachedRows.Add(FVector(Z, Rows[Z].X, Rows[Z].Y));
 	}
 	for (int32 k = Heights.Num() - 1; k >= 0; --k)
 	{
@@ -416,6 +637,74 @@ TArray<FVector2D> URammsSeatMechanismController::GetReachableOutline(bool& bVali
 {
 	bValid = MeasureRegion();
 	return bValid ? CachedOutline : TArray<FVector2D>();
+}
+
+TArray<FVector2D> URammsSeatMechanismController::OutlineWithin(double X) const
+{
+	// The rows that reach X or aft of it, their forward edge cut at X; the whole region where too little is left to
+	// draw.
+	TArray<FVector, TInlineAllocator<128>> Kept;
+	for (const FVector& Row : CachedRows)
+	{
+		if (Row.Y <= X)
+		{
+			Kept.Add(Row);
+		}
+	}
+	if (Kept.Num() < 2)
+	{
+		return CachedOutline;
+	}
+	TArray<FVector2D> Out;
+	for (const FVector& Row : Kept)
+	{
+		Out.Add(FVector2D(Row.Y, Row.X));
+	}
+	for (int32 k = Kept.Num() - 1; k >= 0; --k)
+	{
+		Out.Add(FVector2D(FMath::Min(Kept[k].Z, X), Kept[k].X));
+	}
+	return Out;
+}
+
+FString URammsSeatMechanismController::GetStatusLine() const
+{
+	ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
+	return StatusLine(Severity);
+}
+
+FString URammsSeatMechanismController::StatusLine(ERammsControlTextSeverity& OutSeverity) const
+{
+	OutSeverity = ERammsControlTextSeverity::Info;
+	if (!bResolved)
+	{
+		return TEXT("Seat: no mechanism to move.");
+	}
+	if (IsBusy())
+	{
+		return TEXT("Seat: the curb crossing has it.");
+	}
+	FName							 ModeId;
+	const FRammsSeatModeLimit* const Limit = ActiveLimit(&ModeId);
+	if (!Limit)
+	{
+		return ModeId.IsNone() ? FString(TEXT("Seat: its whole reach.")) : FString::Printf(TEXT("Seat: its whole reach in the %s mode."), *ModeId.ToString());
+	}
+	if (SpeedLimitCmS >= 0.0f)
+	{
+		OutSeverity = ERammsControlTextSeverity::Attention;
+		return FString::Printf(TEXT("Seat %.0f cm forward of where the %s mode keeps it: driving held under %.0f cm/s until it is back."),
+			ForwardOfLimitCm, *ModeId.ToString(), SpeedLimitCmS);
+	}
+	const double Now = ClockNow();
+	if (KeptBackAt >= 0.0 && Now >= KeptBackAt && Now - KeptBackAt < KeptBackNoteSeconds)
+	{
+		OutSeverity = ERammsControlTextSeverity::Attention;
+		return FString::Printf(TEXT("Seat kept back: the %s mode puts it no further forward than %.1f cm (asked for %.1f); a rider forward can tip "
+									"the robot over when it stops hard."),
+			*ModeId.ToString(), Limit->MaxForeAftCm, KeptBackAskedX);
+	}
+	return FString::Printf(TEXT("Seat: up, down and tilt free; no further forward than %.1f cm in the %s mode."), Limit->MaxForeAftCm, *ModeId.ToString());
 }
 
 void URammsSeatMechanismController::DescribeControls(FRammsControlSurface& OutSurface) const
@@ -438,7 +727,9 @@ void URammsSeatMechanismController::DescribeControls(FRammsControlSurface& OutSu
 	Height.DefaultValue = bPivot ? FMath::Clamp(static_cast<float>(Now.Y), static_cast<float>(ExtentZ.X), static_cast<float>(ExtentZ.Y)) : static_cast<float>(ExtentZ.X);
 	Height.Order = 0;
 	Height.PairedAxis = ForeAftControlId();
-	Height.RegionOutline = CachedOutline;
+	// (In a drive mode with a forward limit, the pad's region is what it lets the seat reach.)
+	float Limit = 0.0f;
+	Height.RegionOutline = GetForeAftLimit(Limit) ? OutlineWithin(Limit) : CachedOutline;
 	OutSurface.Add(Height);
 
 	FRammsControlAxis ForeAft = Height;
@@ -474,7 +765,8 @@ void URammsSeatMechanismController::DescribeControls(FRammsControlSurface& OutSu
 	// Back to rest -- only when the mechanism reaches it, since a button that
 	// always refuses is worse than none.
 	FVector2D Check;
-	if (Reachable(RestPivot, CommandedAngles(), Check))
+	bool	  bRestKept = false;
+	if (Reachable(WithinLimit(RestPivot, bRestKept), CommandedAngles(), Check))
 	{
 		FRammsControlAxis Reset;
 		Reset.Id = ResetControlId();
@@ -502,6 +794,18 @@ void URammsSeatMechanismController::DescribeControls(FRammsControlSurface& OutSu
 		Tilt.Order = 5;
 		OutSurface.Add(Tilt);
 	}
+
+	// What limits the seat now, and why a move was kept back.
+	FRammsControlAxis Status;
+	Status.Id = StatusControlId();
+	Status.Group = Group();
+	Status.DisplayName = NSLOCTEXT("RammsSeat", "Status", "Seat status");
+	Status.Kind = ERammsControlKind::Text;
+	Status.Units = ERammsControlUnits::None;
+	Status.bReadOnly = true;
+	Status.Order = 6;
+	Status.Range = FVector2D(0.0, static_cast<double>(ERammsControlTextSeverity::Fault));
+	OutSurface.Add(Status);
 }
 
 bool URammsSeatMechanismController::ApplyControl(FName Id, float Value)
@@ -592,7 +896,26 @@ bool URammsSeatMechanismController::ReadControl(FName Id, float& OutValue) const
 		OutValue = GetTiltDeg(bValid);
 		return bValid;
 	}
+	if (Id == StatusControlId())
+	{
+		// A Text control's value: how much its words need the reader.
+		ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
+		StatusLine(Severity);
+		OutValue = static_cast<float>(Severity);
+		return true;
+	}
 	return false;
+}
+
+bool URammsSeatMechanismController::ReadControlText(FName Id, FText& OutText) const
+{
+	if (Id != StatusControlId())
+	{
+		return false;
+	}
+	ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
+	OutText = FText::FromString(StatusLine(Severity));
+	return true;
 }
 
 bool URammsSeatMechanismController::ReadTarget(FName Id, float& OutTarget) const
