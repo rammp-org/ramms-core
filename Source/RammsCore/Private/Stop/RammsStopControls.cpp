@@ -46,9 +46,9 @@ namespace RammsStop
 			Axis.Order = Order++;
 			OutSurface.Add(Axis);
 		};
-		Action(EStopControlId(), NSLOCTEXT("Ramms", "SafetyEStop", "Emergency stop"));
-		Action(ResetControlId(), NSLOCTEXT("Ramms", "SafetyReset", "Reset emergency stop"));
-		Action(PowerLossControlId(), NSLOCTEXT("Ramms", "SafetyPowerLoss", "Simulate power loss"));
+		Action(EStopControlId(), NSLOCTEXT("Ramms", "SafetyEStop", "E-stop"));
+		Action(ResetControlId(), NSLOCTEXT("Ramms", "SafetyReset", "Reset E-stop"));
+		Action(PowerLossControlId(), NSLOCTEXT("Ramms", "SafetyPowerLoss", "Power loss"));
 		Action(PowerRestoreControlId(), NSLOCTEXT("Ramms", "SafetyPowerRestore", "Restore power"));
 
 		FRammsControlAxis State;

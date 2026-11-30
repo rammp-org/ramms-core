@@ -356,16 +356,25 @@ Any input source or remote tool fires them through the control surface's **Safet
 group, which a robot with a robot base carries unless it is authored without
 (`URammsRobotControlSurfaceComponent::bExposeSafetyControls`; the two power controls
 alone with `bExposeSimulatedPowerLoss`: a panel that draws every action as a button
-puts "Simulate power loss" beside the emergency stop):
+puts "Power loss" beside the emergency stop):
 
-| control | kind | |
-|---|---|---|
-| `safety.estop` | action | the emergency stop; no source's hold on anything stands in its way |
-| `safety.reset` | action | reset it; false while refused |
-| `safety.power_loss` | action | the simulated power loss |
-| `safety.power_restore` | action | power back |
-| `safety.state` | read | 0 running, 1 emergency stop, 2 power lost, 3 both |
-| `safety.status` | text | what is happening and what it waits for, with its severity |
+| control | label | kind | |
+|---|---|---|---|
+| `safety.estop` | E-stop | action | the emergency stop; no source's hold on anything stands in its way |
+| `safety.reset` | Reset E-stop | action | reset it; false while refused |
+| `safety.power_loss` | Power loss | action | the simulated power loss |
+| `safety.power_restore` | Restore power | action | power back |
+| `safety.state` | Stop state | read | 0 running, 1 emergency stop, 2 power lost, 3 both |
+| `safety.status` | Stop status | text | what is happening and what it waits for, with its severity |
+
+Through `URammsControlInputComponent` they are keys like any other control: in the
+RAMMS project's input map (`Scripts/pie_tests/base_component/make_input_assets.py`,
+every robot family's map) **F** (or the left stick's click) is the emergency stop,
+**=** held for a second resets it, **Page Down** cuts the power and **Page Up** held
+for a second restores it, all reported as `Keyboard` (the stick's click as `Gamepad`).
+The RAMMS control HUD (RammsUI, Sim look) puts the four on its panel tray and the stop
+state on its status strip; its buttons act as `Touch`. A stop set at either is undone
+at the other.
 
 Either stop may be set by any source. A stop set by a person at the robot's own
 controls (keyboard, gamepad, touch) is undone only by a person: a reset or a
@@ -373,7 +382,22 @@ restore asked by a remote tool, a script, autonomy or a Blueprint
 (`ResetEmergencyStop` and `RestorePower` are asked as a script;
 `ResetEmergencyStopBy` / `RestorePowerBy` name the source) is then refused, and the
 status says where to undo it. A stop set by anything else, or in code, anyone may
-undo. The console's `Ramms.Stop.Reset` and `Ramms.Stop.PowerRestore` are a
+undo.
+
+**Who is a person is decided by the entry, not by the source a caller names.** The
+reflected calls -- `TriggerControl` / `SetControl` / `ReleaseControl`, the interface's
+`TriggerAction`, whatever reaches them (a Blueprint, Remote Control, Python,
+ramms-tools' `--source`) -- take the source their caller gives, so for the stops one
+naming `Keyboard`, `Gamepad` or `Touch` is asked as a script: it sets a stop as anyone
+may (a stop that is then not a person's), and it does not undo a person's. Only the
+robot's own controls in this process count as a person, through the C++-only
+`IRammsControlSink::TriggerAtControls` (RammsControl), which
+`URammsRobotControlSurfaceComponent::TriggerActionAtControls` implements: a key or
+gamepad button through `URammsControlInputComponent` (not an action fed by its
+Blueprint-callable `InjectAction`), a button of the RammsUI HUD drawn in this process.
+A touch panel in another process (over Remote Control or RammsAccess) is therefore no
+person: it can stop the robot, and undo a stop that it or another tool set, not one
+set at the robot. The console's `Ramms.Stop.Reset` and `Ramms.Stop.PowerRestore` are a
 developer's override: they undo a stop whoever set it (still not with a motion input
 held or the robot moving).
 

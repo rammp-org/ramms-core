@@ -75,7 +75,11 @@ public:
 	bool IsBound() const { return BoundInputComponent.IsValid(); }
 
 	/** Feed Action with Value for HoldSeconds (0 = this tick only), as if its
-	 *  key were held — the path touch buttons and tests use. */
+	 *  key were held — the path touch buttons and tests use. Blueprint-callable,
+	 *  so an action it fires is not taken for the robot's own controls: for the
+	 *  robot's stops it is asked as a script (it may set one, and may not undo
+	 *  a person's). Only a key of the player's fires an Action control through
+	 *  IRammsControlSink::TriggerAtControls. */
 	UFUNCTION(BlueprintCallable, Category = "Control Input")
 	void InjectAction(const UInputAction* Action, FVector Value, float HoldSeconds = 0.0f);
 
@@ -113,6 +117,7 @@ private:
 		TMap<FName, int32>							CentreSeen;									 // the surface's centre requests per control, as last seen
 		TMap<FName, FCommand>						Commanded;									 // what it drives and holds, at its last value
 		ERammsControlSource							PressSource = ERammsControlSource::Keyboard; // the device that pressed it
+		bool										bPressedOnDevice = false;					 // pressed by a key of the player's, not injected
 	};
 
 	struct FInjection
@@ -137,6 +142,9 @@ private:
 	 *  neither, the device that pressed it (Source when none did). */
 	ERammsControlSource SourceOf(const FSlot& Slot) const;
 	bool				DeviceOf(const FSlot& Slot, ERammsControlSource& OutSource) const; // false: no mapped key is active
+	/** A key of the player's (keyboard, gamepad) mapped to Slot's action is down or off rest now: the action comes
+	 *  from the robot's own controls, not from InjectAction (which Blueprints and tests call). */
+	bool IsOnDevice(const FSlot& Slot) const;
 
 	/** Slot sends Id Value: the control gets the largest value any binding
 	 *  holding it sends (MergedCommand), so a key and a stick on one control

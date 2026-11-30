@@ -799,12 +799,22 @@ bool URammsRobotControlSurfaceComponent::TriggerAction_Implementation(FName Id, 
 	return bTriggered;
 }
 
+bool URammsRobotControlSurfaceComponent::TriggerActionAtControls(FName Id, ERammsControlSource Device)
+{
+	const bool bTriggered = TriggerAxis(Id, Device, /*bAtControls=*/true);
+	if (bTriggered)
+	{
+		NoteHeard(Device);
+	}
+	return bTriggered;
+}
+
 bool URammsRobotControlSurfaceComponent::TriggerControlInternal(FName Id, ERammsControlSource Source)
 {
 	return TriggerAxis(Id, Source);
 }
 
-bool URammsRobotControlSurfaceComponent::TriggerAxis(FName Id, ERammsControlSource Source)
+bool URammsRobotControlSurfaceComponent::TriggerAxis(FName Id, ERammsControlSource Source, bool bAtControls)
 {
 	EnsureBuilt();
 	const FRammsControlAxis* Axis = Surface.Find(Id);
@@ -813,7 +823,7 @@ bool URammsRobotControlSurfaceComponent::TriggerAxis(FName Id, ERammsControlSour
 	const bool bTriggerable = Axis && (Axis->IsAction() || (Axis->Kind == ERammsControlKind::Enum && !Axis->bReadOnly));
 	if (bTriggerable && Routes.Contains(Id) && Routes[Id].bSafety)
 	{
-		return TriggerSafety(Id, Source);
+		return TriggerSafety(Id, Source, bAtControls);
 	}
 	if (!bTriggerable || !MayDrive(Id, Source) || IsRefusedByStop(Id))
 	{
@@ -1097,24 +1107,31 @@ bool URammsRobotControlSurfaceComponent::IsRefusedByStop(FName Id) const
 	return !(C && C->AllowsControlWhileStopped(Id));
 }
 
-bool URammsRobotControlSurfaceComponent::TriggerSafety(FName Id, ERammsControlSource Source)
+bool URammsRobotControlSurfaceComponent::TriggerSafety(FName Id, ERammsControlSource Source, bool bAtControls)
 {
 	if (!Base)
 	{
 		return false;
 	}
+	// Who asks, for the robot base: a person only at the robot's own controls (TriggerActionAtControls, C++ only). A
+	// reflected call -- a Blueprint, Remote Control, Python, a remote tool -- names its own source, so one that names a
+	// person is asked as a script: it sets a stop as anyone may, and its stop is not a person's; it does not undo one.
+	const ERammsControlSource AskedAs = bAtControls || !IsPerson(Source) ? Source : ERammsControlSource::Script;
+	const TCHAR*			  Entry = bAtControls ? TEXT("at the robot's own controls") : TEXT("by a call");
 	// The two triggers are never refused: no source's hold on anything stands in their way.
 	if (Id == RammsStop::EStopControlId())
 	{
-		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': emergency stop (source %d)."), *GetNameSafe(GetOwner()), static_cast<int32>(Source));
+		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': emergency stop (source %d, %s; asked as %d)."), *GetNameSafe(GetOwner()), static_cast<int32>(Source),
+			Entry, static_cast<int32>(AskedAs));
 		// (Set by a person, a person's to undo: the robot base keeps who set it, for every path to it.)
-		Base->TriggerEmergencyStopBy(Source);
+		Base->TriggerEmergencyStopBy(AskedAs);
 		return true;
 	}
 	if (Id == RammsStop::PowerLossControlId())
 	{
-		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': simulated power loss (source %d)."), *GetNameSafe(GetOwner()), static_cast<int32>(Source));
-		Base->SimulatePowerLossBy(Source);
+		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': simulated power loss (source %d, %s; asked as %d)."), *GetNameSafe(GetOwner()),
+			static_cast<int32>(Source), Entry, static_cast<int32>(AskedAs));
+		Base->SimulatePowerLossBy(AskedAs);
 		return true;
 	}
 	if (!MayDrive(Id, Source))
@@ -1123,19 +1140,20 @@ bool URammsRobotControlSurfaceComponent::TriggerSafety(FName Id, ERammsControlSo
 	}
 	// A stop a person set at the robot's own controls is a person's to undo (the robot base refuses anyone else,
 	// whatever path asks): no hold stands on these controls for MayDrive to weigh, and by priority a remote tool
-	// or autonomy outranks the person who stopped the robot.
+	// or autonomy outranks the person who stopped the robot. A call naming a person is asked as a script (above).
 	FString Words;
 	if (Id == RammsStop::ResetControlId())
 	{
-		const bool bReset = Base->ResetEmergencyStopBy(Source, Words);
-		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': emergency stop reset asked (source %d): %s"), *GetNameSafe(GetOwner()), static_cast<int32>(Source),
-			bReset ? TEXT("reset") : *Words);
+		const bool bReset = Base->ResetEmergencyStopBy(AskedAs, Words);
+		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': emergency stop reset asked (source %d, %s; asked as %d): %s"), *GetNameSafe(GetOwner()),
+			static_cast<int32>(Source), Entry, static_cast<int32>(AskedAs), bReset ? TEXT("reset") : *Words);
 		return bReset;
 	}
 	if (Id == RammsStop::PowerRestoreControlId())
 	{
-		const bool bAccepted = Base->RestorePowerBy(Source, Words);
-		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': power restore asked (source %d): %s"), *GetNameSafe(GetOwner()), static_cast<int32>(Source), *Words);
+		const bool bAccepted = Base->RestorePowerBy(AskedAs, Words);
+		UE_LOG(LogRammsControlSurface, Log, TEXT("[ControlSurface] '%s': power restore asked (source %d, %s; asked as %d): %s"), *GetNameSafe(GetOwner()), static_cast<int32>(Source),
+			Entry, static_cast<int32>(AskedAs), *Words);
 		return bAccepted;
 	}
 	return false;

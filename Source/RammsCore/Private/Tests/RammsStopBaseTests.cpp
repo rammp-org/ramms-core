@@ -917,7 +917,7 @@ bool FRammsStopSurface::RunTest(const FString& Parameters)
 
 	// A higher-priority source holds a wheel: the e-stop from a lower one goes through all the same.
 	TestTrue(TEXT("autonomy drives a wheel"), S.SetControl(WheelAxis, 10.0f, ERammsControlSource::Autonomy));
-	TestTrue(TEXT("the e-stop is never refused"), S.TriggerControl(FName("safety.estop"), ERammsControlSource::Keyboard));
+	TestTrue(TEXT("the e-stop is never refused"), S.TriggerActionAtControls(FName("safety.estop"), ERammsControlSource::Keyboard));
 	TestTrue(TEXT("the robot is stopped"), Rig.Base->GetStopState() == ERammsStopState::EmergencyStop && S.GetControlValue(FName("safety.state")) == 1.0f);
 	TestTrue(TEXT("the status says so, as a fault"), S.GetControlText(FName("safety.status")).Contains(TEXT("EMERGENCY STOP")) && S.GetControlValue(FName("safety.status")) == static_cast<float>(ERammsControlTextSeverity::Fault));
 
@@ -931,7 +931,7 @@ bool FRammsStopSurface::RunTest(const FString& Parameters)
 	FString Which;
 	TestFalse(TEXT("the stick was just held off centre"), S.AreMotionInputsQuiet(0.3, &Which));
 	TestTrue(*FString::Printf(TEXT("...and which is known (%s)"), *Which), Which.Contains(WheelAxis.ToString()) && Which.Contains(TEXT("Gamepad")));
-	TestFalse(TEXT("the reset is refused while it is"), S.TriggerControl(FName("safety.reset"), ERammsControlSource::Touch));
+	TestFalse(TEXT("the reset is refused while it is"), S.TriggerActionAtControls(FName("safety.reset"), ERammsControlSource::Touch));
 	TestTrue(TEXT("...the state unchanged, the status naming the control"), Rig.Base->GetStopState() == ERammsStopState::EmergencyStop && S.GetControlText(FName("safety.status")).Contains(WheelAxis.ToString()));
 	// The stick held on: every tick it asks again, and the reset goes on waiting.
 	for (int32 k = 0; k < 5; ++k)
@@ -939,20 +939,20 @@ bool FRammsStopSurface::RunTest(const FString& Parameters)
 		Rig.Run(0.1);
 		S.SetControl(WheelAxis, 10.0f, ERammsControlSource::Gamepad);
 	}
-	TestFalse(TEXT("held for half a second more: still refused"), S.TriggerControl(FName("safety.reset"), ERammsControlSource::Touch));
+	TestFalse(TEXT("held for half a second more: still refused"), S.TriggerActionAtControls(FName("safety.reset"), ERammsControlSource::Touch));
 	// A command AT centre is not the stick held.
 	Rig.Run(0.2);
 	S.SetControl(WheelAxis, 0.0f, ERammsControlSource::Gamepad);
 	TestFalse(TEXT("0.2 s after letting go: not yet quiet"), S.AreMotionInputsQuiet(0.3));
 	Rig.Run(0.2);
 	TestTrue(TEXT("0.4 s after letting go: quiet (a command at centre does not count)"), S.AreMotionInputsQuiet(0.3));
-	// Set by a person (the keyboard): a script, a remote tool or autonomy does not undo it, whatever its priority.
+	// Set by a person (the keyboard, at the robot's own controls): a script, a remote tool or autonomy does not undo it, whatever its priority.
 	for (const ERammsControlSource Source : { ERammsControlSource::Script, ERammsControlSource::Remote, ERammsControlSource::Autonomy })
 	{
 		TestFalse(TEXT("a person's emergency stop is not reset by anything but a person"), S.TriggerControl(FName("safety.reset"), Source));
 	}
 	TestTrue(TEXT("...the state unchanged, the status saying where to reset it"), Rig.Base->GetStopState() == ERammsStopState::EmergencyStop && S.GetControlText(FName("safety.status")).Contains(TEXT("robot's own controls")));
-	TestTrue(TEXT("the reset is taken from a person"), S.TriggerControl(FName("safety.reset"), ERammsControlSource::Touch) && Rig.Base->GetStopState() == ERammsStopState::Running);
+	TestTrue(TEXT("the reset is taken from a person"), S.TriggerActionAtControls(FName("safety.reset"), ERammsControlSource::Touch) && Rig.Base->GetStopState() == ERammsStopState::Running);
 	TestTrue(TEXT("the status notes it"), S.GetControlText(FName("safety.status")).Contains(TEXT("reset")));
 	TestTrue(TEXT("a binding still held waits for its centre"), S.GetCentreRequests(WheelAxis) >= 1);
 	TestTrue(TEXT("commands pass again"), S.SetControl(HingeAxis, 0.5f, ERammsControlSource::Script) && Rig.R->Command.FindRef(Hinge) == 0.5f);
@@ -1546,6 +1546,111 @@ bool FRammsStopBasePersonsStop::RunTest(const FString& Parameters)
 	IConsoleManager::Get().ProcessUserConsoleInput(TEXT("Ramms.Stop.PowerRestore"), *GLog, Rig.World);
 	Rig.Run(1.0);
 	TestFalse(TEXT("the console's Ramms.Stop.PowerRestore brings it back"), B.IsPowerLost());
+	return true;
+}
+
+// Catches: a stop set at one of the robot's own controls that another of them cannot undo -- the e-stop key's stop
+// refused at the HUD's reset button (Touch), the HUD's at the reset key (Keyboard), the gamepad's at either -- or
+// that a remote tool, a script or autonomy can. Through IRammsControlSink::TriggerAtControls, the entry the input
+// component and the HUD's buttons take.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopSurfacePersonsEachOther, "Ramms.Stop.Surface.TheRobotsOwnControlsUndoEachOther", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopSurfacePersonsEachOther::RunTest(const FString& Parameters)
+{
+	using namespace RammsStopBaseTests;
+	FStopRig Rig(/*bWithSurface=*/true);
+	if (!Rig.IsReady() || !Rig.Surface)
+	{
+		AddError(TEXT("the rig did not come up"));
+		return false;
+	}
+	URammsRobotControlSurfaceComponent& S = *Rig.Surface;
+	const FName							State(TEXT("safety.state"));
+	const UEnum*						Sources = StaticEnum<ERammsControlSource>();
+	const auto							Name = [Sources](ERammsControlSource Source) {
+		 return Sources ? Sources->GetNameStringByValue(static_cast<int64>(Source)) : FString(TEXT("?"));
+	};
+	const ERammsControlSource People[] = { ERammsControlSource::Keyboard, ERammsControlSource::Gamepad, ERammsControlSource::Touch };
+	const ERammsControlSource Others[] = { ERammsControlSource::Remote, ERammsControlSource::Script, ERammsControlSource::Autonomy };
+	for (const bool bPower : { false, true })
+	{
+		const FName Set(bPower ? TEXT("safety.power_loss") : TEXT("safety.estop"));
+		const FName Undo(bPower ? TEXT("safety.power_restore") : TEXT("safety.reset"));
+		const float Stopped = bPower ? 2.0f : 1.0f;
+		for (const ERammsControlSource By : People)
+		{
+			for (const ERammsControlSource Undoer : People)
+			{
+				const FString Case = FString::Printf(TEXT("%s by %s, %s by %s"), *Set.ToString(), *Name(By), *Undo.ToString(), *Name(Undoer));
+				TestTrue(*FString::Printf(TEXT("%s: set"), *Case), IRammsControlSink::TriggerAtControls(&S, Set, By) && S.GetControlValue(State) == Stopped);
+				Rig.Run(1.0);
+				for (const ERammsControlSource Other : Others)
+				{
+					TestFalse(*FString::Printf(TEXT("%s: %s refused"), *Case, *Name(Other)), S.TriggerControl(Undo, Other));
+					Rig.Run(bPower ? 1.0 : 0.0); // (a restore would complete in the tick)
+					TestEqual(*FString::Printf(TEXT("%s: still stopped after %s's"), *Case, *Name(Other)), S.GetControlValue(State), Stopped);
+				}
+				TestTrue(*FString::Printf(TEXT("%s: taken"), *Case), IRammsControlSink::TriggerAtControls(&S, Undo, Undoer));
+				Rig.Run(bPower ? 1.0 : 0.0);
+				TestEqual(*FString::Printf(TEXT("%s: running again"), *Case), S.GetControlValue(State), 0.0f);
+				Rig.Run(1.0);
+			}
+		}
+	}
+	return true;
+}
+
+// Catches: a person's stop undone by a call that names a person's source -- Remote Control's TriggerControl with
+// Source=Gamepad, ramms-tools' --source Touch, a Blueprint's TriggerAction node -- when only the robot's own controls
+// (IRammsControlSink::TriggerAtControls, C++ only) may; and a stop set by such a call taken for a person's.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopSurfaceNamedPerson, "Ramms.Stop.Surface.ACallNamingAPersonIsNotOne", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopSurfaceNamedPerson::RunTest(const FString& Parameters)
+{
+	using namespace RammsStopBaseTests;
+	FStopRig Rig(/*bWithSurface=*/true);
+	if (!Rig.IsReady() || !Rig.Surface)
+	{
+		AddError(TEXT("the rig did not come up"));
+		return false;
+	}
+	URammsRobotControlSurfaceComponent& S = *Rig.Surface;
+	URammsRobotBaseComponent&			B = *Rig.Base;
+	const FName							State(TEXT("safety.state"));
+	const UEnum*						Sources = StaticEnum<ERammsControlSource>();
+	const auto							Name = [Sources](ERammsControlSource Source) {
+		 return Sources ? Sources->GetNameStringByValue(static_cast<int64>(Source)) : FString(TEXT("?"));
+	};
+	const ERammsControlSource People[] = { ERammsControlSource::Keyboard, ERammsControlSource::Gamepad, ERammsControlSource::Touch };
+	for (const bool bPower : { false, true })
+	{
+		const FName Set(bPower ? TEXT("safety.power_loss") : TEXT("safety.estop"));
+		const FName Undo(bPower ? TEXT("safety.power_restore") : TEXT("safety.reset"));
+		const float Stopped = bPower ? 2.0f : 1.0f;
+		// A person's stop, set at the robot's own controls.
+		TestTrue(*FString::Printf(TEXT("%s at the gamepad"), *Set.ToString()), IRammsControlSink::TriggerAtControls(&S, Set, ERammsControlSource::Gamepad));
+		Rig.Run(1.0);
+		TestTrue(TEXT("...a person's"), bPower ? B.IsPowerLossSetByPerson() : B.IsEmergencyStopSetByPerson());
+		for (const ERammsControlSource Named : People)
+		{
+			TestFalse(*FString::Printf(TEXT("%s by TriggerControl naming %s: refused"), *Undo.ToString(), *Name(Named)), S.TriggerControl(Undo, Named));
+			TestFalse(*FString::Printf(TEXT("%s by the interface's TriggerAction naming %s: refused"), *Undo.ToString(), *Name(Named)),
+				IRammsControlSink::Execute_TriggerAction(&S, Undo, Named));
+			Rig.Run(bPower ? 1.0 : 0.0);
+			TestEqual(*FString::Printf(TEXT("...still stopped (%s)"), *Name(Named)), S.GetControlValue(State), Stopped);
+		}
+		TestTrue(TEXT("...the status says where to undo it"), S.GetControlText(FName("safety.status")).Contains(TEXT("robot's own controls")));
+		TestTrue(TEXT("undone at the robot's own controls"), IRammsControlSink::TriggerAtControls(&S, Undo, ERammsControlSource::Touch));
+		Rig.Run(1.0);
+		TestEqual(TEXT("...running"), S.GetControlValue(State), 0.0f);
+
+		// A stop set by a call naming a person is not a person's: a script undoes it, as it would its own.
+		TestTrue(*FString::Printf(TEXT("%s by TriggerControl naming the keyboard"), *Set.ToString()), S.TriggerControl(Set, ERammsControlSource::Keyboard) && S.GetControlValue(State) == Stopped);
+		Rig.Run(1.0);
+		TestFalse(TEXT("...not a person's"), bPower ? B.IsPowerLossSetByPerson() : B.IsEmergencyStopSetByPerson());
+		TestTrue(TEXT("...a script undoes it"), S.TriggerControl(Undo, ERammsControlSource::Script));
+		Rig.Run(1.0);
+		TestEqual(TEXT("...running"), S.GetControlValue(State), 0.0f);
+		Rig.Run(1.0);
+	}
 	return true;
 }
 
