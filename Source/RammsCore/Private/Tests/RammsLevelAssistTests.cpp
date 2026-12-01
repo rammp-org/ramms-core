@@ -6246,9 +6246,9 @@ bool FRammsCurbSeatHeightRestored::RunTest(const FString& Parameters)
 			Access::Finish(*R.Curb, ERammsCurbPhase::Done, TEXT("crossed"));
 		}
 		TestTrue(Say(TEXT("handed back")), HolonomicMode->IsDriveModeActive() && !CurbMode->IsDriveModeActive());
-		// The stance change takes the seat there on its ramp, never by a step (its end applied as the ramp has it), and
-		// from the crossing's last commands: its first frames move the seat's commands by next to nothing (an S-curve
-		// starts at rest).
+		// The stance change takes the seat there on its ramp, never by a step (its end applied as the ramp has it), and,
+		// added to a stance that names none, from the crossing's last commands: its first frames move the seat's commands
+		// by next to nothing (an S-curve starts at rest).
 		double BiggestStep = 0.0, FirstStep = 0.0;
 		float  Was[3] = { LastCmd[0], LastCmd[1], LastCmd[2] };
 		for (int32 k = 0; k < 3; ++k)
@@ -6268,7 +6268,9 @@ bool FRammsCurbSeatHeightRestored::RunTest(const FString& Parameters)
 			}
 		}
 		TestTrue(Say(*FString::Printf(TEXT("the seat's motors ramped there, no step (%.4f rad a frame at most)"), BiggestStep)), BiggestStep <= 0.08);
-		if (Case != ECase::AfterAReset && Case != ECase::SwitchOff)
+		// (The seat's motors added to a stance that names none. A stance that names them starts them as every stance
+		// change does, from what a stance last commanded while the joint is near it, else the joint: as before.)
+		if (Case == ECase::StanceNamesNone)
 		{
 			TestTrue(Say(*FString::Printf(TEXT("... from the crossing's last commands, not the sagging joints (%.5f rad on the first frames)"), FirstStep)), FirstStep <= 0.005);
 		}

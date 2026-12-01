@@ -185,9 +185,19 @@ namespace RammsDrive
 		}
 		// What the mode it is switched from asked of this stance (the rider's seat after a curb crossing): each in place
 		// of the stance's own target for its motor, its lead or not as there, or added where the stance names none.
+		// (The motors it adds -- ones the stance names none for -- noted first: their ramps start apart, below.)
 		const TArray<FRammsStanceMotorTarget>* Asked = Selector.State && Selector.State->HandOverMode == Mode ? &Selector.State->HandOverTargets : nullptr;
+		TArray<FName, TInlineAllocator<4>>	   Added;
 		if (Asked)
 		{
+			for (const FRammsStanceMotorTarget& Target : *Asked)
+			{
+				const FName MotorId = Target.MotorId;
+				if (!MotorId.IsNone() && !Stance.MotorTargets.ContainsByPredicate([MotorId](const FRammsStanceMotorTarget& T) { return T.MotorId == MotorId; }))
+				{
+					Added.Add(MotorId);
+				}
+			}
 			TakeHandOverTargets(Stance, *Asked);
 		}
 		// Every actuator the stance names, from where it is: a linkage axis from
@@ -230,13 +240,13 @@ namespace RammsDrive
 				C.Id = Target.MotorId;
 				C.bMotor = true;
 				const float* Commanded = Selector.State ? Selector.State->MotorCommands.Find(Target.MotorId) : nullptr;
-				// One the outgoing mode asked of the stance (added to it, or in place of its own target) from that mode's
-				// last command, which it hands over: not from its loaded joint's sag (no move to make), nor from an
-				// earlier stance's command its joint is near -- either would step the command on the ramp's first frame.
-				const FName MotorId = Target.MotorId;
-				float		Last = 0.0f;
-				const bool	bAsked = Asked && Asked->ContainsByPredicate([MotorId](const FRammsStanceMotorTarget& T) { return T.MotorId == MotorId; });
-				C.From = bAsked && Base->GetMotorCommand(MotorId, Last) ? static_cast<double>(Last) : StanceMotorStart(*Base, MotorId, Commanded, MotorAtCommandTolerance);
+				// One the outgoing mode added to the stance (a motor the stance names none for) from that mode's last
+				// command, which it hands over: not from its loaded joint's sag (no move to make), nor from an earlier
+				// stance's command its joint is near -- either would step the command on the ramp's first frame. (A
+				// motor the stance names starts as every stance's does, its target the asked one or its own.)
+				float Last = 0.0f;
+				C.From = Added.Contains(Target.MotorId) && Base->GetMotorCommand(Target.MotorId, Last) ? static_cast<double>(Last)
+																									   : StanceMotorStart(*Base, Target.MotorId, Commanded, MotorAtCommandTolerance);
 				C.To = Target.Target;
 				C.bLead = Stance.LeadMotorIds.Contains(Target.MotorId);
 				C.MaxRate = C.bLead ? FMath::Max(0.0, static_cast<double>(Stance.LeadMaxMotorRate)) : 0.0;
