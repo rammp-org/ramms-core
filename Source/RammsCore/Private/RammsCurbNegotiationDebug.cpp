@@ -229,23 +229,20 @@ void URammsCurbNegotiationController::ReadDebugStability(bool bPhysics)
 	{
 		Wheels.Add(Leg.Wheel.MotorId);
 	}
+	// (Read as a looker: what the view reads never changes what the drives, the level assist or a crossing are given.)
 	FRammsGroundSupport Now, Over;
-	const bool			bGround = bPhysics && Base && Base->GetGroundSupport(Wheels, 0.0f, Now) && Base->GetGroundSupport(Wheels, 0.05f, Over)
+	const bool			bGround = bPhysics && Base && Base->PeekGroundSupport(Wheels, 0.0f, Now) && Base->PeekGroundSupport(Wheels, 0.05f, Over)
 		&& Over.Wheels.Num() == Legs.Num();
 	// The crossing's own while it measures; afresh while none runs -- and on the tick a crossing is asked for, before
-	// its first step has measured where its wheels stand (each reads as on the ground until then).
+	// its first step has measured where its wheels stand (each reads as on the ground until then). Neither takes
+	// anything from the physics: the model's reading is the same with the physics' comparison on or off.
 	if (((IsNegotiating() && Elapsed > 0.0) || bStopping) && LegState.Num() == Legs.Num())
 	{
 		MeasureStability(S.Stability, bTrace);
 	}
 	else
 	{
-		TArray<FVector, TInlineAllocator<8>> Normals;
-		for (int32 i = 0; bGround && i < Over.Wheels.Num(); ++i)
-		{
-			Normals.Add(Over.Wheels[i].bBearing ? Over.Wheels[i].Normal : FVector::ZeroVector);
-		}
-		MeasureIdleStability(S.Stability, Normals, bTrace);
+		MeasureIdleStability(S.Stability, bTrace);
 	}
 	if (bGround)
 	{
@@ -287,8 +284,9 @@ void URammsCurbNegotiationController::WriteStabilityTrace(const FString& Path) c
 		}
 		Line += FString::Printf(TEXT(",\"support\":[%s],\"contacts\":[%s]"), *Support, *Contacts);
 	}
-	if (P.bValid)
+	if (P.bCentreOfMass)
 	{
+		// (Nothing bearing: no points, the margins null.)
 		FString Points;
 		for (int32 k = 0; k < P.Points.Num(); ++k)
 		{
@@ -409,7 +407,7 @@ void URammsCurbNegotiationController::TickDebugView(float DeltaTime)
 		{
 			G.Set(EGraphSeries::Margin, static_cast<float>(S.Stability.Margin.DynamicCm));
 		}
-		if (S.Physics.bValid && S.Physics.Margin.Support > 0 && RammsCurb::WantsPhysicsCentreOfMass())
+		if (S.Physics.bValid && RammsCurb::WantsPhysicsCentreOfMass())
 		{
 			G.Set(EGraphSeries::MarginPhysics, static_cast<float>(S.Physics.Margin.DynamicCm));
 		}
@@ -921,33 +919,47 @@ void URammsCurbNegotiationController::DrawDebugRobot(const UWorld* World) const
 			Label(*DebugState, Com + FVector(0.0, 0.0, 18.0), Text, MarginColour);
 		}
 	}
-	const RammsCurb::FPhysicsStability& P = DebugState->Physics;
-	if (P.bValid && RammsCurb::WantsPhysicsCentreOfMass())
+	else if (DebugView.bLabels && !bFresh && DebugState->bIdleModelTried && !DebugState->bIdleModel)
 	{
-		const FColor	  PhysicsColour = RammsCurb::ViewColours::Physics;
-		TArray<FVector2D> Flat;
-		double			  MeanZ = 0.0;
-		for (const FVector& Pt : P.Points)
-		{
-			Flat.Add(FVector2D(Pt.X, Pt.Y));
-			MeanZ += Pt.Z;
-			DrawDebugPoint(World, Pt + FVector(0, 0, 1.5), 6.0f, PhysicsColour, false, -1.0f, OnTop);
-		}
-		MeanZ /= FMath::Max(1, P.Points.Num());
-		const TArray<int32> Hull = RammsCurb::ConvexHull2D(Flat);
-		for (int32 k = 0; k < Hull.Num(); ++k)
-		{
-			DrawDebugLine(World, P.Points[Hull[k]] + FVector(0, 0, 1.5), P.Points[Hull[(k + 1) % Hull.Num()]] + FVector(0, 0, 1.5), PhysicsColour, false, -1.0f, OnTop,
-				1.0f);
-		}
+		// (Its own measure has no model to measure with: why, where the centre of mass would be.)
+		Label(*DebugState, Centre + FVector(0.0, 0.0, 60.0), FString::Printf(TEXT("centre of mass: no model of the robot to measure it with (%s)"), *DebugState->IdleModelWhy),
+			BadColour);
+	}
+	const RammsCurb::FPhysicsStability& P = DebugState->Physics;
+	if (P.bCentreOfMass && RammsCurb::WantsPhysicsCentreOfMass())
+	{
+		// Its centre of mass; and, where something bears (P.bValid), the points, their hull, the line down to them and
+		// the margins. With nothing bearing (in the air off a curb, the first frames after a spawn or a reset) there
+		// is no support to measure against: the sphere alone, and "none".
+		const FColor  PhysicsColour = RammsCurb::ViewColours::Physics;
 		const FVector Com = P.CentreOfMass;
 		DrawDebugSphere(World, Com, 3.0f, 8, PhysicsColour, false, -1.0f, OnTop, 1.0f);
-		DrawDebugLine(World, Com, FVector(Com.X, Com.Y, MeanZ + 1.5), PhysicsColour, false, -1.0f, OnTop, 1.0f);
-		DrawDebugPoint(World, FVector(Com.X, Com.Y, MeanZ + 1.5), 8.0f, PhysicsColour, false, -1.0f, OnTop);
+		if (P.bValid)
+		{
+			TArray<FVector2D> Flat;
+			double			  MeanZ = 0.0;
+			for (const FVector& Pt : P.Points)
+			{
+				Flat.Add(FVector2D(Pt.X, Pt.Y));
+				MeanZ += Pt.Z;
+				DrawDebugPoint(World, Pt + FVector(0, 0, 1.5), 6.0f, PhysicsColour, false, -1.0f, OnTop);
+			}
+			MeanZ /= P.Points.Num();
+			const TArray<int32> Hull = RammsCurb::ConvexHull2D(Flat);
+			for (int32 k = 0; k < Hull.Num(); ++k)
+			{
+				DrawDebugLine(World, P.Points[Hull[k]] + FVector(0, 0, 1.5), P.Points[Hull[(k + 1) % Hull.Num()]] + FVector(0, 0, 1.5), PhysicsColour, false, -1.0f, OnTop,
+					1.0f);
+			}
+			DrawDebugLine(World, Com, FVector(Com.X, Com.Y, MeanZ + 1.5), PhysicsColour, false, -1.0f, OnTop, 1.0f);
+			DrawDebugPoint(World, FVector(Com.X, Com.Y, MeanZ + 1.5), 8.0f, PhysicsColour, false, -1.0f, OnTop);
+		}
 		if (DebugView.bLabels)
 		{
-			FString Text = FString::Printf(TEXT("centre of mass (physics, %.0f kg): margin %.1f cm standing, %.1f braking or speeding up, over %d bearing"), P.MassKg,
-				P.Margin.StaticCm, P.Margin.DynamicCm, P.Margin.Support);
+			FString Text = P.bValid ? FString::Printf(TEXT("centre of mass (physics, %.0f kg): margin %.1f cm standing, %.1f braking or speeding up, over %d bearing"), P.MassKg,
+										  P.Margin.StaticCm, P.Margin.DynamicCm, P.Margin.Support)
+									: FString::Printf(TEXT("centre of mass (physics, %.0f kg): margin none, nothing bears %.0f%% of the weight"), P.MassKg,
+										  100.0 * RammsCurb::PhysicsBearShare);
 			if (R.bValid)
 			{
 				const FVector Off = RammsCurb::ToChassis(R.Frame, R.Margin.CenterOfMass) - RammsCurb::ToChassis(R.Frame, Com);

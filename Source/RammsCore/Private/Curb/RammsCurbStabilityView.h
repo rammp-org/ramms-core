@@ -50,7 +50,12 @@ namespace RammsCurb
 	/** The robot's stability as the physics has it. */
 	struct FPhysicsStability
 	{
+		/** Something bears (Margin.Support > 0): the points and the margins are the physics'. Without it the centre of
+		 *  mass may still be known (bCentreOfMass) -- the robot in the air off a curb, or its first frames after a
+		 *  spawn or a reset -- but there is no support to measure a margin against. */
 		bool bValid = false;
+		/** The physics said where the robot's mass is (CentreOfMass, MassKg). */
+		bool bCentreOfMass = false;
 		/** The whole robot's centre of mass (world) and mass (kg). */
 		FVector CentreOfMass = FVector::ZeroVector;
 		double	MassKg = 0.0;
@@ -67,7 +72,8 @@ namespace RammsCurb
 	 * The physics' stability from what it reports: its centre of mass (CentreOf, read over the shortest window: where
 	 * the mass is now) over what bears (Bearing, averaged over a window: one step's contact forces swing too much to tell
 	 * a wheel that bears from one that grazes), braking or speeding up along Heading at Acceleration and Deceleration.
-	 * False with no mass, or nothing bearing.
+	 * False with no mass, or nothing bearing (Out.bValid false; with a mass, Out.bCentreOfMass and the centre of mass
+	 * are still set, Out.Margin.Support 0 and its margins no figure).
 	 */
 	bool PhysicsStabilityOf(const FRammsGroundSupport& CentreOf, const FRammsGroundSupport& Bearing, const FVector2D& Heading, double Acceleration,
 		double Deceleration, FPhysicsStability& Out);
@@ -76,10 +82,18 @@ namespace RammsCurb
 	FVector ToChassis(const FChassisFrame& Frame, const FVector& World);
 
 	/** The development stability trace (console variable Ramms.Curb.StabilityTrace, a file path; empty off): the file
-	 *  each controller appends a line of JSON to every tick, or empty. Always empty in shipping builds. */
+	 *  each controller appends a line of JSON to every tick, as set, or empty. Development and debug builds only: always
+	 *  empty in Shipping and Test builds (a file written every tick has no place in a build made to be measured). */
 	FString StabilityTracePath();
-	/** One line appended to it. */
-	void AppendStabilityTrace(const FString& Path, const FString& Line);
+	/** Where the trace for Path is written: a relative path under the project's Saved folder (not the engine's working
+	 *  directory), made absolute and normalized; an absolute path as it is. */
+	FString ResolveStabilityTracePath(const FString& Path);
+	/** One line appended to the trace at Path (ResolveStabilityTracePath), through one file handle kept open while the
+	 *  path stays the same and shared by every controller writing it; each line is handed to the operating system as it
+	 *  is written, so a reader sees it at once. False where it cannot be written: warned once for that path. */
+	bool AppendStabilityTrace(const FString& Path, const FString& Line);
+	/** The trace's file closed (setting the console variable does it; a later line opens it again, appending). */
+	void CloseStabilityTrace();
 	/** JSON for a vector, rounded to 0.01 cm. */
 	FString TraceVector(const FVector& V);
 	/** JSON for the trace: a frame, a margin. */

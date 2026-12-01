@@ -6,6 +6,7 @@
 #include "Curb/RammsCurbScope.h"
 #include "Curb/RammsCurbStabilityView.h"
 #include "Curb/RammsCurbTerrainFit.h"
+#include "RammsCurbNegotiationTypes.h"
 #include "RammsCurbTerrain.h"
 
 /**
@@ -118,9 +119,15 @@ namespace RammsCurb
 		 *  measures it or measured afresh while none runs, and the physics' own where asked for and reported. */
 		FStabilityReading Stability;
 		FPhysicsStability Physics;
-		/** The model the fresh measure is made with, built once (bIdleModelTried): bIdleModel where it could be,
-		 *  else why not; the 5-bar legs' controllers, by leg; the seat's link angle at its zero pose (rad). */
+		/** The model the fresh measure is made with (URammsCurbNegotiationController::MeasureIdleStability), and the
+		 *  controller's Legs, Tuning and Seat it was built from: built again at a measure that finds any of them
+		 *  changed, however they were set, or bIdleModelTried false (none built yet, or a crossing has resolved its legs
+		 *  since). bIdleModel where it could be built, else why not (said in the log once a build, and in the robot
+		 *  layer); the 5-bar legs' controllers, by leg; the seat's link angle at its zero pose (rad). */
 		bool													  bIdleModelTried = false;
+		TArray<FRammsCurbLeg>									  IdleLegs;
+		FRammsCurbTuning										  IdleTuning;
+		FRammsCurbSeat											  IdleSeat;
 		bool													  bIdleModel = false;
 		FString													  IdleModelWhy;
 		FRobotModel												  IdleModel;

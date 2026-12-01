@@ -756,8 +756,13 @@ bool URammsCurbNegotiationController::ResolveLegs(FString& OutReason)
 		return false;
 	}
 
-	// The legs are about to be resolved afresh: no load cap of before stays on.
+	// The legs are about to be resolved afresh: no load cap of before stays on; and the robot model is built anew,
+	// so the debug view's own (its measure while no crossing runs) is built again from the same at its next measure.
 	ClearLoadCaps();
+	if (DebugState)
+	{
+		DebugState->bIdleModelTried = false;
+	}
 	FiveBarReachCache.Reset();
 	int32 PerAxle[3] = { 0, 0, 0 };
 	int32 CornerPivots[3] = { 0, 0, 0 };
@@ -8071,7 +8076,7 @@ bool URammsCurbNegotiationController::MeasureStability(RammsCurb::FStabilityRead
 	return Out.bValid;
 }
 
-bool URammsCurbNegotiationController::MeasureIdleStability(RammsCurb::FStabilityReading& Out, TConstArrayView<FVector> Normals, bool bSeatAtZero)
+bool URammsCurbNegotiationController::MeasureIdleStability(RammsCurb::FStabilityReading& Out, bool bSeatAtZero)
 {
 	Out = RammsCurb::FStabilityReading();
 	const URammsRobotBaseComponent* Base = EnsureBase();
@@ -8081,15 +8086,31 @@ bool URammsCurbNegotiationController::MeasureIdleStability(RammsCurb::FStability
 		return false;
 	}
 	RammsCurb::FDebugViewState& S = *DebugState;
-	if (!S.bIdleModelTried)
+	// Legs, Tuning or Seat set since the model was built, by any path (the Details panel, a script, a Blueprint): built
+	// again from them, as the next crossing's would be.
+	bool bSame = S.bIdleModelTried && S.IdleLegs.Num() == Legs.Num()
+		&& FRammsCurbTuning::StaticStruct()->CompareScriptStruct(&S.IdleTuning, &Tuning, PPF_None)
+		&& FRammsCurbSeat::StaticStruct()->CompareScriptStruct(&S.IdleSeat, &Seat, PPF_None);
+	for (int32 i = 0; bSame && i < Legs.Num(); ++i)
 	{
-		// The model as the crossing builds its own (ResolveLegs, ResolveSeat), built here once, apart from it: each
-		// 5-bar's zero pose from its controller, the seat's lumps at its zero pose.
+		bSame = FRammsCurbLeg::StaticStruct()->CompareScriptStruct(&S.IdleLegs[i], &Legs[i], PPF_None);
+	}
+	if (!bSame)
+	{
+		// The model as the crossing builds its own (ResolveLegs, ResolveSeat), built here apart from it: each 5-bar's
+		// zero pose from its controller, the seat's lumps at its zero pose. Built again whenever what it is built
+		// from changes, and whenever the crossing resolves its legs (its own model is built afresh then).
 		S.bIdleModelTried = true;
+		S.IdleLegs = Legs;
+		S.IdleTuning = Tuning;
+		S.IdleSeat = Seat;
+		S.bIdleModel = false;
+		S.IdleModelWhy.Reset();
+		S.IdleModel = RammsCurb::FRobotModel();
 		S.IdleFiveBars.Init(nullptr, Legs.Num());
 		TArray<FVector2D> ZeroPoses;
 		ZeroPoses.Init(FVector2D::ZeroVector, Legs.Num());
-		for (int32 i = 0; i < Legs.Num(); ++i)
+		for (int32 i = 0; i < Legs.Num() && S.IdleModelWhy.IsEmpty(); ++i)
 		{
 			if (Legs[i].Kind != ERammsCurbLegKind::FiveBar)
 			{
@@ -8108,23 +8129,28 @@ bool URammsCurbNegotiationController::MeasureIdleStability(RammsCurb::FStability
 			if (!S.IdleFiveBars[i].IsValid())
 			{
 				S.IdleModelWhy = FString::Printf(TEXT("leg '%s': no 5-bar controller named '%s'"), *Legs[i].Name.ToString(), *Legs[i].FiveBarComponent.ToString());
-				return false;
 			}
 		}
-		if (!RammsCurb::BuildRobotModel(Legs, Tuning, ZeroPoses, S.IdleModel, S.IdleModelWhy))
+		if (S.IdleModelWhy.IsEmpty() && RammsCurb::BuildRobotModel(Legs, Tuning, ZeroPoses, S.IdleModel, S.IdleModelWhy))
 		{
-			return false;
-		}
-		if (Seat.IsSet())
-		{
-			const RammsCurb::FSeatPose Zero = RammsCurb::SeatForward(Seat, FVector2D::ZeroVector);
-			if (Zero.bValid)
+			if (Seat.IsSet())
 			{
-				RammsCurb::ModelSeatLumps(Seat, Zero.Pivot, S.IdleModel.Seat);
-				S.IdleSeatLinkAngle0 = Zero.LinkAngle;
+				const RammsCurb::FSeatPose Zero = RammsCurb::SeatForward(Seat, FVector2D::ZeroVector);
+				if (Zero.bValid)
+				{
+					RammsCurb::ModelSeatLumps(Seat, Zero.Pivot, S.IdleModel.Seat);
+					S.IdleSeatLinkAngle0 = Zero.LinkAngle;
+				}
 			}
+			S.bIdleModel = true;
 		}
-		S.bIdleModel = true;
+		else
+		{
+			// Said once for this build (the view's robot layer shows it too); tried again once what it is built from
+			// changes, or a crossing resolves its legs.
+			UE_LOG(LogRammsCurb, Warning, TEXT("%s: the curb debug view cannot measure the centre of mass while no crossing runs: %s"), *GetNameSafe(Owner),
+				*S.IdleModelWhy);
+		}
 	}
 	if (!S.bIdleModel || S.IdleModel.Legs.Num() != Legs.Num())
 	{
@@ -8174,11 +8200,14 @@ bool URammsCurbNegotiationController::MeasureIdleStability(RammsCurb::FStability
 		XZ.Add(At);
 		RammsCurb::FMeasuredWheel& W = Wheels.AddDefaulted_GetRef();
 		W.Centre = Wheel.GetLocation();
-		double Ground = 0.0;
-		W.bSupport = TraceSurface(W.Centre, W.Centre.Z + Leg.WheelRadiusCm, W.Centre.Z - Leg.WheelRadiusCm - 100.0, Ground)
+		// On the ground when its bottom is within the contact tolerance of the surface traced under it; the surface's
+		// slope from the trace too (its normal there), as the crossing takes its contacts' from the terrain it found --
+		// never from the physics, so the model's reading is its own whatever the view compares it with.
+		double	Ground = 0.0;
+		FVector N = FVector::ZeroVector;
+		W.bSupport = TraceSurface(W.Centre, W.Centre.Z + Leg.WheelRadiusCm, W.Centre.Z - Leg.WheelRadiusCm - 100.0, Ground, &N)
 			&& W.Centre.Z - Leg.WheelRadiusCm - Ground <= ContactToleranceCm;
-		const FVector N = Normals.IsValidIndex(i) ? Normals[i] : FVector::ZeroVector;
-		W.Gradient = N.Z > 0.1 ? FVector2D(-N.X / N.Z, -N.Y / N.Z) : FVector2D::ZeroVector;
+		W.Gradient = W.bSupport && N.Z > 0.1 ? FVector2D(-N.X / N.Z, -N.Y / N.Z) : FVector2D::ZeroVector;
 		Out.Support.Add(W.bSupport);
 	}
 
@@ -8269,7 +8298,7 @@ void URammsCurbNegotiationController::RecordRunTick(float DeltaTime, float LegEr
 
 // --- detection -------------------------------------------------------------------
 
-bool URammsCurbNegotiationController::TraceSurface(const FVector& At, double AboveZ, double BelowZ, double& OutZ) const
+bool URammsCurbNegotiationController::TraceSurface(const FVector& At, double AboveZ, double BelowZ, double& OutZ, FVector* OutNormal) const
 {
 	const AActor* Owner = GetOwner();
 	const UWorld* World = GetWorld();
@@ -8288,6 +8317,10 @@ bool URammsCurbNegotiationController::TraceSurface(const FVector& At, double Abo
 		return false;
 	}
 	OutZ = Hit.ImpactPoint.Z;
+	if (OutNormal)
+	{
+		*OutNormal = Hit.ImpactNormal;
+	}
 	return true;
 }
 

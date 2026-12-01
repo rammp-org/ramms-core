@@ -1460,6 +1460,11 @@ namespace RammsCurb
 		 *  drive stance, not a planned pose: none), and after it. */
 		int32 PlanMarginTicksInApproach = 0;
 		int32 PlanMarginTicksAfterApproach = 0;
+		/** The level-in's ticks (EExecPhase::Prepare) where the robot is at one of the plan's level-in samples
+		 *  (FScheduleSample::bApproach: the drive stance or on its way from it, no planned pose), and of those the ticks
+		 *  the plan was said to have a margin there (none should be). */
+		int32 LevelInTicksAtApproachSamples = 0;
+		int32 PlanMarginTicksInLevelIn = 0;
 		/** The largest base tilt (deg) the support legs' errors give. */
 		double MaxTiltDeg = 0.0;
 		/** The fastest the base turned (deg/s, pitch and roll together, over

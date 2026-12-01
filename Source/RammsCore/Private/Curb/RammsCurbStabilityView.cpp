@@ -2,9 +2,16 @@
 
 #include "Curb/RammsCurbStabilityView.h"
 
+#include "GenericPlatform/GenericPlatformFile.h"
 #include "HAL/IConsoleManager.h"
-#include "Misc/FileHelper.h"
+#include "HAL/PlatformFileManager.h"
+#include "Misc/Paths.h"
 #include "RammsActuationBackend.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogRammsCurbStability, Log, All);
+
+// The development stability trace: in development and debug builds, not in Shipping or Test ones.
+#define RAMMS_CURB_STABILITY_TRACE !(UE_BUILD_SHIPPING || UE_BUILD_TEST)
 
 namespace
 {
@@ -13,13 +20,27 @@ namespace
 			TEXT("backend's ground support: MuJoCo) beside the model's, to hold the model against. 0 (default): the model's only."),
 		ECVF_Default);
 
-#if !UE_BUILD_SHIPPING
+#if RAMMS_CURB_STABILITY_TRACE
 	TAutoConsoleVariable<FString> CVarRammsCurbStabilityTrace(TEXT("Ramms.Curb.StabilityTrace"), TEXT(""),
 		TEXT("Development: a file each curb controller appends a line of JSON to every tick -- its model's centre of mass\n")
 			TEXT("(with the seat where measured, and at its zero pose), its contacts and margins, and the physics' own centre of\n")
-				TEXT("mass, bearing points and margins. Empty (default): off."),
-		ECVF_Default);
+				TEXT("mass, bearing points and margins. A relative path is under the project's Saved folder. Empty (default): off."),
+		FConsoleVariableDelegate::CreateLambda([](IConsoleVariable*) { RammsCurb::CloseStabilityTrace(); }), ECVF_Default);
 #endif
+
+	/** The trace's file: the one open (game thread only), and the last path that could not be written (warned once). */
+	struct FTraceFile
+	{
+		FString					Path;
+		TUniquePtr<IFileHandle> Handle;
+		FString					Failed;
+	};
+
+	FTraceFile& TraceFile()
+	{
+		static FTraceFile File;
+		return File;
+	}
 } // namespace
 
 namespace RammsCurb
@@ -38,7 +59,7 @@ namespace RammsCurb
 		{
 			return false;
 		}
-		Out.bValid = true;
+		Out.bCentreOfMass = true;
 		Out.CentreOfMass = CentreOf.CentreOfMass;
 		Out.MassKg = Mass;
 		Out.Margin.CenterOfMass = Out.CentreOfMass;
@@ -61,6 +82,7 @@ namespace RammsCurb
 		Out.Margin.Support = Out.Points.Num();
 		if (Out.Points.Num() == 0)
 		{
+			// (No figure: nothing to measure a margin against.)
 			Out.Margin.StaticCm = Out.Margin.DynamicCm = TNumericLimits<double>::Lowest();
 			return false;
 		}
@@ -76,6 +98,7 @@ namespace RammsCurb
 		Out.Margin.HeightCm = Out.CentreOfMass.Z - Ground / Out.Points.Num();
 		Out.Margin.StaticCm = Hull.Margin(C);
 		Out.Margin.DynamicCm = DynamicMargin(Hull, C, Out.Margin.HeightCm, Heading, Acceleration, Deceleration);
+		Out.bValid = true;
 		return true;
 	}
 
@@ -87,20 +110,57 @@ namespace RammsCurb
 
 	FString StabilityTracePath()
 	{
-#if UE_BUILD_SHIPPING
-		return FString();
-#else
+#if RAMMS_CURB_STABILITY_TRACE
 		return CVarRammsCurbStabilityTrace.GetValueOnGameThread();
+#else
+		return FString();
 #endif
 	}
 
-	void AppendStabilityTrace(const FString& Path, const FString& Line)
+	FString ResolveStabilityTracePath(const FString& Path)
 	{
-		if (!Path.IsEmpty())
+		FString Full = FPaths::ConvertRelativePathToFull(FPaths::IsRelative(Path) ? FPaths::Combine(FPaths::ProjectSavedDir(), Path) : Path);
+		FPaths::NormalizeFilename(Full);
+		FPaths::CollapseRelativeDirectories(Full);
+		return Full;
+	}
+
+	bool AppendStabilityTrace(const FString& Path, const FString& Line)
+	{
+		if (Path.IsEmpty())
 		{
-			FFileHelper::SaveStringToFile(Line + TEXT("\n"), *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM, &IFileManager::Get(),
-				FILEWRITE_Append);
+			return false;
 		}
+		FTraceFile&	  F = TraceFile();
+		const FString Full = ResolveStabilityTracePath(Path);
+		if (!F.Handle || F.Path != Full)
+		{
+			F.Handle.Reset();
+			F.Path = Full;
+			IPlatformFile& Files = FPlatformFileManager::Get().GetPlatformFile();
+			Files.CreateDirectoryTree(*FPaths::GetPath(Full));
+			F.Handle.Reset(Files.OpenWrite(*Full, /*bAppend=*/true, /*bAllowRead=*/true));
+		}
+		const FTCHARToUTF8 Utf8(*(Line + TEXT("\n")));
+		if (F.Handle && F.Handle->Write(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length()))
+		{
+			return true;
+		}
+		F.Handle.Reset();
+		if (F.Failed != Full)
+		{
+			F.Failed = Full;
+			UE_LOG(LogRammsCurbStability, Warning, TEXT("Ramms.Curb.StabilityTrace: cannot write '%s'; the trace is not kept (said once for this path)"), *Full);
+		}
+		return false;
+	}
+
+	void CloseStabilityTrace()
+	{
+		FTraceFile& F = TraceFile();
+		F.Handle.Reset();
+		F.Path.Reset();
+		F.Failed.Reset();
 	}
 
 	FString TraceVector(const FVector& V)
@@ -116,8 +176,8 @@ namespace RammsCurb
 
 	FString TraceMargin(const FPoseMargin& M)
 	{
-		const auto Num = [](double V) { return V > -1e8 ? FString::Printf(TEXT("%.2f"), V) : FString(TEXT("null")); };
-		return FString::Printf(TEXT("{\"com\":%s,\"h\":%.2f,\"static\":%s,\"dynamic\":%s,\"n\":%d}"), *TraceVector(M.CenterOfMass), M.HeightCm,
+		const auto Num = [&M](double V) { return M.Support > 0 && V > -1e8 ? FString::Printf(TEXT("%.2f"), V) : FString(TEXT("null")); };
+		return FString::Printf(TEXT("{\"com\":%s,\"h\":%s,\"static\":%s,\"dynamic\":%s,\"n\":%d}"), *TraceVector(M.CenterOfMass), *Num(M.HeightCm),
 			*Num(M.StaticCm), *Num(M.DynamicCm), M.Support);
 	}
 } // namespace RammsCurb

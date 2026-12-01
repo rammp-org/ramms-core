@@ -2986,6 +2986,10 @@ namespace
 		// The plan's margin where the robot is (the debug view's planned series): none in the approach, whose samples are
 		// the drive stance's and carry no margin of their own; the plan's from then on.
 		Test.TestEqual(FString::Printf(TEXT("%s: ticks of the approach with a planned margin"), *What), R.PlanMarginTicksInApproach, 0);
+		// ... nor in the level-in where the robot is still at the plan's level-in samples (the drive stance, or on its
+		// way from it).
+		Test.TestEqual(FString::Printf(TEXT("%s: ticks of the level-in at its own samples with a planned margin (of %d)"), *What, R.LevelInTicksAtApproachSamples),
+			R.PlanMarginTicksInLevelIn, 0);
 		if (R.bDone)
 		{
 			Test.TestTrue(FString::Printf(TEXT("%s: a planned margin after the approach (%d ticks)"), *What, R.PlanMarginTicksAfterApproach),

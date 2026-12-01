@@ -5761,6 +5761,12 @@ namespace RammsCurb
 					Out.MaxDeadlineUnderPlanCmS = FMath::Max(Out.MaxDeadlineUnderPlanCmS, Dg.Plan - Dg.Target);
 				}
 				(E.GetPhase() == EExecPhase::Approach ? Out.PlanMarginTicksInApproach : Out.PlanMarginTicksAfterApproach) += Dg.bPlanMargin ? 1 : 0;
+				const FScheduleSample* Here = Plan.SampleAt(E.GetS());
+				if (E.GetPhase() == EExecPhase::Prepare && Here && Here->bApproach)
+				{
+					++Out.LevelInTicksAtApproachSamples;
+					Out.PlanMarginTicksInLevelIn += Dg.bPlanMargin ? 1 : 0;
+				}
 			}
 			if (Options.TraceEvery > 0 && (Out.Trace.Num() == 0 || FMath::RoundToInt(Time / Dt) % Options.TraceEvery == 0))
 			{

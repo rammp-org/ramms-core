@@ -522,6 +522,12 @@ bool URammsRobotBaseComponent::GetGroundSupport(TConstArrayView<FName> WheelMoto
 	return Backend_ && Backend_->GetGroundSupport(WheelMotors, WindowSeconds, Out);
 }
 
+bool URammsRobotBaseComponent::PeekGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const
+{
+	EnsureBackend();
+	return Backend_ && Backend_->PeekGroundSupport(WheelMotors, WindowSeconds, Out);
+}
+
 void URammsRobotBaseComponent::SetMotorVelocityFeedForward(FName MotorId, float TorqueNm)
 {
 	if (IsStopActive())

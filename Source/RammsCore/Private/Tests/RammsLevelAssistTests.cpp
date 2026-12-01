@@ -14,6 +14,10 @@
 #include "CoreMinimal.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/AutomationTest.h"
+#include "Components/BoxComponent.h"
+#include "HAL/FileManager.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
 
 #include "Curb/RammsCurbDebugView.h"
 #include "Curb/RammsCurbMeasure.h"
@@ -3106,11 +3110,31 @@ struct FRammsCurbControllerTestAccess
 	static const RammsCurb::FRobotModel&	   ModelOf(const URammsCurbNegotiationController& Curb) { return *Curb.Model; }
 	static void								   MeasuredSeat(const URammsCurbNegotiationController& Curb, RammsCurb::FMeasuredSeat& Out) { Curb.MeasuredSeat(Out); }
 	static bool								   MeasureStabilityMargin(const URammsCurbNegotiationController& Curb, float& OutCm) { return Curb.MeasureStabilityMargin(OutCm); }
-	static void								   ReadDebugStability(URammsCurbNegotiationController& Curb) { Curb.ReadDebugStability(/*bPhysics=*/false); }
+	static void								   ReadDebugStability(URammsCurbNegotiationController& Curb, bool bPhysics = false) { Curb.ReadDebugStability(bPhysics); }
 	static const RammsCurb::FStabilityReading& DebugStability(const URammsCurbNegotiationController& Curb) { return Curb.DebugState->Stability; }
+	static const RammsCurb::FPhysicsStability& DebugPhysics(const URammsCurbNegotiationController& Curb) { return Curb.DebugState->Physics; }
+	static const RammsCurb::FDebugViewState&   DebugView(const URammsCurbNegotiationController& Curb) { return *Curb.DebugState; }
 	static bool								   MeasureIdleStability(URammsCurbNegotiationController& Curb, RammsCurb::FStabilityReading& Out)
 	{
-		return Curb.MeasureIdleStability(Out, TConstArrayView<FVector>(), /*bSeatAtZero=*/true);
+		return Curb.MeasureIdleStability(Out, /*bSeatAtZero=*/true);
+	}
+	/** The debug view's own tick (its graphs' sample, its layers drawn, their labels). */
+	static void TickDebugView(URammsCurbNegotiationController& Curb, float Dt) { Curb.TickDebugView(Dt); }
+	/** The ground the crossing found under the robot: both of its planes with this gradient (dz/dx, dz/dy, world). */
+	static void SetTerrainGradient(URammsCurbNegotiationController& Curb, const FVector2D& Gradient)
+	{
+		Curb.ActiveTerrain.Near.Gradient = Gradient;
+		Curb.ActiveTerrain.Far.Gradient = Gradient;
+	}
+	/** Each leg's wheel where the crossing has it (world). */
+	static TArray<FVector> WheelWorld(const URammsCurbNegotiationController& Curb)
+	{
+		TArray<FVector> Out;
+		for (const URammsCurbNegotiationController::FLegState& State : Curb.LegState)
+		{
+			Out.Add(State.WheelWorld);
+		}
+		return Out;
 	}
 	/** The per-axle gait's margin standing (PlannedMargin) with every axle held where it began, on the ground. */
 	static float StandingPlannedMargin(const URammsCurbNegotiationController& Curb)
@@ -5146,11 +5170,149 @@ namespace RammsLevelAssistTests
 		const FVector Local = bWithSeat && Seat.bValid ? Model.CenterOfMassAt(XZ, Seat.Pivot, Seat.PitchRad) : Model.CenterOfMassAt(XZ);
 		return FRammsCurbControllerTestAccess::ChassisFrame(Curb).ToWorld(Local);
 	}
+
+	/**
+	 * The rig's robot stood on a floor, as the debug view's own measure needs it (it traces the ground under each
+	 * wheel and reads each wheel where its motor's joint is): a box whose top is the plane the wheels' bottoms rest on
+	 * in the pose the chassis is in now -- the chassis' own plane a wheel radius under their centres, sloped as the
+	 * chassis stands -- and each wheel motor's joint where the crossing has its wheel. Measured and planted again on
+	 * it. False, with why, where a trace under a wheel does not find the floor at its bottom.
+	 */
+	bool StandOnFloor(FAutomationTestBase& Test, FLevelRig& R)
+	{
+		FString Why;
+		if (!Test.TestTrue(TEXT("measured before the floor"), FRammsCurbControllerTestAccess::Measure(*R.Curb, Why)))
+		{
+			Test.AddError(Why);
+			return false;
+		}
+		FRammsCurbControllerTestAccess::PlantWheelsAtLegs(*R.Curb);
+		const RammsCurb::FChassisFrame Frame = FRammsCurbControllerTestAccess::ChassisFrame(*R.Curb);
+		const TArray<FVector>		   Wheels = FRammsCurbControllerTestAccess::WheelWorld(*R.Curb);
+		double						   Bottom = 0.0;
+		for (int32 i = 0; i < Wheels.Num(); ++i)
+		{
+			Bottom += RammsCurb::ToChassis(Frame, Wheels[i]).Z - R.Curb->Legs[i].WheelRadiusCm;
+		}
+		Bottom /= FMath::Max(1, Wheels.Num());
+		AActor*		   Floor = R.World->SpawnActor<AActor>();
+		UBoxComponent* Box = NewObject<UBoxComponent>(Floor, TEXT("Floor"));
+		Box->SetBoxExtent(FVector(400.0, 400.0, 10.0));
+		Box->SetCollisionProfileName(TEXT("BlockAll"));
+		Box->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+		Floor->SetRootComponent(Box);
+		Box->SetWorldLocationAndRotation(Frame.ToWorld(FVector(0.0, 0.0, Bottom - 10.0)), FRotationMatrix::MakeFromXZ(Frame.X, Frame.Z).ToQuat());
+		Box->RegisterComponent();
+		R.World->Tick(LEVELTICK_All, 0.01f); // (the scene's queries see what was added)
+		if (!Test.TestTrue(TEXT("measured on the floor"), FRammsCurbControllerTestAccess::Measure(*R.Curb, Why)))
+		{
+			Test.AddError(Why);
+			return false;
+		}
+		FRammsCurbControllerTestAccess::PlantWheelsAtLegs(*R.Curb);
+		const TArray<FVector> Planted = FRammsCurbControllerTestAccess::WheelWorld(*R.Curb);
+		for (int32 i = 0; i < Planted.Num(); ++i)
+		{
+			R.Log->Transforms.Add(R.Curb->Legs[i].Wheel.MotorId, FTransform(Planted[i]));
+			FHitResult			  Hit;
+			FCollisionQueryParams Params;
+			const double		  Radius = R.Curb->Legs[i].WheelRadiusCm;
+			// Straight down from its centre the floor is a radius over the slope's cosine away.
+			const double Expected = Planted[i].Z - Radius / FMath::Max(1e-6, Frame.Z.Z);
+			if (!Test.TestTrue(*FString::Printf(TEXT("the floor under wheel %d, at its bottom"), i),
+					R.World->LineTraceSingleByChannel(Hit, Planted[i] + FVector(0.0, 0.0, 20.0), Planted[i] - FVector(0.0, 0.0, 100.0), ECC_Visibility, Params)
+						&& FMath::IsNearlyEqual(Hit.ImpactPoint.Z, Expected, 0.02)))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/** The plane's gradient (dz/dx, dz/dy, world) of a surface square to Up. */
+	FVector2D GradientOf(const FVector& Up)
+	{
+		return FVector2D(-Up.X / Up.Z, -Up.Y / Up.Z);
+	}
+
+	/** Two readings' contacts of the wheels both have on the ground, the same to Tolerance cm; false with which not. */
+	bool SameContacts(const RammsCurb::FStabilityReading& A, const RammsCurb::FStabilityReading& B, double Tolerance, FString& OutWhich)
+	{
+		if (A.Support != B.Support || A.Contacts.Num() != B.Contacts.Num())
+		{
+			OutWhich = TEXT("a different set of wheels on the ground");
+			return false;
+		}
+		for (int32 i = 0; i < A.Contacts.Num(); ++i)
+		{
+			if (A.Support[i] && !A.Contacts[i].Equals(B.Contacts[i], Tolerance))
+			{
+				OutWhich = FString::Printf(TEXT("wheel %d: %s against %s"), i, *A.Contacts[i].ToString(), *B.Contacts[i].ToString());
+				return false;
+			}
+		}
+		return true;
+	}
+
+	int32 SupportCount(const RammsCurb::FStabilityReading& Reading)
+	{
+		int32 N = 0;
+		for (const bool b : Reading.Support)
+		{
+			N += b ? 1 : 0;
+		}
+		return N;
+	}
+
+	/** The newest graph sample's value of Series, where it has one. */
+	TOptional<float> NewestSample(const URammsCurbNegotiationController& Curb, RammsCurb::EGraphSeries Series)
+	{
+		const TArray<RammsCurb::FDebugGraphSample>& Graph = FRammsCurbControllerTestAccess::DebugView(Curb).Graph;
+		return Graph.Num() > 0 && Graph.Last().Has(Series) ? TOptional<float>(Graph.Last().Get(Series)) : TOptional<float>();
+	}
+
+	/** The label this tick that starts with Prefix ("" where there is none). */
+	FString LabelStartingWith(const URammsCurbNegotiationController& Curb, const TCHAR* Prefix)
+	{
+		for (const RammsCurb::FDebugLabel& L : FRammsCurbControllerTestAccess::DebugView(Curb).Labels)
+		{
+			if (L.Text.StartsWith(Prefix))
+			{
+				return L.Text;
+			}
+		}
+		return FString();
+	}
+
+	/** The console variable Name at Value for as long as it lives, as it was after. */
+	struct FScopedCVar
+	{
+		IConsoleVariable* Var = nullptr;
+		FString			  Was;
+		FScopedCVar(const TCHAR* Name, const TCHAR* Value)
+		{
+			Var = IConsoleManager::Get().FindConsoleVariable(Name);
+			if (Var)
+			{
+				Was = Var->GetString();
+				Var->Set(Value, ECVF_SetByCode);
+			}
+		}
+		~FScopedCVar()
+		{
+			if (Var)
+			{
+				Var->Set(*Was, ECVF_SetByCode);
+			}
+		}
+	};
 } // namespace RammsLevelAssistTests
 
 // Catches: a debug view that draws the centre of mass (its sphere, its ground point, the margin it labels and graphs)
 // without the seat -- at the seat's zero pose, level, whatever the seat does, the rider's mass as if it never moved --
-// where the crossing's own margin has it where the seat is; or one that measures differently from the crossing.
+// where the crossing's own margin has it where the seat is; one that measures differently from the crossing; a graph
+// whose measured margin is not the reading's; and, on the tick a crossing is asked for, the crossing's reading (every
+// wheel down) or none in place of the view's own.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbStabilityDebugViewSeat,
 	"Ramms.Curb.Stability.DebugViewTakesTheSeat",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -5158,17 +5320,27 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbStabilityDebugViewSeat,
 bool FRammsCurbStabilityDebugViewSeat::RunTest(const FString& Parameters)
 {
 	using namespace RammsLevelAssistTests;
+	using RammsCurb::EGraphSeries;
 	FLevelRig R(/*bWithCurb=*/true, /*bWithLevel=*/false, /*bStartOn=*/false, /*bWithSeat=*/true);
-	if (!StabilityRig(*this, R, FVector(2.0, 0.0, 20.0)))
+	if (!StabilityRig(*this, R, FVector(2.0, 0.0, 20.0)) || !StandOnFloor(*this, R))
 	{
 		return false;
 	}
+	// The robot layer, its labels and the graphs on.
+	R.Curb->DebugView.bRobot = true;
+	R.Curb->DebugView.bLabels = true;
+	R.Curb->DebugView.bGraphs = true;
 	FRammsCurbControllerTestAccess::BeginAsCrossing(*R.Curb, NAME_None);
 	// On the tick the crossing is asked for, before its first step has measured where its wheels stand, the view
 	// measures afresh: the crossing's own would count every wheel as down.
 	FRammsCurbControllerTestAccess::SetElapsed(*R.Curb, 0.0);
-	FRammsCurbControllerTestAccess::ReadDebugStability(*R.Curb);
-	TestFalse(TEXT("the tick a crossing is asked for: the view's own measure"), FRammsCurbControllerTestAccess::DebugStability(*R.Curb).bCrossing);
+	FRammsCurbControllerTestAccess::TickDebugView(*R.Curb, 1.0f / 30.0f);
+	const RammsCurb::FStabilityReading Ask = FRammsCurbControllerTestAccess::DebugStability(*R.Curb);
+	TestFalse(TEXT("the tick a crossing is asked for: the view's own measure"), Ask.bCrossing);
+	TestTrue(*FString::Printf(TEXT("... a reading, every wheel on the floor (%d on the ground, %d supporting)"), SupportCount(Ask), Ask.Margin.Support),
+		Ask.bValid && SupportCount(Ask) == 6 && Ask.Margin.Support == 6);
+	const TOptional<float> AskSample = NewestSample(*R.Curb, EGraphSeries::Margin);
+	TestTrue(TEXT("... the graph's measured margin is its margin"), AskSample.IsSet() && FMath::IsNearlyEqual(static_cast<double>(AskSample.Get(0.0f)), Ask.Margin.DynamicCm, 1e-4));
 	FRammsCurbControllerTestAccess::SetElapsed(*R.Curb, 0.5);
 
 	// The seat at its zero pose: the reading is the model's with the seat there.
@@ -5185,11 +5357,11 @@ bool FRammsCurbStabilityDebugViewSeat::RunTest(const FString& Parameters)
 		return false;
 	}
 	R.StandSeat(Motors.X, Motors.Y, Motors.Z);
-	FRammsCurbControllerTestAccess::ReadDebugStability(*R.Curb);
+	FRammsCurbControllerTestAccess::TickDebugView(*R.Curb, 1.0f / 30.0f);
 	const RammsCurb::FStabilityReading Moved = FRammsCurbControllerTestAccess::DebugStability(*R.Curb);
 	TestTrue(*FString::Printf(TEXT("measured with the seat moved: pivot %+.2f, %+.2f cm from its zero pose, pitched %.2f deg"),
 				 Moved.Seat.Pivot.X - AtZero.Seat.Pivot.X, Moved.Seat.Pivot.Y - AtZero.Seat.Pivot.Y, FMath::RadiansToDegrees(Moved.Seat.PitchRad)),
-		Moved.Seat.bValid && FMath::IsNearlyEqual(Moved.Seat.Pivot.X - AtZero.Seat.Pivot.X, -12.0, 0.05)
+		Moved.bCrossing && Moved.Seat.bValid && FMath::IsNearlyEqual(Moved.Seat.Pivot.X - AtZero.Seat.Pivot.X, -12.0, 0.05)
 			&& FMath::IsNearlyEqual(FMath::RadiansToDegrees(Moved.Seat.PitchRad), 10.0, 0.05));
 	TestTrue(TEXT("... the centre of mass the model has with the seat there"), Moved.Margin.CenterOfMass.Equals(ModelCom(*R.Curb, true), 1e-6));
 	const FVector Shift = RammsCurb::ToChassis(Moved.Frame, Moved.Margin.CenterOfMass) - RammsCurb::ToChassis(AtZero.Frame, AtZero.Margin.CenterOfMass);
@@ -5200,16 +5372,26 @@ bool FRammsCurbStabilityDebugViewSeat::RunTest(const FString& Parameters)
 	TestTrue(*FString::Printf(TEXT("... %.2f cm aft of where it was (the seat's lumps move it %.2f)"), Shift.X, Expected),
 		FMath::IsNearlyEqual(Shift.X, Expected, 0.05) && Shift.X < -5.0);
 	TestFalse(TEXT("... not the seat's zero pose's"), Moved.Margin.CenterOfMass.Equals(ModelCom(*R.Curb, false), 2.0));
-	// The graphs' measured series and GetStabilityMargin are the same figure.
+	// What the view draws and graphs from it: the graph's newest measured margin and GetStabilityMargin's figure are
+	// that reading's, and the robot layer's label says its margins and where the seat is.
 	float Live = 0.0f;
 	TestTrue(TEXT("the crossing measures a margin"), FRammsCurbControllerTestAccess::MeasureStabilityMargin(*R.Curb, Live));
 	TestEqual(TEXT("... the view's braking or speeding-up margin"), static_cast<double>(Live), Moved.Margin.DynamicCm, 1e-4);
+	const TOptional<float> Sample = NewestSample(*R.Curb, EGraphSeries::Margin);
+	TestTrue(*FString::Printf(TEXT("the graph's newest measured margin (%.3f) is it"), Sample.Get(-1.0f)),
+		Sample.IsSet() && FMath::IsNearlyEqual(static_cast<double>(Sample.GetValue()), Moved.Margin.DynamicCm, 1e-4));
+	const FString Label = LabelStartingWith(*R.Curb, TEXT("centre of mass (model"));
+	const FString Says = FString::Printf(TEXT("seat at %+.0f, %.0f cm): margin %.1f cm standing, %.1f braking"), Moved.Seat.Pivot.X, Moved.Seat.Pivot.Y, Moved.Margin.StaticCm,
+		Moved.Margin.DynamicCm);
+	TestTrue(*FString::Printf(TEXT("the label says the reading's seat and margins ('%s' in '%s')"), *Says, *Label), Label.Contains(Says));
 	return true;
 }
 
 // Catches: the view's own measure while no crossing runs (driving, the level assist, the seat moved by hand) that puts
-// the centre of mass anywhere but where the crossing's measure would: without the seat, or with other legs or another
-// chassis frame.
+// the centre of mass anywhere but where the crossing's measure would -- without the seat, or with other legs or another
+// chassis frame -- or that stands the robot on other contacts or measures other margins; and one that takes the ground's
+// slope from the physics (its contacts then move as the view's physics comparison is switched on or off, and differ
+// from the crossing's on a slope), not from the surface the trace finds.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbStabilityIdleReading,
 	"Ramms.Curb.Stability.IdleReadingIsTheCrossings",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -5217,42 +5399,239 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbStabilityIdleReading,
 bool FRammsCurbStabilityIdleReading::RunTest(const FString& Parameters)
 {
 	using namespace RammsLevelAssistTests;
+	for (const FVector2D& Ground : { FVector2D::ZeroVector, FVector2D(3.0, -2.0) })
+	{
+		const FString On = Ground.IsZero() ? FString(TEXT("level ground")) : FString::Printf(TEXT("a slope (%.0f, %.0f deg)"), Ground.X, Ground.Y);
+		FLevelRig	  R(/*bWithCurb=*/true, /*bWithLevel=*/false, /*bStartOn=*/false, /*bWithSeat=*/true);
+		R.GroundDeg = Ground;
+		if (!StabilityRig(*this, R, FVector(2.0, 1.0, 20.0)))
+		{
+			return false;
+		}
+		FVector Motors;
+		if (!TestTrue(TEXT("the seat reaches 8 cm aft, 4 up"), SeatMotorsFor(R.Curb->Seat, FVector2D(-8.0, 4.0), -5.0, Motors)))
+		{
+			return false;
+		}
+		R.StandSeat(Motors.X, Motors.Y, Motors.Z);
+		R.PoseChassis(R.GroundDeg);
+		if (!StandOnFloor(*this, R))
+		{
+			return false;
+		}
+		// The crossing stands on the terrain it found: here, the floor's plane on both sides of no edge.
+		const RammsCurb::FChassisFrame Frame = FRammsCurbControllerTestAccess::ChassisFrame(*R.Curb);
+		FRammsCurbControllerTestAccess::SetTerrainGradient(*R.Curb, GradientOf(Frame.Z));
+		FRammsCurbControllerTestAccess::BeginAsCrossing(*R.Curb, NAME_None);
+		FRammsCurbControllerTestAccess::SetElapsed(*R.Curb, 0.5);
+		FRammsCurbControllerTestAccess::ReadDebugStability(*R.Curb);
+		const RammsCurb::FStabilityReading Crossing = FRammsCurbControllerTestAccess::DebugStability(*R.Curb);
+		TestTrue(On + TEXT(": the crossing's measure"), Crossing.bValid && Crossing.bCrossing && Crossing.Seat.bValid && Crossing.Margin.Support == 6);
+
+		// No crossing: the view measures afresh, with its own model of the robot, on the floor it traces.
+		FRammsCurbControllerTestAccess::SetPhase(*R.Curb, ERammsCurbPhase::Idle);
+		FRammsCurbControllerTestAccess::ReadDebugStability(*R.Curb);
+		const RammsCurb::FStabilityReading Idle = FRammsCurbControllerTestAccess::DebugStability(*R.Curb);
+		TestFalse(On + TEXT(": measured afresh, not the crossing's"), Idle.bCrossing);
+		TestTrue(*FString::Printf(TEXT("%s: a reading, every wheel found on the floor (%d on the ground, %d supporting)"), *On, SupportCount(Idle), Idle.Margin.Support),
+			Idle.bValid && SupportCount(Idle) == 6 && Idle.Margin.Support == 6);
+		TestTrue(*FString::Printf(TEXT("%s: the seat as the crossing measures it (%+.2f, %+.2f cm, %.2f deg)"), *On, Idle.Seat.Pivot.X, Idle.Seat.Pivot.Y,
+					 FMath::RadiansToDegrees(Idle.Seat.PitchRad)),
+			Idle.Seat.bValid && Idle.Seat.Pivot.Equals(Crossing.Seat.Pivot, 1e-6) && FMath::IsNearlyEqual(Idle.Seat.PitchRad, Crossing.Seat.PitchRad, 1e-9));
+		TestTrue(On + TEXT(": the chassis frame"),
+			Idle.Frame.Origin.Equals(Crossing.Frame.Origin, 1e-6) && Idle.Frame.X.Equals(Crossing.Frame.X, 1e-9) && Idle.Frame.Z.Equals(Crossing.Frame.Z, 1e-9));
+		TestTrue(*FString::Printf(TEXT("%s: the centre of mass (%s against %s)"), *On, *Idle.Margin.CenterOfMass.ToString(), *Crossing.Margin.CenterOfMass.ToString()),
+			Idle.Margin.CenterOfMass.Equals(Crossing.Margin.CenterOfMass, 1e-6));
+		FString Which;
+		TestTrue(*FString::Printf(TEXT("%s: the contacts, each where its tread meets the floor (%s)"), *On, *Which), SameContacts(Idle, Crossing, 1e-3, Which));
+		TestTrue(*FString::Printf(TEXT("%s: the margins standing (%.4f against %.4f) and braking or speeding up (%.4f against %.4f)"), *On, Idle.Margin.StaticCm,
+					 Crossing.Margin.StaticCm, Idle.Margin.DynamicCm, Crossing.Margin.DynamicCm),
+			FMath::IsNearlyEqual(Idle.Margin.StaticCm, Crossing.Margin.StaticCm, 1e-3) && FMath::IsNearlyEqual(Idle.Margin.DynamicCm, Crossing.Margin.DynamicCm, 1e-3));
+		RammsCurb::FStabilityReading Direct;
+		FRammsCurbControllerTestAccess::MeasureIdleStability(*R.Curb, Direct);
+		TestFalse(On + TEXT(": ... with the seat: not the seat's zero pose's"), Direct.Margin.CenterOfMass.Equals(Direct.MarginSeatAtZero.CenterOfMass, 1.0));
+
+		// The physics' comparison on, the backend saying every wheel bears on a surface leaning another way: the
+		// model's own reading is the same (it takes the floor's slope from the trace, never the physics').
+		R.Log->WheelLoadN = TMap<FName, float>();
+		for (const FRammsCurbLeg& Leg : R.Curb->Legs)
+		{
+			R.Log->WheelLoadN.GetValue().Add(Leg.Wheel.MotorId, 200.0f);
+			R.Log->WheelNormal.Add(Leg.Wheel.MotorId, FVector(0.12, -0.08, 1.0).GetSafeNormal());
+		}
+		FRammsCurbControllerTestAccess::ReadDebugStability(*R.Curb, /*bPhysics=*/true);
+		const RammsCurb::FStabilityReading WithPhysics = FRammsCurbControllerTestAccess::DebugStability(*R.Curb);
+		TestTrue(*FString::Printf(TEXT("%s: the physics compared: the same contacts (%s)"), *On, *Which), SameContacts(WithPhysics, Idle, 1e-9, Which));
+		TestTrue(On + TEXT(": ... and the same margins"), WithPhysics.Margin.StaticCm == Idle.Margin.StaticCm && WithPhysics.Margin.DynamicCm == Idle.Margin.DynamicCm);
+	}
+	return true;
+}
+
+// Catches: the view's own model of the robot built once for the component's life, so that its mass or its centre of
+// mass set since (the Details panel, a script, a Blueprint: any path, with or without an edit event) or a crossing's
+// building a new model does not reach the view; and a model that failed to build once never builds, nor says why.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbStabilityIdleModelFollows,
+	"Ramms.Curb.Stability.IdleModelFollowsTheRobotsSettings",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbStabilityIdleModelFollows::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelAssistTests;
 	FLevelRig R(/*bWithCurb=*/true, /*bWithLevel=*/false, /*bStartOn=*/false, /*bWithSeat=*/true);
-	R.GroundDeg = FVector2D(3.0, -2.0);
-	if (!StabilityRig(*this, R, FVector(2.0, 1.0, 20.0)))
+	if (!StabilityRig(*this, R, FVector(2.0, 0.0, 20.0)))
 	{
 		return false;
 	}
+	// The seat 10 cm aft of its zero pose (there its masses move the centre of mass by what they weigh).
 	FVector Motors;
-	if (!TestTrue(TEXT("the seat reaches 8 cm aft, 4 up"), SeatMotorsFor(R.Curb->Seat, FVector2D(-8.0, 4.0), -5.0, Motors)))
+	if (!TestTrue(TEXT("the seat reaches 10 cm aft"), SeatMotorsFor(R.Curb->Seat, FVector2D(-10.0, 0.0), 0.0, Motors)))
 	{
 		return false;
 	}
 	R.StandSeat(Motors.X, Motors.Y, Motors.Z);
-	R.PoseChassis(R.GroundDeg);
-	FString Why;
-	TestTrue(TEXT("measured again"), FRammsCurbControllerTestAccess::Measure(*R.Curb, Why));
-	FRammsCurbControllerTestAccess::PlantWheelsAtLegs(*R.Curb);
-	FRammsCurbControllerTestAccess::BeginAsCrossing(*R.Curb, NAME_None);
-	FRammsCurbControllerTestAccess::SetElapsed(*R.Curb, 0.5);
-	FRammsCurbControllerTestAccess::ReadDebugStability(*R.Curb);
-	const RammsCurb::FStabilityReading Crossing = FRammsCurbControllerTestAccess::DebugStability(*R.Curb);
-	TestTrue(TEXT("the crossing's measure"), Crossing.bValid && Crossing.bCrossing && Crossing.Seat.bValid);
+	if (!StandOnFloor(*this, R))
+	{
+		return false;
+	}
+	RammsCurb::FStabilityReading Before;
+	TestTrue(TEXT("the view's own measure"), FRammsCurbControllerTestAccess::MeasureIdleStability(*R.Curb, Before));
+	const RammsCurb::FChassisFrame Frame = FRammsCurbControllerTestAccess::ChassisFrame(*R.Curb);
 
-	// No crossing: the view measures afresh, with its own model of the robot.
-	FRammsCurbControllerTestAccess::SetPhase(*R.Curb, ERammsCurbPhase::Idle);
-	FRammsCurbControllerTestAccess::ReadDebugStability(*R.Curb);
-	const RammsCurb::FStabilityReading Idle = FRammsCurbControllerTestAccess::DebugStability(*R.Curb);
-	TestFalse(TEXT("measured afresh, not the crossing's"), Idle.bCrossing);
-	TestTrue(*FString::Printf(TEXT("the seat as the crossing measures it (%+.2f, %+.2f cm, %.2f deg)"), Idle.Seat.Pivot.X, Idle.Seat.Pivot.Y,
-				 FMath::RadiansToDegrees(Idle.Seat.PitchRad)),
-		Idle.Seat.bValid && Idle.Seat.Pivot.Equals(Crossing.Seat.Pivot, 1e-6) && FMath::IsNearlyEqual(Idle.Seat.PitchRad, Crossing.Seat.PitchRad, 1e-9));
-	TestTrue(TEXT("the chassis frame"), Idle.Frame.Origin.Equals(Crossing.Frame.Origin, 1e-6) && Idle.Frame.X.Equals(Crossing.Frame.X, 1e-9) && Idle.Frame.Z.Equals(Crossing.Frame.Z, 1e-9));
-	TestTrue(*FString::Printf(TEXT("the centre of mass (%s against %s)"), *Idle.Margin.CenterOfMass.ToString(), *Crossing.Margin.CenterOfMass.ToString()),
-		Idle.Margin.CenterOfMass.Equals(Crossing.Margin.CenterOfMass, 1e-6));
-	RammsCurb::FStabilityReading Direct;
-	FRammsCurbControllerTestAccess::MeasureIdleStability(*R.Curb, Direct);
-	TestFalse(TEXT("... with the seat: not the seat's zero pose's"), Direct.Margin.CenterOfMass.Equals(Direct.MarginSeatAtZero.CenterOfMass, 1.0));
+	// The robot's centre of mass at the zero poses set 5 cm forward (plainly, no edit event, as a script or a Blueprint
+	// sets it): the whole robot's moves 5.
+	R.Curb->Tuning.CenterOfMass.X += 5.0f;
+	RammsCurb::FStabilityReading Edited;
+	TestTrue(TEXT("measured after the edit"), FRammsCurbControllerTestAccess::MeasureIdleStability(*R.Curb, Edited));
+	const double Moved = (RammsCurb::ToChassis(Frame, Edited.Margin.CenterOfMass) - RammsCurb::ToChassis(Frame, Before.Margin.CenterOfMass)).X;
+	TestTrue(*FString::Printf(TEXT("the edit reaches the view: its centre of mass %.3f cm forward"), Moved), FMath::IsNearlyEqual(Moved, 5.0, 1e-3));
+
+	// The payload made heavier and a crossing resolving its legs (as each crossing does): the view's model is the
+	// crossing's.
+	R.Curb->Seat.PayloadMassKg = 80.0f;
+	FString Why;
+	TestTrue(TEXT("the legs resolve again"), FRammsCurbControllerTestAccess::ResolveLegs(*R.Curb, Why));
+	TestTrue(TEXT("... and are measured"), FRammsCurbControllerTestAccess::Measure(*R.Curb, Why));
+	FRammsCurbControllerTestAccess::PlantWheelsAtLegs(*R.Curb);
+	RammsCurb::FStabilityReading Resolved;
+	TestTrue(TEXT("measured after the crossing's model was built again"), FRammsCurbControllerTestAccess::MeasureIdleStability(*R.Curb, Resolved));
+	TestTrue(*FString::Printf(TEXT("... the centre of mass the crossing's model has (%s against %s)"), *Resolved.Margin.CenterOfMass.ToString(), *ModelCom(*R.Curb, true).ToString()),
+		Resolved.Margin.CenterOfMass.Equals(ModelCom(*R.Curb, true), 1e-6) && !Resolved.Margin.CenterOfMass.Equals(Edited.Margin.CenterOfMass, 0.1));
+
+	// A leg naming a 5-bar the robot has not: no model, said once (in the log, and to the view); named right again,
+	// the model builds.
+	const FName Was = R.Curb->Legs[2].FiveBarComponent;
+	R.Curb->Legs[2].FiveBarComponent = TEXT("NoSuchLinkage");
+	AddExpectedMessage(TEXT("cannot measure the centre of mass while no crossing runs: leg 'cl': no 5-bar controller named 'NoSuchLinkage'"), ELogVerbosity::Warning,
+		EAutomationExpectedMessageFlags::Contains, 1);
+	RammsCurb::FStabilityReading None;
+	TestFalse(TEXT("a leg with no 5-bar: no reading"), FRammsCurbControllerTestAccess::MeasureIdleStability(*R.Curb, None));
+	TestFalse(TEXT("... asked again: still none (and not said again)"), FRammsCurbControllerTestAccess::MeasureIdleStability(*R.Curb, None));
+	TestTrue(TEXT("... why, for the view"), FRammsCurbControllerTestAccess::DebugView(*R.Curb).IdleModelWhy.Contains(TEXT("NoSuchLinkage")));
+	R.Curb->Legs[2].FiveBarComponent = Was;
+	TestTrue(TEXT("named right again: a reading"), FRammsCurbControllerTestAccess::MeasureIdleStability(*R.Curb, None) && None.bValid);
+	return true;
+}
+
+// Catches: the physics' stability taken as valid with nothing bearing (in the air off a curb, the first frames after a
+// spawn or a reset): its margins then have no figure, and the view drew a line down to a ground at z 0 and printed the
+// lowest double in its label, and graphed it.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbStabilityPhysicsNothingBears,
+	"Ramms.Curb.Stability.PhysicsWithNothingBearing",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbStabilityPhysicsNothingBears::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelAssistTests;
+	using RammsCurb::EGraphSeries;
+	// The reading itself: 150 kg, its centre of mass known; one wheel touching with half a percent of the weight.
+	FRammsGroundSupport Support;
+	Support.MassKg = 150.0f;
+	Support.CentreOfMass = FVector(10.0, 20.0, 60.0);
+	FRammsWheelGround& Graze = Support.Wheels.AddDefaulted_GetRef();
+	Graze.bBearing = true;
+	Graze.NormalForceN = 0.005f * 150.0f * 9.81f;
+	Graze.Point = FVector(40.0, 20.0, 0.0);
+	RammsCurb::FPhysicsStability P;
+	TestFalse(TEXT("nothing bears 1% of the weight: no stability"), RammsCurb::PhysicsStabilityOf(Support, Support, FVector2D(1.0, 0.0), 60.0, 60.0, P));
+	TestFalse(TEXT("... not valid"), P.bValid);
+	TestTrue(TEXT("... its centre of mass still known"), P.bCentreOfMass && P.CentreOfMass.Equals(Support.CentreOfMass) && P.MassKg == 150.0);
+	TestEqual(TEXT("... over no points"), P.Margin.Support, 0);
+	Graze.NormalForceN = 0.02f * 150.0f * 9.81f;
+	TestTrue(TEXT("a wheel bearing 2%: valid"), RammsCurb::PhysicsStabilityOf(Support, Support, FVector2D(1.0, 0.0), 60.0, 60.0, P) && P.bValid && P.Margin.Support == 1);
+
+	// The view with the physics' comparison on, the backend saying where the mass is and nothing bearing.
+	FScopedCVar Physics(TEXT("Ramms.Curb.DebugPhysicsCom"), TEXT("1"));
+	FLevelRig	R(/*bWithCurb=*/true, /*bWithLevel=*/false, /*bStartOn=*/false, /*bWithSeat=*/true);
+	if (!StabilityRig(*this, R, FVector(2.0, 0.0, 20.0)) || !StandOnFloor(*this, R))
+	{
+		return false;
+	}
+	R.Log->MassKg = 150.0f;
+	R.Log->CentreOfMass = FRammsCurbControllerTestAccess::ChassisFrame(*R.Curb).ToWorld(FVector(2.0, 0.0, 20.0));
+	R.Log->WheelLoadN = TMap<FName, float>();
+	R.Curb->DebugView.bRobot = true;
+	R.Curb->DebugView.bLabels = true;
+	R.Curb->DebugView.bGraphs = true;
+	FRammsCurbControllerTestAccess::TickDebugView(*R.Curb, 1.0f / 30.0f);
+	const RammsCurb::FPhysicsStability& Read = FRammsCurbControllerTestAccess::DebugPhysics(*R.Curb);
+	TestTrue(TEXT("the view's physics: its centre of mass, no margin"), Read.bCentreOfMass && !Read.bValid && Read.Margin.Support == 0);
+	TestFalse(TEXT("... none graphed"), NewestSample(*R.Curb, EGraphSeries::MarginPhysics).IsSet());
+	const FString Label = LabelStartingWith(*R.Curb, TEXT("centre of mass (physics"));
+	TestTrue(*FString::Printf(TEXT("... its label says none ('%s')"), *Label), Label.Contains(TEXT("margin none")) && Label.Len() < 200);
+	for (const RammsCurb::FDebugLabel& L : FRammsCurbControllerTestAccess::DebugView(*R.Curb).Labels)
+	{
+		TestFalse(*FString::Printf(TEXT("no label prints a figure that is no figure ('%s...')"), *L.Text.Left(80)), L.Text.Contains(TEXT("179769")));
+	}
+	// Something bears again: a margin, graphed.
+	for (const FRammsCurbLeg& Leg : R.Curb->Legs)
+	{
+		R.Log->WheelLoadN.GetValue().Add(Leg.Wheel.MotorId, 245.0f);
+	}
+	FRammsCurbControllerTestAccess::TickDebugView(*R.Curb, 1.0f / 30.0f);
+	TestTrue(TEXT("every wheel bearing: the physics' margin"), FRammsCurbControllerTestAccess::DebugPhysics(*R.Curb).bValid && NewestSample(*R.Curb, EGraphSeries::MarginPhysics).IsSet());
+	return true;
+}
+
+// Catches: the development stability trace written against the engine's working directory where its path is relative
+// (the lines land in Engine/Binaries), a trace that cannot be written going unsaid, or said every tick.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbStabilityTraceFile,
+	"Ramms.Curb.Stability.TraceFile",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbStabilityTraceFile::RunTest(const FString& Parameters)
+{
+	const FString Relative = TEXT("RammsTests/stability_trace_test.jsonl");
+	const FString Full = RammsCurb::ResolveStabilityTracePath(Relative);
+	FString		  Saved = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir());
+	FPaths::NormalizeFilename(Saved);
+	TestTrue(*FString::Printf(TEXT("a relative path is under the project's Saved folder ('%s')"), *Full), Full.StartsWith(Saved) && Full.EndsWith(Relative));
+	IFileManager::Get().Delete(*Full, false, true, true);
+	for (int32 k = 0; k < 3; ++k)
+	{
+		TestTrue(*FString::Printf(TEXT("line %d written"), k), RammsCurb::AppendStabilityTrace(Relative, FString::Printf(TEXT("{\"k\":%d}"), k)));
+	}
+	// A reader sees the lines as they are written, the file still open.
+	FString Text;
+	TestTrue(TEXT("read while open"), FFileHelper::LoadFileToString(Text, *Full, FFileHelper::EHashOptions::None, FILEREAD_AllowWrite));
+	TArray<FString> Lines;
+	Text.ParseIntoArrayLines(Lines);
+	TestTrue(*FString::Printf(TEXT("three lines, in order (%d)"), Lines.Num()), Lines.Num() == 3 && Lines[0] == TEXT("{\"k\":0}") && Lines[2] == TEXT("{\"k\":2}"));
+	RammsCurb::CloseStabilityTrace();
+	TestTrue(TEXT("appended after it was closed"), RammsCurb::AppendStabilityTrace(Relative, TEXT("{\"k\":3}")));
+	RammsCurb::CloseStabilityTrace();
+	Text.Reset();
+	Lines.Reset();
+	FFileHelper::LoadFileToString(Text, *Full);
+	Text.ParseIntoArrayLines(Lines);
+	TestEqual(TEXT("... four lines"), Lines.Num(), 4);
+
+	// A path under a file: it cannot be opened. Said once, however many lines are tried.
+	const FString Bad = Full + TEXT("/under_a_file.jsonl");
+	AddExpectedMessage(TEXT("Ramms.Curb.StabilityTrace: cannot write"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+	TestFalse(TEXT("a path that cannot be written: false"), RammsCurb::AppendStabilityTrace(Bad, TEXT("{}")));
+	TestFalse(TEXT("... again"), RammsCurb::AppendStabilityTrace(Bad, TEXT("{}")));
+	RammsCurb::CloseStabilityTrace();
+	IFileManager::Get().Delete(*Full, false, true, true);
 	return true;
 }
 

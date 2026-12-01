@@ -196,9 +196,10 @@ void URammsRammpGen1CurbController::TickDebugView(float DeltaTime)
 		}
 		G.Set(EGraphSeries::ComAheadOfAxle, ComAheadForView(Com));
 		// The physics' own beside them, where asked for: its centre of mass inside what bears, and ahead of the axle.
-		if (S.Physics.bValid && RammsCurb::WantsPhysicsCentreOfMass())
+		if (S.Physics.bCentreOfMass && RammsCurb::WantsPhysicsCentreOfMass())
 		{
-			if (S.Physics.Margin.Support > 0)
+			// (A margin only where something bears.)
+			if (S.Physics.bValid)
 			{
 				G.Set(EGraphSeries::MarginPhysics, static_cast<float>(S.Physics.Margin.StaticCm));
 			}
@@ -301,9 +302,10 @@ void URammsRammpGen1CurbController::ReadDebugPhysics()
 	S.Physics = RammsCurb::FPhysicsStability();
 	const USceneComponent* Chassis = Body(Config.ChassisBody);
 	// Where its mass is now (the shortest window), what bears over 50 ms -- every body of the robot that bears, the omni
-	// wheels' rollers each by itself. Gen1's margin is the standing one.
+	// wheels' rollers each by itself. Gen1's margin is the standing one. (Read as a looker: what the view reads never
+	// changes what the level assist or the drive are given.)
 	FRammsGroundSupport Now, Over;
-	if (Chassis && Base && Base->GetGroundSupport(TConstArrayView<FName>(), 0.0f, Now) && Base->GetGroundSupport(TConstArrayView<FName>(), 0.05f, Over))
+	if (Chassis && Base && Base->PeekGroundSupport(TConstArrayView<FName>(), 0.0f, Now) && Base->PeekGroundSupport(TConstArrayView<FName>(), 0.05f, Over))
 	{
 		const FVector F = Chassis->GetForwardVector();
 		RammsCurb::PhysicsStabilityOf(Now, Over, FVector2D(F.X, F.Y).GetSafeNormal(), 0.0, 0.0, S.Physics);
@@ -340,8 +342,9 @@ void URammsRammpGen1CurbController::WriteStabilityTrace(const FString& Path) con
 	Line += FString::Printf(TEXT(",\"model\":{\"com\":%s,\"static\":%s,\"ahead\":%.2f},\"model_flat\":{\"com\":%s,\"static\":%s,\"ahead\":%.2f},\"contacts\":[%s]"),
 		*RammsCurb::TraceVector(Com), *Margin(Com), ComAheadForView(Com), *RammsCurb::TraceVector(Flat0), *Margin(Flat0), ComAheadForView(Flat0, false), *Points);
 	const RammsCurb::FPhysicsStability& P = S.Physics;
-	if (P.bValid)
+	if (P.bCentreOfMass)
 	{
+		// (Nothing bearing: no points, the margins null.)
 		FString Bearing;
 		for (int32 k = 0; k < P.Points.Num(); ++k)
 		{
@@ -578,34 +581,42 @@ void URammsRammpGen1CurbController::DrawDebugRobot(const UWorld* World) const
 
 	// The physics' own, where asked for: its centre of mass over what bears.
 	const RammsCurb::FPhysicsStability& P = S.Physics;
-	if (P.bValid && RammsCurb::WantsPhysicsCentreOfMass())
+	if (P.bCentreOfMass && RammsCurb::WantsPhysicsCentreOfMass())
 	{
-		const FColor	  PhysicsColour = Colours::Physics;
-		TArray<FVector2D> PFlat;
-		double			  PMeanZ = 0.0;
-		for (const FVector& Pt : P.Points)
-		{
-			PFlat.Add(FVector2D(Pt.X, Pt.Y));
-			PMeanZ += Pt.Z;
-			DrawDebugPoint(World, Pt + FVector(0, 0, 1.5), 6.0f, PhysicsColour, false, -1.0f, RammpGen1OnTop);
-		}
-		PMeanZ /= FMath::Max(1, P.Points.Num());
-		const TArray<int32> PHull = RammsCurb::ConvexHull2D(PFlat);
-		for (int32 k = 0; k < PHull.Num(); ++k)
-		{
-			DrawDebugLine(World, P.Points[PHull[k]] + FVector(0, 0, 1.5), P.Points[PHull[(k + 1) % PHull.Num()]] + FVector(0, 0, 1.5), PhysicsColour, false,
-				-1.0f, RammpGen1OnTop, 1.0f);
-		}
+		// Its centre of mass; and, where something bears (P.bValid), the points, their hull, the line down to them and
+		// the margin. With nothing bearing (in the air off a curb, the first frames after a spawn or a reset): the
+		// sphere alone, and "none".
+		const FColor  PhysicsColour = Colours::Physics;
 		const FVector PCom = P.CentreOfMass;
 		DrawDebugSphere(World, PCom, 3.0f, 8, PhysicsColour, false, -1.0f, RammpGen1OnTop, 1.0f);
-		DrawDebugLine(World, PCom, FVector(PCom.X, PCom.Y, PMeanZ + 1.5), PhysicsColour, false, -1.0f, RammpGen1OnTop, 1.0f);
-		DrawDebugPoint(World, FVector(PCom.X, PCom.Y, PMeanZ + 1.5), 8.0f, PhysicsColour, false, -1.0f, RammpGen1OnTop);
+		if (P.bValid)
+		{
+			TArray<FVector2D> PFlat;
+			double			  PMeanZ = 0.0;
+			for (const FVector& Pt : P.Points)
+			{
+				PFlat.Add(FVector2D(Pt.X, Pt.Y));
+				PMeanZ += Pt.Z;
+				DrawDebugPoint(World, Pt + FVector(0, 0, 1.5), 6.0f, PhysicsColour, false, -1.0f, RammpGen1OnTop);
+			}
+			PMeanZ /= P.Points.Num();
+			const TArray<int32> PHull = RammsCurb::ConvexHull2D(PFlat);
+			for (int32 k = 0; k < PHull.Num(); ++k)
+			{
+				DrawDebugLine(World, P.Points[PHull[k]] + FVector(0, 0, 1.5), P.Points[PHull[(k + 1) % PHull.Num()]] + FVector(0, 0, 1.5), PhysicsColour, false,
+					-1.0f, RammpGen1OnTop, 1.0f);
+			}
+			DrawDebugLine(World, PCom, FVector(PCom.X, PCom.Y, PMeanZ + 1.5), PhysicsColour, false, -1.0f, RammpGen1OnTop, 1.0f);
+			DrawDebugPoint(World, FVector(PCom.X, PCom.Y, PMeanZ + 1.5), 8.0f, PhysicsColour, false, -1.0f, RammpGen1OnTop);
+		}
 		if (DebugView.bLabels)
 		{
 			const FVector Off = Xf.InverseTransformVectorNoScale(Com - PCom);
+			const FString Margin = P.bValid ? FString::Printf(TEXT("margin %.1f cm standing over %d bearing"), P.Margin.StaticCm, P.Margin.Support)
+											: FString::Printf(TEXT("margin none, nothing bears %.0f%% of the weight"), 100.0 * RammsCurb::PhysicsBearShare);
 			RammpGen1Label(S, PCom - FVector(0.0, 0.0, 14.0),
-				FString::Printf(TEXT("centre of mass (physics, %.0f kg): margin %.1f cm standing over %d bearing, %+.1f cm ahead of the drive axle\nthe model's is %+.1f fore, %+.1f right, %+.1f up of it (cm)"),
-					P.MassKg, P.Margin.StaticCm, P.Margin.Support, ComAheadForView(PCom, /*bAsModelled=*/false), Off.X, Off.Y, Off.Z),
+				FString::Printf(TEXT("centre of mass (physics, %.0f kg): %s, %+.1f cm ahead of the drive axle\nthe model's is %+.1f fore, %+.1f right, %+.1f up of it (cm)"),
+					P.MassKg, *Margin, ComAheadForView(PCom, /*bAsModelled=*/false), Off.X, Off.Y, Off.Z),
 				PhysicsColour);
 		}
 	}
