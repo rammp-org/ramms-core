@@ -125,6 +125,9 @@ namespace RammsCommandOffsetTests
 		/** ...and every other body of the robot that bears (FRammsGroundSupport::Others), where a test says: with
 		 *  these set the backend knows what the robot stands on even with no wheel motor asked about. */
 		TOptional<TArray<FRammsWheelGround>> OtherBodies;
+		/** ...and the robot's mass and centre of mass (FRammsGroundSupport::MassKg, CentreOfMass; 0: none said). */
+		float	MassKg = 0.0f;
+		FVector CentreOfMass = FVector::ZeroVector;
 		/** Whether the backend runs speed loops itself (SetVelocityDrive / SetVelocityServo, as the MuJoCo one), and
 		 *  whether those can follow their wheels' legs (CanFollowLeg). What each loop was last given. */
 		bool bSpeedLoops = false;
@@ -230,6 +233,8 @@ namespace RammsCommandOffsetTests
 				return false;
 			}
 			Out = FRammsGroundSupport();
+			Out.MassKg = Log->MassKg;
+			Out.CentreOfMass = Log->CentreOfMass;
 			for (const FName& Motor : WheelMotors)
 			{
 				const float*	   Load = Log->WheelLoadN.IsSet() ? Log->WheelLoadN.GetValue().Find(Motor) : nullptr;

@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "Curb/RammsCurbRunStats.h"
 #include "Curb/RammsCurbScope.h"
+#include "Curb/RammsCurbStabilityView.h"
 #include "Curb/RammsRammpGen1Curb.h"
 
 /**
@@ -57,5 +58,9 @@ namespace RammsRammpGen1Curb
 		TArray<FWheelSample> Wheels;
 		uint64				 WheelsFrame = MAX_uint64;
 		double				 WheelsSimTime = -1.0;
+
+		/** The physics' own centre of mass and what bears, this tick (URammsRammpGen1CurbController::ReadDebugPhysics),
+		 *  where asked for and reported. */
+		RammsCurb::FPhysicsStability Physics;
 	};
 } // namespace RammsRammpGen1Curb

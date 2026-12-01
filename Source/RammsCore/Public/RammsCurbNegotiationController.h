@@ -24,6 +24,7 @@ class APlayerController;
 namespace RammsCurb
 {
 	struct FMeasuredSeat;
+	struct FStabilityReading;
 }
 
 namespace RammsCurb
@@ -584,9 +585,10 @@ public:
 	 *  its centre of mass stands, projected straight down, less the shift of
 	 *  braking at Tuning.Deceleration or speeding up at Tuning.Acceleration
 	 *  (whichever leaves less); negative outside. The centre of mass is the
-	 *  robot model's (Tuning.CenterOfMass, each leg's MovingMassKg) at the
-	 *  measured legs. It keeps the last crossing's value once that ends; 0
-	 *  before any. */
+	 *  robot model's (Tuning.CenterOfMass, each leg's MovingMassKg, the
+	 *  seat's MechanismMassKg and PayloadMassKg) at the measured legs and
+	 *  seat. It keeps the last crossing's value once that ends; 0 before any
+	 *  (the debug view's graphs measure it afresh while no crossing runs). */
 	UFUNCTION(BlueprintPure, Category = "Ramms|Curb")
 	float GetStabilityMargin() const { return LiveMarginCm; }
 
@@ -1220,8 +1222,9 @@ private:
 	bool Measure(FString& OutReason);
 
 	/** World height of the surface under At, tracing down from AboveZ to
-	 *  BelowZ past the robot itself; false when nothing is there. */
-	bool TraceSurface(const FVector& At, double AboveZ, double BelowZ, double& OutZ) const;
+	 *  BelowZ past the robot itself, and its normal there where OutNormal
+	 *  is given; false when nothing is there. */
+	bool TraceSurface(const FVector& At, double AboveZ, double BelowZ, double& OutZ, FVector* OutNormal = nullptr) const;
 
 	/** Whether the ground traced under every measured wheel is the active
 	 *  terrain's near surface, within MinStepHeight; false, with why, when
@@ -1345,10 +1348,33 @@ private:
 	 *  when one is being carried across; false when none is. */
 	bool MeasureSwingClearance(float& OutCm) const;
 	/** The robot's stability margin as measured this tick (GetStabilityMargin):
-	 *  the robot model's centre of mass at the measured legs, through the
-	 *  measured chassis pose, against the contacts of the wheels planted
-	 *  (IsLegPlanted); false when none is. */
+	 *  MeasureStability's dynamic margin; false when no wheel is planted. */
 	bool MeasureStabilityMargin(float& OutCm) const;
+	/** The robot's stability as the crossing measures it this tick, and as the
+	 *  debug view draws and graphs it while one runs: the robot model's centre
+	 *  of mass at the measured legs and the seat as measured (MeasuredSeat),
+	 *  through the measured chassis pose, against the contacts of the wheels
+	 *  planted (IsLegPlanted), braking or speeding up as the crossing's plan and
+	 *  executor take it; with bSeatAtZero, the same with the seat at its zero
+	 *  pose too (Out.MarginSeatAtZero). False when no wheel is planted. */
+	bool MeasureStability(RammsCurb::FStabilityReading& Out, bool bSeatAtZero = false) const;
+	/** The same measured afresh while no crossing runs, for the debug view and
+	 *  the stability trace alone (nothing of the crossing's state is touched):
+	 *  a model of the robot built from Legs, Tuning and Seat (again whenever
+	 *  any of them differs from what it was built from, however it was set,
+	 *  and after each crossing resolves its legs), the legs, the chassis and
+	 *  the seat read from the motors now, a wheel planted where its bottom is
+	 *  within ContactToleranceCm of the ground traced under it, on that
+	 *  surface as the trace finds it (its normal there) -- nothing from the
+	 *  physics. */
+	bool MeasureIdleStability(RammsCurb::FStabilityReading& Out, bool bSeatAtZero);
+	/** This tick's reading for the debug view and the stability trace (the
+	 *  crossing's while one is measured, else MeasureIdleStability), and the
+	 *  physics' own where the backend reports it and bPhysics asks; kept in
+	 *  DebugState for the layers and the graphs to draw. */
+	void ReadDebugStability(bool bPhysics);
+	/** One line of the stability trace (RammsCurb::StabilityTracePath). */
+	void WriteStabilityTrace(const FString& Path) const;
 
 	UPROPERTY(Transient)
 	mutable TObjectPtr<URammsRobotBaseComponent> BaseComponent = nullptr;

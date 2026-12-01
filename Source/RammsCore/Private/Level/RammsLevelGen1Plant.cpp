@@ -400,7 +400,10 @@ namespace RammsLevel
 				}
 			}
 			// Where the robot's weight is: the chassis' own, and the two drive
-			// assemblies where their translators have them.
+			// assemblies where their translators have them. The chassis-fixed
+			// mass where the curb controller has it in the chassis plane:
+			// ahead of the origin and to its right (its height does not enter
+			// this plane's model).
 			const FRammsRammpGen1CurbConfig& Config = CurbPtr->Config;
 			const double					 Fixed = FMath::Max(0.0, static_cast<double>(Config.FixedMassKg));
 			const double					 Drive = FMath::Max(0.0, static_cast<double>(Config.DriveAssemblyMassKg));
@@ -408,7 +411,8 @@ namespace RammsLevel
 			if (bCentreOfMass)
 			{
 				const FVector2D FromHub(Config.DriveAssemblyComFromHubCm, 0.0);
-				CentreOfMassXY = (Fixed * FVector2D(Config.FixedComAheadCm, 0.0) + Drive * (Legs[0].XY + FromHub) + Drive * (Legs[1].XY + FromHub)) / (Fixed + 2.0 * Drive);
+				const FVector2D FixedAt(Config.FixedComAheadCm, Config.FixedComRightCm);
+				CentreOfMassXY = (Fixed * FixedAt + Drive * (Legs[0].XY + FromHub) + Drive * (Legs[1].XY + FromHub)) / (Fixed + 2.0 * Drive);
 				// The flat ground the baselines rest on: who stands is judged
 				// from it (its stances do not stand level in the chassis' frame).
 				StanceGround(OutLegs, HalfTracks, CentreOfMassXY);

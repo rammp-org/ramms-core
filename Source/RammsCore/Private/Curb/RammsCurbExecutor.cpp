@@ -4542,6 +4542,7 @@ namespace RammsCurb
 		{
 			const FScheduleSample* Sm = Plan.SampleAt(S);
 			Diag.PlanMarginCm = Sm ? Sm->Margin : 0.0;
+			Diag.bPlanMargin = Sm && !Sm->bApproach;
 			Diag.LiveMarginCm = LiveMarginCm;
 			Diag.PlanX = FVector2D(Here.X[0], Here.X[1]);
 			Diag.LiveX = FVector2D(Centre[0] != INDEX_NONE ? Measure.Legs[Centre[0]].XZ.X : 0.0, Centre[1] != INDEX_NONE ? Measure.Legs[Centre[1]].XZ.X : 0.0);
@@ -5758,6 +5759,13 @@ namespace RammsCurb
 				if ((E.GetPhase() == EExecPhase::Cross || E.GetPhase() == EExecPhase::Hold) && Dg.TargetBy == EExecTerm::Deadline && HaltedFrom < 0.0)
 				{
 					Out.MaxDeadlineUnderPlanCmS = FMath::Max(Out.MaxDeadlineUnderPlanCmS, Dg.Plan - Dg.Target);
+				}
+				(E.GetPhase() == EExecPhase::Approach ? Out.PlanMarginTicksInApproach : Out.PlanMarginTicksAfterApproach) += Dg.bPlanMargin ? 1 : 0;
+				const FScheduleSample* Here = Plan.SampleAt(E.GetS());
+				if (E.GetPhase() == EExecPhase::Prepare && Here && Here->bApproach)
+				{
+					++Out.LevelInTicksAtApproachSamples;
+					Out.PlanMarginTicksInLevelIn += Dg.bPlanMargin ? 1 : 0;
 				}
 			}
 			if (Options.TraceEvery > 0 && (Out.Trace.Num() == 0 || FMath::RoundToInt(Time / Dt) % Options.TraceEvery == 0))

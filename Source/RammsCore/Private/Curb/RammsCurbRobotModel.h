@@ -198,7 +198,8 @@ namespace RammsCurb
 		TArray<FModelLeg> Legs;
 		FModelSeat		  Seat;
 		/** The centre of mass (chassis frame, cm) with every leg at its zero
-		 *  pose. */
+		 *  pose -- and the seat, its rider with it, at its zero pose, level:
+		 *  where the seat stands elsewhere, CenterOfMassAt with the seat. */
 		FVector CenterOfMass = FVector::ZeroVector;
 		/** The whole robot's mass (kg); 0 leaves the centre of mass fixed at
 		 *  CenterOfMass whatever the legs do. */
@@ -210,7 +211,9 @@ namespace RammsCurb
 
 		/** The centre of mass (chassis frame, cm) with each leg's wheel centre
 		 *  at WheelXZ[i] (chassis x-z, cm): CenterOfMass plus, for each leg,
-		 *  MovingMassKg / MassKg of how far its wheel is from its zero pose. */
+		 *  MovingMassKg / MassKg of how far its wheel is from its zero pose.
+		 *  The seat at its zero pose: a robot with a seat that moves takes the
+		 *  overload below. */
 		FVector CenterOfMassAt(TConstArrayView<FVector2D> WheelXZ) const;
 
 		/** The same with the seat's pivot at SeatPivot (chassis x-z, cm) and
@@ -338,6 +341,15 @@ namespace RammsCurb
 		int32  Support = 0;
 	};
 
+	/** The seat as measured: its pivot (chassis x-z, cm) and the platform's
+	 *  pitch against the chassis (rad). */
+	struct FMeasuredSeat
+	{
+		bool	  bValid = false;
+		FVector2D Pivot = FVector2D::ZeroVector;
+		double	  PitchRad = 0.0;
+	};
+
 	/**
 	 * The stability of a pose with the chassis level, in its own frame: the
 	 * centre of mass from the legs' wheel centres (FRobotModel::CenterOfMassAt),
@@ -345,9 +357,20 @@ namespace RammsCurb
 	 * Y, its axle level and square to its roll direction), the centre of
 	 * mass's height over the mean of those contacts, and the margins
 	 * (HullMargin; DynamicMargin along the chassis' +X). Pose holds one entry
-	 * per model leg.
+	 * per model leg. The seat, where the model has one, at its zero pose,
+	 * level: a robot whose seat stands elsewhere is the overload below's.
 	 */
 	FPoseMargin PoseMargin(const FRobotModel& Model, TConstArrayView<FPoseLeg> Pose, double Acceleration, double Deceleration);
+
+	/** PoseMargin with the seat where Seat has it (a model without a seat, or
+	 *  an invalid Seat, is the plain one). */
+	FPoseMargin PoseMargin(const FRobotModel& Model, TConstArrayView<FPoseLeg> Pose, const FMeasuredSeat& Seat, double Acceleration,
+		double Deceleration);
+
+	/** The seat's lumps as the model carries them (FModelSeat's ZeroPivot,
+	 *  MechanismMassKg, PayloadMassKg, PayloadOffset), from the spec and the
+	 *  pivot at its zero pose; bHas set. Its reach and speeds are left. */
+	void ModelSeatLumps(const FRammsCurbSeat& Seat, const FVector2D& ZeroPivot, FModelSeat& Out);
 
 	/** The chassis' pose in the world: its origin and axes (unit; Z up out of
 	 *  the belly). */
@@ -395,19 +418,12 @@ namespace RammsCurb
 	FPoseMargin MeasuredMargin(const FRobotModel& Model, const FChassisFrame& Frame, TConstArrayView<FVector2D> LegXZ,
 		TConstArrayView<FMeasuredWheel> Wheels, const FVector2D& Heading, double Acceleration, double Deceleration);
 
-	/** The seat as measured: its pivot (chassis x-z, cm) and the platform's
-	 *  pitch against the chassis (rad). */
-	struct FMeasuredSeat
-	{
-		bool	  bValid = false;
-		FVector2D Pivot = FVector2D::ZeroVector;
-		double	  PitchRad = 0.0;
-	};
-
 	/** MeasuredMargin with the seat where it is measured (a model without a
-	 *  seat, or an invalid measure, is the plain one). */
+	 *  seat, or an invalid measure, is the plain one), and each wheel's
+	 *  contact in OutContacts where given (MeasuredContacts'). */
 	FPoseMargin MeasuredMargin(const FRobotModel& Model, const FChassisFrame& Frame, TConstArrayView<FVector2D> LegXZ,
-		TConstArrayView<FMeasuredWheel> Wheels, const FMeasuredSeat& Seat, const FVector2D& Heading, double Acceleration, double Deceleration);
+		TConstArrayView<FMeasuredWheel> Wheels, const FMeasuredSeat& Seat, const FVector2D& Heading, double Acceleration, double Deceleration,
+		TArray<FVector, TInlineAllocator<8>>* OutContacts = nullptr);
 
 	/** What MeasuredMargin measures against: the centre of mass (world) and
 	 *  each wheel's contact (world; one per model leg, meaningful where it

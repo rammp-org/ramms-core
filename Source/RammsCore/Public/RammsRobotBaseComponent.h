@@ -379,6 +379,11 @@ public:
 	 *  say. */
 	bool GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const;
 
+	/** The same for a reader that only looks -- a debug view, a trace
+	 *  (IRammsActuationBackend::PeekGroundSupport): what it reads never
+	 *  changes what another reader is given. */
+	bool PeekGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const;
+
 	/** True if the registry contains a motor with this Id. */
 	UFUNCTION(BlueprintPure, Category = "Robot|Motors")
 	bool HasMotor(FName MotorId) const;

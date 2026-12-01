@@ -15,10 +15,12 @@
 // Beside each test is what it must catch.
 
 #include "CoreMinimal.h"
+#include "HAL/IConsoleManager.h"
 #include "Misc/AutomationTest.h"
 
 #include "Components/BoxComponent.h"
 #include "Components/SceneComponent.h"
+#include "Curb/RammsRammpGen1CurbView.h"
 #include "Level/RammsLevelAllocate.h"
 #include "Level/RammsLevelAttitude.h"
 #include "Level/RammsLevelControls.h"
@@ -82,6 +84,12 @@ struct FRammsRammpGen1CurbTestAccess
 	static constexpr int32 ElevatorR = URammsRammpGen1CurbController::ElevatorR;
 	static constexpr int32 FrontArmLift = URammsRammpGen1CurbController::FrontArmLift;
 	static constexpr int32 RearLiftLift = URammsRammpGen1CurbController::RearLiftLift;
+	/** The mass model's centre of mass (world), and ahead of the drive axle as the rear-lift rule reads it (cm). */
+	static FVector ComNow(const URammsRammpGen1CurbController& Curb) { return Curb.ComNow(); }
+	static float   ComAheadOfAxle(const URammsRammpGen1CurbController& Curb) { return Curb.ComAheadOfAxleCm(); }
+	/** The debug view's own tick (its graphs' sample, its layers drawn, their labels), and what it keeps. */
+	static void									 TickDebugView(URammsRammpGen1CurbController& Curb, float Dt) { Curb.TickDebugView(Dt); }
+	static const RammsRammpGen1Curb::FViewState& View(const URammsRammpGen1CurbController& Curb) { return *Curb.DebugState; }
 };
 
 namespace RammsLevelGen1Tests
@@ -678,8 +686,8 @@ bool FRammsLevelGen1PlantTable::RunTest(const FString& Parameters)
 
 // Catches: the plant leaving who stands to the lowest wheel bottom (this stance's rear pair, which carries, is then
 // "lifted": two legs stand and the integral never runs); a ground worked out with the weight in the wrong place (the
-// drive assemblies not taken where their translators have them); and a hand-back's stance judged on the ground of
-// the pose it is not in.
+// drive assemblies not taken where their translators have them, the chassis' own on its middle line where the curb
+// controller has it across); and a hand-back's stance judged on the ground of the pose it is not in.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsLevelGen1PlantStands,
 	"Ramms.Level.Gen1Plant.StandsOnTheGroundItRestsOn",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -736,6 +744,23 @@ bool FRammsLevelGen1PlantStands::RunTest(const FString& Parameters)
 	// stands in the STANCE is judged on the ground the stance rests on.
 	R.TranslatorCm[0] = R.TranslatorCm[1] = 0.0;
 	R.Stand();
+	// The chassis' weight where the curb controller has it across (its FixedComRightCm): carried far past the wheels'
+	// track, no three wheels hold it and no ground is found.
+	{
+		TestTrue(TEXT("measured in the stance"), Plant->MeasureLegs(Legs));
+		const FPlantLegs Middle = Legs;
+		R.Curb->Config.FixedComRightCm = 200.0f;
+		TestTrue(TEXT("measured with the chassis' weight far across"), Plant->MeasureLegs(Legs));
+		bool bMiddle = false, bAcross = false;
+		for (int32 Leg = 0; Leg < 4; ++Leg)
+		{
+			bMiddle |= Middle[Leg].StanceGroundZ != 0.0;
+			bAcross |= Legs[Leg].StanceGroundZ != 0.0;
+		}
+		TestTrue(TEXT("(in the stance the ground it rests on is not the chassis' own plane)"), bMiddle);
+		TestFalse(TEXT("the chassis' weight 200 cm across, past every wheel: no three wheels hold it, no ground"), bAcross);
+		R.Curb->Config.FixedComRightCm = 0.0f;
+	}
 	const double StanceZ[4] = { DriveHeight(StanceElevator) + DriveRadius, DriveHeight(StanceElevator) + DriveRadius, RearHeight(StanceRear) + SmallRadius, FrontHeight(StanceFront) + SmallRadius };
 	// A 5 deg nose-down plane in the commands: the drive legs let down, the rear pair drawn up.
 	R.Base->SetMotorCommand(ElevatorL, StanceElevator + 0.1f);
@@ -2889,6 +2914,87 @@ bool FRammsCurbGen1BegunOnTheMove::RunTest(const FString& Parameters)
 	}
 	TestEqual(TEXT("every stepped case was run"), Stepped, 12);
 	return true;
+}
+
+// Catches: a mass model that puts the chassis-fixed mass -- the seat, the rider and the arm -- at the chassis origin's
+// height and on its middle line: pitched, its ground point is then where a centre of mass 30 cm up is not, and the
+// rear-lift rule, the margin and the debug view's sphere read it there.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsRammpGen1CurbFixedMassHeight,
+	"Ramms.Curb.RammpGen1.FixedMassHeight",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsRammpGen1CurbFixedMassHeight::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelGen1Tests;
+	FGen1Rig R(/*bWithLevel=*/false);
+	if (!TestTrue(TEXT("the made-up Gen1"), R.IsReady()))
+	{
+		return false;
+	}
+	// Pitched 10 deg nose up, the drive axle square to the edge (Along's normal, +X).
+	R.PoseAt(FVector2D(10.0, 0.0));
+	const FVector Low = FRammsRammpGen1CurbTestAccess::ComNow(*R.Curb);
+	const float	  LowAhead = FRammsRammpGen1CurbTestAccess::ComAheadOfAxle(*R.Curb);
+	R.Curb->Config.FixedComUpCm = 30.0f;
+	R.Curb->Config.FixedComRightCm = 2.0f;
+	const FVector High = FRammsRammpGen1CurbTestAccess::ComNow(*R.Curb);
+	const float	  HighAhead = FRammsRammpGen1CurbTestAccess::ComAheadOfAxle(*R.Curb);
+	// The fixed 100 kg of 120 moved 30 up and 2 right on the chassis.
+	const double  Share = 100.0 / 120.0;
+	const FVector Expected = R.Bodies.FindRef(TEXT("chassis"))->GetComponentTransform().TransformVector(FVector(0.0, 2.0, 30.0)) * Share;
+	TestTrue(*FString::Printf(TEXT("the centre of mass moved %s with the fixed mass's height and place across (%s expected)"), *(High - Low).ToString(), *Expected.ToString()),
+		(High - Low).Equals(Expected, 1e-3));
+	TestTrue(*FString::Printf(TEXT("... its ground point %.2f cm further aft, as 30 cm up pitched 10 deg nose up puts it"), Low.X - High.X),
+		FMath::IsNearlyEqual(Low.X - High.X, Share * 30.0 * FMath::Sin(FMath::DegreesToRadians(10.0)), 1e-3));
+	TestTrue(*FString::Printf(TEXT("the rear-lift rule reads it %.2f cm less ahead of the drive axle"), LowAhead - HighAhead),
+		FMath::IsNearlyEqual(static_cast<double>(LowAhead - HighAhead), Low.X - High.X, 1e-3));
+	return true;
+}
+
+// Catches: the physics' stability drawn as valid with nothing bearing (in the air off a curb, the first frames after a
+// spawn or a reset): the view then printed the lowest double as its margin, drew a line down to a ground at z 0, and
+// graphed it.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsRammpGen1CurbPhysicsNothingBears,
+	"Ramms.Curb.RammpGen1.PhysicsWithNothingBearing",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsRammpGen1CurbPhysicsNothingBears::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelGen1Tests;
+	using RammsCurb::EGraphSeries;
+	IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(TEXT("Ramms.Curb.DebugPhysicsCom"));
+	if (!TestNotNull(TEXT("Ramms.Curb.DebugPhysicsCom"), Var))
+	{
+		return false;
+	}
+	const FString Was = Var->GetString();
+	Var->Set(TEXT("1"), ECVF_SetByCode);
+	FGen1Rig R(/*bWithLevel=*/false);
+	bool	 bOk = TestTrue(TEXT("the made-up Gen1"), R.IsReady());
+	if (bOk)
+	{
+		// The backend says where the robot's mass is, and that nothing of it bears.
+		R.Log->MassKg = 120.0f;
+		R.Log->CentreOfMass = R.Origin + FVector(20.0, 0.0, 30.0);
+		R.Log->OtherBodies = TArray<FRammsWheelGround>();
+		R.Curb->DebugView.bRobot = true;
+		R.Curb->DebugView.bLabels = true;
+		R.Curb->DebugView.bGraphs = true;
+		FRammsRammpGen1CurbTestAccess::TickDebugView(*R.Curb, 1.0f / 30.0f);
+		const RammsRammpGen1Curb::FViewState& View = FRammsRammpGen1CurbTestAccess::View(*R.Curb);
+		TestTrue(TEXT("the view's physics: its centre of mass, no margin"), View.Physics.bCentreOfMass && !View.Physics.bValid && View.Physics.Margin.Support == 0);
+		TestTrue(TEXT("... no margin graphed, its distance ahead of the axle graphed"),
+			View.Graph.Num() > 0 && !View.Graph.Last().Has(EGraphSeries::MarginPhysics) && View.Graph.Last().Has(EGraphSeries::ComAheadOfAxlePhysics));
+		FString Physics;
+		for (const RammsCurb::FDebugLabel& L : View.Labels)
+		{
+			Physics = L.Text.StartsWith(TEXT("centre of mass (physics")) ? L.Text : Physics;
+			TestFalse(*FString::Printf(TEXT("no label prints a figure that is no figure ('%s...')"), *L.Text.Left(80)), L.Text.Contains(TEXT("179769")));
+		}
+		TestTrue(*FString::Printf(TEXT("... its label says none ('%s')"), *Physics), Physics.Contains(TEXT("margin none")));
+	}
+	Var->Set(*Was, ECVF_SetByCode);
+	return bOk;
 }
 
 #endif // WITH_DEV_AUTOMATION_TESTS

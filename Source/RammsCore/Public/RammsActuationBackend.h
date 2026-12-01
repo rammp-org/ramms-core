@@ -452,6 +452,20 @@ public:
 	virtual bool GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const { return false; }
 
 	/**
+	 * GetGroundSupport for a reader that only looks (a debug view, a
+	 * development trace): it never changes what any other reader of the same
+	 * wheels is given, and it leaves no cost behind once it stops asking. A
+	 * backend that records contacts over time reads the recording its
+	 * consumers share where there is one, and otherwise keeps one of its own
+	 * for the looker, which stops recording once it is not read for a while.
+	 * By default GetGroundSupport's (a backend that keeps nothing over time).
+	 */
+	virtual bool PeekGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const
+	{
+		return GetGroundSupport(WheelMotors, WindowSeconds, Out);
+	}
+
+	/**
 	 * Replace the robot's whole stop (FRammsStopRequest), in one physics step,
 	 * and keep it in force every step after, whatever else is written to the
 	 * actuators meanwhile: a stopped actuator cannot be moved by any writer on
