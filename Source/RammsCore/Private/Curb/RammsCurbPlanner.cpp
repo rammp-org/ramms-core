@@ -10148,33 +10148,6 @@ namespace RammsCurb
 		return Out;
 	}
 
-	bool SeatHeightFits(const FPlannerInput& In, const FCurbSchedule& Plan, FString& OutWhy)
-	{
-		OutWhy.Reset();
-		if (!Plan.IsValid())
-		{
-			OutWhy = TEXT("no crossing plans");
-			return false;
-		}
-		const double Required = static_cast<double>(In.Tuning.MinStabilityMargin);
-		if (Plan.MinMargin < Required - 1e-6)
-		{
-			OutWhy = FString::Printf(TEXT("the margin is %.1f cm short (%.2f cm planned, %.2f required)"), Required - Plan.MinMargin, Plan.MinMargin, Required);
-			return false;
-		}
-		const double Limit = FMath::Max(0.0, static_cast<double>(In.Tuning.MaxPlannedTiltDeg));
-		for (const FScheduleSample& Sm : Plan.Samples)
-		{
-			const double Incl = InclinationDeg(Sm.PitchDeg, Sm.RollDeg);
-			if (Incl > Limit + 1e-3)
-			{
-				OutWhy = FString::Printf(TEXT("the plan inclines the base %.2f deg, past MaxPlannedTiltDeg %.2f"), Incl, Limit);
-				return false;
-			}
-		}
-		return true;
-	}
-
 	FCurbSchedule PlanCrossing(const FPlannerInput& In)
 	{
 		const FModelSeat&					Seat = In.Model.Seat;
@@ -10189,9 +10162,13 @@ namespace RammsCurb
 			FCurbSchedule Out = PlanCrossingAtSeatHeight(In, nullptr);
 			return Said(Out, Seat);
 		}
-		// The seat at the rider's height first, the crossing's own after it where
-		// that does not fit (Ramms.Curb.PlanForks over 1: planned beside it from
-		// the start, and given up once the first fits).
+		// The seat at Model.Seat's height (the rider's) first, the fallback's (the
+		// crossing's own) after it where no crossing plans at the first
+		// (Ramms.Curb.PlanForks over 1: planned beside it from the start, and given
+		// up once the first is made). A plan made is one the crossing may be held
+		// to: the planner refuses every plan whose margin from the level-in on is
+		// under MinStabilityMargin, or whose base inclines past MaxPlannedTiltDeg
+		// (Verify), so a refusal is all the fallback is for.
 		FPlannerInput Low = In;
 		Low.Model.Seat.HeightCm = Fallback.HeightCm;
 		Low.Model.Seat.XRange = Fallback.XRange;
@@ -10206,35 +10183,35 @@ namespace RammsCurb
 		const double  Started = FPlatformTime::Seconds();
 		FCurbSchedule First = PlanCrossingAtSeatHeight(In, nullptr);
 		const double  FirstMs = 1000.0 * (FPlatformTime::Seconds() - Started);
-		FString		  Why;
-		if (SeatHeightFits(In, First, Why))
+		if (First.IsValid())
 		{
 			if (LowTask.IsValid())
 			{
 				bGiveUp.store(true, std::memory_order_release);
 				LowTask.Wait();
 			}
-			First.Lines.Add(FString::Printf(TEXT("the seat held at the rider's %.1f cm (its reach there %+.1f..%+.1f cm), not the crossing's %.1f"), Seat.HeightCm,
+			First.Lines.Add(FString::Printf(TEXT("the seat held at %.1f cm (its reach there %+.1f..%+.1f cm), not the fallback's %.1f"), Seat.HeightCm,
 				Seat.XRange.X, Seat.XRange.Y, Fallback.HeightCm));
 			return Said(First, Seat);
 		}
 		FCurbSchedule Second = LowTask.IsValid() ? MoveTemp(LowTask.GetResult()) : PlanCrossingAtSeatHeight(Low, nullptr);
-		const FString At = FString::Printf(TEXT("at the rider's %.1f cm %s"), Seat.HeightCm, *Why);
-		Second.Lines.Add(FString::Printf(TEXT("the seat at the rider's %.1f cm (its reach there %+.1f..%+.1f cm): %s"), Seat.HeightCm, Seat.XRange.X, Seat.XRange.Y,
-			*(First.IsValid() ? First.Summary : FString::Printf(TEXT("refused: %s"), *First.Summary))));
+		const FString Why = FString::Printf(TEXT("no crossing plans with the seat at %.1f cm"), Seat.HeightCm);
+		Second.Lines.Add(FString::Printf(TEXT("the seat at %.1f cm (its reach there %+.1f..%+.1f cm): refused: %s"), Seat.HeightCm, Seat.XRange.X, Seat.XRange.Y,
+			*First.Summary));
 		if (!Second.IsValid())
 		{
-			// Refused at both: the crossing's own height's reason, as with the seat
-			// there from the start, and the rider's said after it.
-			Second.Summary += FString::Printf(TEXT(" (and %s)"), *At);
-			Second.Lines.Add(FString::Printf(TEXT("the seat: %s; and at the crossing's %.1f cm none either"), *At, Fallback.HeightCm));
+			// Refused at both, neither better than the other (IsBetterPlan ranks
+			// refusals alike): the fallback's reason -- the crossing's own height's,
+			// as with the seat there from the start -- and the first's said after it.
+			Second.Summary += FString::Printf(TEXT(" (and %s)"), *Why);
+			Second.Lines.Add(FString::Printf(TEXT("the seat: %s; and at the fallback's %.1f cm none either"), *Why, Fallback.HeightCm));
 			return Said(Second, Low.Model.Seat);
 		}
 		Second.bSeatFallback = true;
-		Second.SeatFallbackWhy = At;
+		Second.SeatFallbackWhy = Why;
 		Second.SeatFirstPlanMs = FirstMs;
-		Second.Lines.Add(FString::Printf(TEXT("the seat held at the crossing's %.1f cm, %s for it: %s (that plan %.0f ms)"), Fallback.HeightCm,
-			Seat.HeightCm > Fallback.HeightCm ? TEXT("lowered") : TEXT("raised"), *At, FirstMs));
+		Second.Lines.Add(FString::Printf(TEXT("the seat held at the fallback's %.1f cm, %s for it: %s (that plan %.0f ms)"), Fallback.HeightCm,
+			Seat.HeightCm > Fallback.HeightCm ? TEXT("lowered") : TEXT("raised"), *Why, FirstMs));
 		return Said(Second, Low.Model.Seat);
 	}
 } // namespace RammsCurb

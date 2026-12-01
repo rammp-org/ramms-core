@@ -54,6 +54,16 @@ namespace RammsCurb
 		}
 	}
 
+	void FPlanTask::PutDone(FCurbSchedule Made)
+	{
+		Wait();
+		Task = UE::Tasks::MakeCompletedTask<FCurbSchedule>(MoveTemp(Made));
+		bPending = true;
+		LaunchedAt = FPlatformTime::Seconds();
+		TakenAt = 0.0;
+		LastLaunchSeconds = 0.0;
+	}
+
 	bool FPlanTask::IsReady() const
 	{
 		return bPending && Task.IsValid() && Task.IsCompleted();

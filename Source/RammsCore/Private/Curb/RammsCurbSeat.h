@@ -78,9 +78,10 @@ namespace RammsCurb
 	/**
 	 * The fore/aft the pivot can be held at while at height Z (cm, chassis
 	 * frame): the least and most x the mechanism reaches there, scanned at
-	 * StepCm from the pivot's zero-pose x (Hint the angles there), within the
-	 * motors' ranges when given (robot sense; min >= max: unbounded). bValid
-	 * false when it does not reach Z at the zero-pose x at all.
+	 * StepCm from the pivot's x with the motors at Hint (the zero pose's for
+	 * zero; the solver walks from Hint), within the motors' ranges when given
+	 * (robot sense; min >= max: unbounded). bValid false when it does not
+	 * reach Z at that x at all.
 	 */
 	FVector2D SeatReachX(const FRammsCurbSeat& Seat, double Z, FVector2D Hint, FVector2D RangeA, FVector2D RangeB, bool& bValid,
 		double StepCm = 1.0, double SpanCm = 80.0);

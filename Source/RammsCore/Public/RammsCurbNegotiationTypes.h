@@ -225,11 +225,12 @@ struct RAMMSCORE_API FRammsCurbSeat
 	 * are commanded when the crossing is planned (the seat's own controls, a drive stance), within the heights where
 	 * the mechanism still reaches MinRiderHeightReachCm fore and aft (the nearest such height, toward HeightCm,
 	 * where it does not), and not where the seat stands more than 3 cm from its commands (it does not hold the rider's
-	 * place under its load: HeightCm, and the status says why). Where no crossing fits at that height -- the planner refuses, the plan's least margin is
-	 * under Tuning.MinStabilityMargin, or it inclines the base past MaxPlannedTiltDeg -- the crossing is planned at
-	 * HeightCm, and the seat taken to that height for it as the crossing takes the seat (at ShiftSpeedCmS); the
-	 * crossing's status says so, and why. A rider's height within half a centimetre of HeightCm is HeightCm. False,
-	 * the default: every crossing at HeightCm, as before.
+	 * place under its load: HeightCm, and the status says why). Where no crossing plans at that height (the planner
+	 * makes none whose margin is under Tuning.MinStabilityMargin or whose base inclines past MaxPlannedTiltDeg) the
+	 * crossing is planned at HeightCm, and the seat taken to that height for it as the crossing takes the seat (at
+	 * ShiftSpeedCmS, the level-in and every lift waiting for it); the crossing's status says so, and why. A rider's
+	 * height within half a centimetre of HeightCm is HeightCm. False, the default: every crossing at HeightCm, as
+	 * before.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Seat")
 	bool bHoldRiderHeight = false;

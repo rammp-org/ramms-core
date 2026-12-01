@@ -239,8 +239,9 @@ namespace RammsCurb
 		int64	   PlanWork = 0;
 		/** The height (cm) its seat's pivot was planned at and the fore/aft reach
 		 *  there (FPlannerInput: Model.Seat's, or SeatFallback's); and whether that
-		 *  is the fallback: no crossing fitted at Model.Seat's height, which
-		 *  SeatFallbackWhy says, from a plan that took SeatFirstPlanMs. */
+		 *  is the fallback: no crossing planned at Model.Seat's height, which
+		 *  SeatFallbackWhy says (that height, not whose), from a plan that took
+		 *  SeatFirstPlanMs. */
 		double	  SeatHeightCm = 0.0;
 		FVector2D SeatXRange = FVector2D(1.0, 0.0);
 		bool	  bSeatFallback = false;

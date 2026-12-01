@@ -451,15 +451,19 @@ void URammsSeatMechanismController::TickComponent(float DeltaTime, ELevelTick Ti
 	}
 	if (bHoldInterrupted && !bHolding)
 	{
-		// The crossing over, its hand-back has put the seat's 5-bar back where this held it (the rider's own seat put
-		// back, FRammsCurbSeat::bRestoreRiderSeat; or a crossing that never moved it): the hold goes on, its goals as
-		// they were -- the tilt kept against the loaded link's sag again. Elsewhere (a stance's seat) it waits for
-		// the next command here.
-		const URammsRobotBaseComponent* Base = EnsureBase();
-		const URammsDriveModeSelector*	Selector = GetOwner() ? GetOwner()->FindComponentByClass<URammsDriveModeSelector>() : nullptr;
-		float							A = 0.0f, B = 0.0f;
+		// The crossing over, its hand-back has put the rider's own seat back (FRammsCurbSeat::bRestoreRiderSeat) and
+		// with it the seat's 5-bar where this held it: the hold goes on, its goals as they were -- the tilt kept against
+		// the loaded link's sag again. Not after any other end of a crossing (a stance's seat, a crossing that never
+		// restored the rider's, one still braking to rest after a fault): the next command here takes the seat, as
+		// before.
+		const URammsRobotBaseComponent*		   Base = EnsureBase();
+		const AActor*						   Owner = GetOwner();
+		const URammsDriveModeSelector*		   Selector = Owner ? Owner->FindComponentByClass<URammsDriveModeSelector>() : nullptr;
+		const URammsCurbNegotiationController* Curb = Owner ? Owner->FindComponentByClass<URammsCurbNegotiationController>() : nullptr;
+		float								   A = 0.0f, B = 0.0f;
 		// (Not while a stance change still moves it: only where the hand-back has left it.)
-		if (Base && !(Selector && Selector->IsSwitchingMode()) && Base->GetMotorCommand(Mechanism.Linkage.ProximalMotorA, A) && Base->GetMotorCommand(Mechanism.Linkage.ProximalMotorB, B)
+		if (Base && Curb && Curb->HasRestoredRiderSeat() && !(Selector && Selector->IsSwitchingMode())
+			&& Base->GetMotorCommand(Mechanism.Linkage.ProximalMotorA, A) && Base->GetMotorCommand(Mechanism.Linkage.ProximalMotorB, B)
 			&& FMath::IsNearlyEqual(A, HeldAngles.X, 1e-4) && FMath::IsNearlyEqual(B, HeldAngles.Y, 1e-4))
 		{
 			bHolding = true;

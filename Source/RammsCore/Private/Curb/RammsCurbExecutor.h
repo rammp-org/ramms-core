@@ -561,6 +561,12 @@ namespace RammsCurb
 		TArray<FExecLeg> Legs;
 		/** The seat as measured (bValid false on a robot without one). */
 		FMeasuredSeat Seat;
+		/** The seat still on its way to the height the plan holds its pivot at
+		 *  (FRammsCurbSeat::bHoldRiderHeight: taken over at another, walked to the
+		 *  plan's at its shift speed). Until it is there the level-in does not
+		 *  begin -- nor, with it, any lift -- and the seat's fore/aft stays where
+		 *  it is: the plan's steps all run with the seat where the plan has it. */
+		bool bSeatToHeight = false;
 		/** The terrain traced this tick ahead of and under each wheel (at
 		 *  ProbeAheadCm along Forward from its centre), for the terrain
 		 *  monitor, the landing check and swing clearance; none: those checks
@@ -1330,6 +1336,9 @@ namespace RammsCurb
 		/** The rider's stick (SetOperator). */
 		double OperatorScale = 1.0;
 		bool   bOperatorPaused = false;
+		/** The level-in said to be waiting for the seat's height
+		 *  (FExecMeasure::bSeatToHeight). */
+		bool bSeatHeightWaitSaid = false;
 		/** Finishing in place (FinishInPlace), and the base's attitude the legs
 		 *  are taking it to meanwhile (deg; pitch, roll), on its way from the
 		 *  plan's where the finish began to the plan's end. */
@@ -1456,6 +1465,11 @@ namespace RammsCurb
 		double CanFinishFromCm = -1.0;
 		/** The least measured dynamic margin over the run (cm). */
 		double MinMarginCm = TNumericLimits<double>::Max();
+		/** When the level-in began (s; -1 never), and the most the seat's
+		 *  fore/aft command moved from its first while the seat was on its way to
+		 *  the plan's height (FExecDryRunOptions::SeatToHeightSeconds; cm). */
+		double LevelInBegunSeconds = -1.0;
+		double SeatShiftedToHeightCm = 0.0;
 		/** Ticks the plan had a margin of its own where the robot was (FExecDiag::bPlanMargin): in the approach (the
 		 *  drive stance, not a planned pose: none), and after it. */
 		int32 PlanMarginTicksInApproach = 0;
@@ -1631,6 +1645,11 @@ namespace RammsCurb
 		 *  held -- a linkage sagged under its load -- so the rider's mass
 		 *  stands aft of where the plan has it. */
 		double SeatPitchOffDeg = 0.0;
+		/** The seat on its way to the plan's height for the run's first this
+		 *  many seconds (FExecMeasure::bSeatToHeight), and starting this far (cm)
+		 *  fore/aft of where the plan begins it. */
+		double SeatToHeightSeconds = 0.0;
+		double SeatStartOffCm = 0.0;
 	};
 
 	/**
