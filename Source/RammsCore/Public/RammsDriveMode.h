@@ -192,6 +192,23 @@ public:
 		return 0.0f;
 	}
 
+	/**
+	 * Motor targets this mode asks of the stance of the mode it is handing the
+	 * robot to (IncomingModeId), for the switch the mode selector is asked for
+	 * now (URammsDriveModeSelector::SetActiveMode, called with this mode
+	 * active): each in place of that stance's own target for the same motor
+	 * (keeping whether it is one of the stance's leads), and added to the
+	 * stance where it names none (moved with the rest). Read once, as the
+	 * switch is asked for; the stance itself is not changed. A curb crossing
+	 * handing back puts the rider's seat back where the rider had it
+	 * (FRammsCurbSeat::bRestoreRiderSeat). False (the default): nothing asked,
+	 * the stance as it is.
+	 */
+	virtual bool GetHandOverStanceTargets(FName IncomingModeId, TArray<FRammsStanceMotorTarget>& OutTargets) const
+	{
+		return false;
+	}
+
 	// --- Being asked to go slower -------------------------------------------------
 
 	/**

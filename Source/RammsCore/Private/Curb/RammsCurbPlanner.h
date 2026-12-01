@@ -321,6 +321,18 @@ namespace RammsCurb
 		 *  SeatTravel (RammsCurb::SeatReachShare). PlanCrossing plans with the
 		 *  whole reach where no crossing fits the share. */
 		double SeatReachShare = 1.0;
+		/** Where Model.Seat is held at a height of the rider's own
+		 *  (FRammsCurbSeat::bHoldRiderHeight) that may not fit: the seat's own
+		 *  crossing height and its reach there, planned with instead where no
+		 *  crossing plans at Model.Seat's (PlanCrossing). Unset: Model.Seat's
+		 *  only. */
+		struct FSeatFallback
+		{
+			bool	  bSet = false;
+			double	  HeightCm = 0.0;
+			FVector2D XRange = FVector2D(1.0, 0.0);
+		};
+		FSeatFallback SeatFallback;
 		/** Which centre-wheel paths the level search tries (for tests): no walk,
 		 *  the walking knots, the grid search. */
 		bool bTryNoWalk = true;
@@ -825,6 +837,17 @@ namespace RammsCurb
 	 * when depends on the threads' timing, which plan is kept does not.
 	 * Pure: the same input gives the same plan (its lines may say how far the
 	 * other grid got).
+	 *
+	 * With In.SeatFallback set, the crossing is planned with the seat held at
+	 * Model.Seat's height first and, where no crossing plans there, at the
+	 * fallback's height and reach: that plan is put out with bSeatFallback and
+	 * why (with Ramms.Curb.PlanForks over 1 the fallback is planned beside the
+	 * first from the start and given up once the first is made). A plan made
+	 * at the first height is kept: the planner makes none whose margin is under
+	 * Tuning.MinStabilityMargin or whose base inclines past MaxPlannedTiltDeg.
+	 * Where neither plans, the fallback's refusal is put out, the first's said
+	 * with it. The schedule says the height and reach its seat was planned
+	 * with (SeatHeightCm, SeatXRange) either way.
 	 */
 	FCurbSchedule PlanCrossing(const FPlannerInput& In);
 

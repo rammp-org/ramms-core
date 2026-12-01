@@ -491,6 +491,14 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Ramms|Curb")
 	bool IsNegotiating() const;
 
+	/** Whether the last crossing's hand-back put the rider's own seat back
+	 *  (Seat.bRestoreRiderSeat: the mode handed back to took the seat's
+	 *  motors to the rider's, GetHandOverStanceTargets) and no crossing has
+	 *  had the seat since -- none negotiating, none braking to rest after a
+	 *  fault. The seat's own controls go on with a hold that crossing
+	 *  interrupted only then (URammsSeatMechanismController). */
+	bool HasRestoredRiderSeat() const;
+
 	/** One line: where it is, or why it stopped. */
 	UFUNCTION(BlueprintPure, Category = "Ramms|Curb")
 	FString GetStatusText() const { return Status; }
@@ -631,6 +639,13 @@ public:
 	 * stood on as the crossing began. 0 before any crossing.
 	 */
 	virtual float GetStanceChangeMinSeconds() const override;
+	/** As the crossing hands the robot back (finished, called off, refused at
+	 *  rest) with Seat.bRestoreRiderSeat: the seat's three motors at the rider's
+	 *  own seat from before the crossing, no further forward than the seat's
+	 *  limit in IncomingModeId (URammsSeatMechanismController::ModeLimits).
+	 *  Nothing at any other time (a hand-back after a simulation reset, a mode
+	 *  picked by hand). */
+	virtual bool GetHandOverStanceTargets(FName IncomingModeId, TArray<FRammsStanceMotorTarget>& OutTargets) const override;
 
 	// --- IRammsControlContributor --------------------------------------------
 	virtual void DescribeControls(FRammsControlSurface& OutSurface) const override;
@@ -1727,8 +1742,85 @@ private:
 		 *  own controls had tilted it: the rider's own setting, and their pitch
 		 *  in the world once the base is level. */
 		double PitchOwn = 0.0;
+		/** The crossing's own height (FRammsCurbSeat::HeightCm, else the zero
+		 *  pose's) and its reach there. Where HeightCm is the rider's instead
+		 *  (FRammsCurbSeat::bHoldRiderHeight), a plan may fall back to it
+		 *  (bFallback: FPlannerInput::SeatFallback), and once one has, the crossing
+		 *  holds it (bLowered; HeightNote says why the rider's did not fit). */
+		double	  CrossingHeightCm = 0.0;
+		FVector2D CrossingXRange = FVector2D(1.0, 0.0);
+		bool	  bFallback = false;
+		bool	  bLowered = false;
+		FString	  HeightNote;
+		/** The height (cm) the seat has been walked to so far, from where the
+		 *  rider had it to HeightCm at ShiftSpeedCmS (bHeightWalk); HeightCm once
+		 *  there. */
+		double CmdHeightCm = 0.0;
+		bool   bHeightWalk = false;
 	};
 	FSeatState SeatState;
+
+	/** The rider's own seat as a crossing found it (ResolveSeat): its pivot and
+	 *  its platform's pitch against the chassis, from the motors' commands --
+	 *  or the one the last crossing found, where the seat still stands as that
+	 *  crossing left it (SeatKeptCommands) -- and, read now, those commands
+	 *  (arm A, arm B, tilt, the tilt less a level assist's folded trim). */
+	struct FRiderSeat
+	{
+		bool	  bValid = false;
+		FVector2D Pivot = FVector2D::ZeroVector;
+		double	  PitchRad = 0.0;
+		bool	  bCommands = false;
+		float	  Commands[3] = { 0.0f, 0.0f, 0.0f };
+	};
+	FRiderSeat RiderSeat;
+	/** The rider's seat the last crossing that commanded the seat found, kept
+	 *  with SeatKeptCommands. */
+	FRiderSeat SeatKeptRider;
+	bool	   bSeatKeptRider = false;
+	/** What GetHandOverStanceTargets gives, for which mode, while Finish hands
+	 *  the robot back (Seat.bRestoreRiderSeat); whether the selector took it
+	 *  (asked for it as the switch was asked for); and whether the last
+	 *  crossing's hand-back so put the rider's seat back (HasRestoredRiderSeat;
+	 *  cleared as a crossing begins). */
+	FName							HandOverSeatMode;
+	TArray<FRammsStanceMotorTarget> HandOverSeatTargets;
+	mutable bool					bHandOverSeatTaken = false;
+	bool							bRiderSeatRestored = false;
+	/** The seat's own controls found describing another seat than Seat (their
+	 *  mode limits, which the restore keeps to, are in their geometry): said
+	 *  once (ResolveSeat). */
+	bool bSeatControlsMismatchSaid = false;
+
+	/** The rider's seat as the motors are commanded now, into RiderSeat. */
+	void ReadRiderSeat();
+	/** Whether the seat is still being walked to the height the crossing
+	 *  holds it at (Seat.bHoldRiderHeight; CommandSeat: SeatState.bHeightWalk),
+	 *  or will be once taken over -- commanded at another height now: the
+	 *  executor holds the level-in (and so every lift) and the seat's fore/aft
+	 *  until it is there (FExecMeasure::bSeatToHeight). */
+	bool SeatHeightWalking() const;
+	/** Seat.bHoldRiderHeight: SeatState's height and reach the rider's, within
+	 *  the heights where the mechanism shifts MinRiderHeightReachCm or more,
+	 *  the crossing's own as the fallback. RangeA / RangeB: the motors'. */
+	void ChooseRiderHeight(FVector2D RangeA, FVector2D RangeB);
+	/** The seat's motor targets that put the rider's seat (RiderSeat) back in
+	 *  ModeId: its pivot no further forward than the seat's limit there, the
+	 *  platform at the rider's pitch against the chassis; where that pivot is
+	 *  (OutPivot). False without Seat.bRestoreRiderSeat or a rider's seat, or
+	 *  where the mechanism cannot be put there within its motors' ranges. */
+	bool RiderSeatTargets(FName ModeId, TArray<FRammsStanceMotorTarget>& OutTargets, FVector2D* OutPivot = nullptr) const;
+	/** A plan's seat height as the input it is to run on has it: one that fell
+	 *  back (FCurbSchedule::bSeatFallback) holds the crossing's own height. */
+	void SeatHeightIntoInput(const RammsCurb::FCurbSchedule& Plan, RammsCurb::FPlannerInput& Input) const;
+	/** The seat height of the plan taken into SeatState and the model (and,
+	 *  bForRun, the run's stats -- not a look at a crossing's: CheckFeasibility,
+	 *  StartReplan): a plan that fell back holds the crossing's own height, the
+	 *  seat taken there as the crossing takes it. */
+	void AdoptSeatHeight(const RammsCurb::FCurbSchedule& Plan, bool bForRun = true);
+	/** What the status says of the seat's height: that the crossing lowered (or
+	 *  raised) it from the rider's, and why; empty otherwise. */
+	FString SeatHeightWords() const;
 
 	/** The rider's setting kept from one crossing to the next (not SeatState's,
 	 *  which ResolveSeat begins afresh each crossing): the PitchOwn last held,
@@ -1750,8 +1842,11 @@ private:
 	void MeasuredSeat(RammsCurb::FMeasuredSeat& Out) const;
 	/** Hold the seat's pivot at fore/aft X (cm, chassis frame) at its
 	 *  crossing height, the platform pitched against the base's (filtered)
-	 *  pitch to keep the rider level; nothing on a robot without a seat. */
-	void CommandSeat(double X);
+	 *  pitch to keep the rider level; nothing on a robot without a seat. Taken
+	 *  over at another height (the rider's, where the crossing holds its own),
+	 *  the pivot is walked to that one at Seat.ShiftSpeedCmS, DeltaTime (s) a
+	 *  call. */
+	void CommandSeat(double X, float DeltaTime = 0.0f);
 	/** The rider levelled with the base (ramms.Curb.SeatLevelsRider): once
 	 *  the level-in has begun, the pitch the tilt holds (SeatState.PitchRef)
 	 *  is turned from the one the crossing found -- on a sloping start, the

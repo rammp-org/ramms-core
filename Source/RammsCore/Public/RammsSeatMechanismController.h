@@ -78,7 +78,11 @@ struct RAMMSCORE_API FRammsSeatModeLimit
  * URammsCurbNegotiationController is crossing, it drives the seat and this
  * component refuses commands; afterwards it carries on from wherever the
  * crossing (or a drive-mode stance, or anyone else) left the seat, read from
- * the motors' last commands rather than their sagging joints. Anyone else
+ * the motors' last commands rather than their sagging joints -- and a hold
+ * the crossing interrupted goes on by itself, its goals as they were, once
+ * the crossing's hand-back has put the rider's own seat back
+ * (FRammsCurbSeat::bRestoreRiderSeat; HasRestoredRiderSeat) and with it the
+ * 5-bar where the hold left it, its stance change done. Anyone else
  * commanding the 5-bar ends the hold until the next command here.
  *
  * Control surface (group "Seat"): "seat.height" / "seat.fore_aft" (cm, the
@@ -346,6 +350,10 @@ private:
 
 	/** Holding the seat: walking it to its goals and setting the tilt. */
 	bool bHolding = false;
+	/** A hold a curb crossing took the seat from: it goes on, its goals as they were, once the crossing's hand-back has
+	 *  put the rider's seat back (URammsCurbNegotiationController::HasRestoredRiderSeat) with the 5-bar where the hold
+	 *  left it (HeldAngles), its stance change done. Cleared by a new hold, a stop, standing down. */
+	bool bHoldInterrupted = false;
 	/** The 5-bar angles last commanded here (A, B). */
 	FVector2D HeldAngles = FVector2D::ZeroVector;
 	/** Where the pivot has been walked to, and where it is going. */

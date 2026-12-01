@@ -158,6 +158,15 @@ namespace RammsCurb
 		 *  game thread for a crossing begun on the move). */
 		void SetPlan(float PlannedMinSpeed, float PlannedMaxTiltDeg, float PlannedCrossingSeconds, TOptional<float> PlannedMinMarginCm);
 
+		/** The seat's height the crossing holds, the rider's as it found it, and whether the rider's did not fit
+		 *  (FRammsCurbRunStats::SeatHeightCm, RiderSeatHeightCm, bSeatLowered). */
+		void SetSeat(float HeightCm, float RiderHeightCm, bool bLowered)
+		{
+			Stats.SeatHeightCm = HeightCm;
+			Stats.RiderSeatHeightCm = RiderHeightCm;
+			Stats.bSeatLowered = bLowered;
+		}
+
 		/** The gait stopped, held or re-planned on purpose. */
 		void AddPlannedStop();
 		void AddHold();

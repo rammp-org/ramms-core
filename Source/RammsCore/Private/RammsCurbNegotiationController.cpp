@@ -39,6 +39,7 @@
 #include "RammsActuationBackend.h"
 #include "RammsRobotBaseComponent.h"
 #include "RammsRobotControlSurfaceComponent.h"
+#include "RammsSeatMechanismController.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogRammsCurb, Log, All);
 
@@ -358,6 +359,29 @@ namespace
 	 *  base turned faster than the rate the ramp was sized for). */
 	constexpr double HandBackRampSpare = 1.35;
 
+	/** A rider's seat height within this (cm) of the crossing's own is the crossing's own
+	 *  (FRammsCurbSeat::bHoldRiderHeight), and the heights tried below the rider's for one the mechanism shifts at
+	 *  are this far apart. */
+	constexpr double RiderHeightSameCm = 0.5;
+	/** The rider's seat put back no further forward than a mode's limit: forward of it by more than this (cm). The
+	 *  seat's controls put it at the limit exactly, which its commands read back a hair either side of. */
+	constexpr double RiderSeatLimitSlackCm = 0.05;
+	/** A seat whose pivot stands further than this (cm) from where its motors are commanded does not hold the rider's
+	 *  place (a loaded 5-bar at the top of its reach, its motors at their torque): the crossing is not held at that
+	 *  height, planned as if the seat were there. */
+	constexpr double RiderSeatHoldsCm = 3.0;
+
+	/** The seat's 5-bar where its motors are commanded now (each from its command where it has one, else from its
+	 *  joint): the pose a crossing takes the seat over from (CommandSeat). */
+	RammsCurb::FSeatPose CommandedSeatPose(const URammsRobotBaseComponent& Base, const FRammsCurbSeat& Seat)
+	{
+		const auto Commanded = [&Base](FName Motor) {
+			float Value = 0.0f;
+			return static_cast<double>(Base.GetMotorCommand(Motor, Value) ? Value : Base.GetMotorValue(Motor));
+		};
+		return RammsCurb::SeatForward(Seat, FVector2D(Commanded(Seat.Linkage.ProximalMotorA), Commanded(Seat.Linkage.ProximalMotorB)));
+	}
+
 	/** Looks again on the approach in a row that find a surface further off
 	 *  than TerrainMismatchCm before the terrain is not as detected. */
 	constexpr int32 LookMismatchLooks = 3;
@@ -567,6 +591,12 @@ bool URammsCurbNegotiationController::IsNegotiating() const
 {
 	return Phase != ERammsCurbPhase::Idle && Phase != ERammsCurbPhase::Done
 		&& Phase != ERammsCurbPhase::Aborted && Phase != ERammsCurbPhase::Faulted;
+}
+
+bool URammsCurbNegotiationController::HasRestoredRiderSeat() const
+{
+	// (Braking to rest after a fault, StepStopping still commands the seat: no hand-back has happened.)
+	return bRiderSeatRestored && !IsNegotiating() && !bStopping;
 }
 
 ERammsCurbAxle URammsCurbNegotiationController::GetPhaseAxle() const
@@ -980,6 +1010,40 @@ bool URammsCurbNegotiationController::ResolveSeat(FString& OutReason)
 		OutReason = FString::Printf(TEXT("the seat cannot hold its pivot at %.1f cm (HeightCm) over its zero pose"), SeatState.HeightCm);
 		return false;
 	}
+	SeatState.CrossingHeightCm = SeatState.HeightCm;
+	SeatState.CrossingXRange = SeatState.XRange;
+	// The rider's seat is put back within the seat's own controls' mode limits (RiderSeatTargets), which they author
+	// against their own description of the seat: one that puts the pivot or the platform elsewhere than this one does,
+	// where the seat stands, is said (once).
+	if (Seat.bRestoreRiderSeat && !bSeatControlsMismatchSaid)
+	{
+		const URammsSeatMechanismController* SeatControls = GetOwner() ? GetOwner()->FindComponentByClass<URammsSeatMechanismController>() : nullptr;
+		bool								 bTheirs = false, bTheirTilt = false;
+		const FVector2D						 Theirs = SeatControls ? SeatControls->GetPivot(bTheirs) : FVector2D::ZeroVector;
+		const float							 TheirTilt = SeatControls ? SeatControls->GetTiltDeg(bTheirTilt) : 0.0f;
+		const RammsCurb::FSeatPose			 Ours =
+			RammsCurb::SeatForward(Seat, FVector2D(Base->GetMotorValue(Seat.Linkage.ProximalMotorA), Base->GetMotorValue(Seat.Linkage.ProximalMotorB)));
+		const double OurTilt = Ours.bValid ? FMath::RadiansToDegrees(RammsCurb::SeatPlatformPitch(Seat, Ours.LinkAngle, SeatState.LinkAngle0,
+												 Seat.TiltMotor.IsNone() ? 0.0 : static_cast<double>(Base->GetMotorValue(Seat.TiltMotor))))
+										   : 0.0;
+		if (SeatControls && SeatControls->ModeLimits.Num() > 0 && bTheirs && Ours.bValid
+			&& ((Theirs - Ours.Pivot).Size() > 0.01 || (bTheirTilt && FMath::Abs(static_cast<double>(TheirTilt) - OurTilt) > 0.01)))
+		{
+			bSeatControlsMismatchSaid = true;
+			UE_LOG(LogRammsCurb, Warning,
+				TEXT("[Curb] '%s': the seat's own controls describe another seat than Seat: where it stands they put its pivot at (%+.2f, %.2f) cm, "
+					 "tilted %+.2f deg, the crossing at (%+.2f, %.2f) cm, %+.2f deg. The rider's seat is put back no further forward than their mode "
+					 "limits (ModeLimits), read against the crossing's description"),
+				*GetNameSafe(GetOwner()), Theirs.X, Theirs.Y, TheirTilt, Ours.Pivot.X, Ours.Pivot.Y, OurTilt);
+		}
+	}
+	// The rider's own seat, for the height the crossing holds (bHoldRiderHeight) and the one it hands back
+	// (bRestoreRiderSeat).
+	ReadRiderSeat();
+	if (Seat.bHoldRiderHeight)
+	{
+		ChooseRiderHeight(RangeOf(Seat.Linkage.ProximalMotorA), RangeOf(Seat.Linkage.ProximalMotorB));
+	}
 	RammsCurb::FModelSeat& S = Model->Seat;
 	RammsCurb::ModelSeatLumps(Seat, Zero.Pivot, S);
 	S.HeightCm = SeatState.HeightCm;
@@ -998,6 +1062,272 @@ bool URammsCurbNegotiationController::ResolveSeat(FString& OutReason)
 	}
 	SeatState.bResolved = true;
 	return true;
+}
+
+void URammsCurbNegotiationController::ReadRiderSeat()
+{
+	RiderSeat = FRiderSeat();
+	const URammsRobotBaseComponent* Base = EnsureBase();
+	if (!Base || !Seat.IsSet())
+	{
+		return;
+	}
+	// From the motors' commands where they have them (a loaded servo sits short of its command), as the take-over
+	// reads the rider's pitch (CommandSeat).
+	bool	   bAll = true;
+	const auto Commanded = [Base, &bAll](FName Motor) {
+		float Value = 0.0f;
+		if (Base->GetMotorCommand(Motor, Value))
+		{
+			return Value;
+		}
+		bAll = false;
+		return Base->GetMotorValue(Motor);
+	};
+	const bool bTilts = !Seat.TiltMotor.IsNone();
+	float	   Now[3] = { Commanded(Seat.Linkage.ProximalMotorA), Commanded(Seat.Linkage.ProximalMotorB), bTilts ? Commanded(Seat.TiltMotor) : 0.0f };
+	// A level assist's seat trim folded into the tilt's command by a crossing before this one, there still: not the
+	// rider's own setting.
+	if (const URammsLevelAssistComponent* const LevelAssist = LevelAssistOf(*this); LevelAssist && bTilts)
+	{
+		Now[2] = static_cast<float>(RammsCurb::SeatTiltLessTrim(Seat, Now[2], FMath::DegreesToRadians(static_cast<double>(LevelAssist->GetFoldedSeatTrimDeg()))));
+	}
+	// Commanded as the last crossing left it, nobody having set the seat since: the rider's seat is the one that
+	// crossing found (RammsCurb::SeatOwnPitchAtTakeOver, for the pitch).
+	if (bSeatKeptRider && bSeatKept && bAll && bTilts)
+	{
+		bool bSame = true;
+		for (int32 i = 0; i < 3; ++i)
+		{
+			bSame = bSame && FMath::IsNearlyEqual(SeatKeptCommands[i], Now[i], 1e-5f);
+		}
+		if (bSame)
+		{
+			RiderSeat = SeatKeptRider;
+			RiderSeat.bCommands = false;
+			return;
+		}
+	}
+	const RammsCurb::FSeatPose Pose = RammsCurb::SeatForward(Seat, FVector2D(Now[0], Now[1]));
+	if (!Pose.bValid)
+	{
+		return;
+	}
+	RiderSeat.bValid = true;
+	RiderSeat.Pivot = Pose.Pivot;
+	RiderSeat.PitchRad = RammsCurb::SeatPlatformPitch(Seat, Pose.LinkAngle, SeatState.LinkAngle0, Now[2]);
+	RiderSeat.bCommands = bAll;
+	FMemory::Memcpy(RiderSeat.Commands, Now, sizeof(Now));
+}
+
+void URammsCurbNegotiationController::ChooseRiderHeight(FVector2D RangeA, FVector2D RangeB)
+{
+	const double Crossing = SeatState.CrossingHeightCm;
+	if (!RiderSeat.bValid)
+	{
+		SeatState.HeightNote = FString::Printf(TEXT("the rider's seat height could not be read: held at the crossing's %.1f cm"), Crossing);
+		return;
+	}
+	const double Rider = RiderSeat.Pivot.Y;
+	if (FMath::Abs(Rider - Crossing) <= RiderHeightSameCm)
+	{
+		return; // the crossing's own
+	}
+	// Where the seat stands against where its motors are commanded now: one that does not hold its place under its load
+	// is not planned as if it held the rider's. (Commanded now, not the rider's seat: a seat still commanded as the last
+	// crossing left it -- moved fore/aft, then faulted or stopped, no hand-back -- has the rider's seat that crossing
+	// found, not where it is now.)
+	if (const URammsRobotBaseComponent* Base = EnsureBase())
+	{
+		const RammsCurb::FSeatPose Stands = RammsCurb::SeatForward(Seat,
+			FVector2D(Base->GetMotorValue(Seat.Linkage.ProximalMotorA), Base->GetMotorValue(Seat.Linkage.ProximalMotorB)));
+		const RammsCurb::FSeatPose Commanded = CommandedSeatPose(*Base, Seat);
+		const double			   Off = Stands.bValid && Commanded.bValid ? (Stands.Pivot - Commanded.Pivot).Size() : 0.0;
+		if (Off > RiderSeatHoldsCm)
+		{
+			SeatState.HeightNote = FString::Printf(TEXT("the seat stands %.1f cm from where it is commanded (it does not hold the rider's place under its load): held at the crossing's %.1f cm"),
+				Off, Crossing);
+			return;
+		}
+	}
+	// From the rider's height toward the crossing's: the first the mechanism shifts at by MinRiderHeightReachCm (near
+	// the top or the bottom of its reach the band it shifts over narrows to nothing).
+	const double Toward = Crossing > Rider ? 1.0 : -1.0;
+	const double Needed = FMath::Max(0.0, static_cast<double>(Seat.MinRiderHeightReachCm));
+	for (double Z = Rider; (Crossing - Z) * Toward > RiderHeightSameCm; Z += Toward * RiderHeightSameCm)
+	{
+		// At the rider's own height the reach is scanned from the rider's own place (its motors' angles): their fore/aft
+		// is in it, on the scan's grid through it, whether or not the zero pose's fore/aft is reached at that height -- a
+		// crossing that finishes at the rider's fore/aft then leaves the hand-back nothing to move. Below it, from the zero
+		// pose's.
+		bool			bReaches = false;
+		const FVector2D Hint = Z == Rider ? FVector2D(RiderSeat.Commands[0], RiderSeat.Commands[1]) : FVector2D::ZeroVector;
+		const FVector2D Reach = RammsCurb::SeatReachX(Seat, Z, Hint, RangeA, RangeB, bReaches);
+		if (bReaches && Reach.Y - Reach.X >= Needed - 1e-9)
+		{
+			SeatState.HeightCm = Z;
+			SeatState.XRange = Reach;
+			SeatState.bFallback = true;
+			if (Z != Rider)
+			{
+				SeatState.HeightNote = FString::Printf(TEXT("the rider's %.1f cm is past where the seat shifts %.0f cm for a crossing: held at %.1f cm"), Rider, Needed, Z);
+			}
+			return;
+		}
+	}
+	SeatState.HeightNote = FString::Printf(TEXT("the rider's %.1f cm is past where the seat shifts %.0f cm for a crossing: held at the crossing's %.1f cm"), Rider, Needed, Crossing);
+}
+
+bool URammsCurbNegotiationController::RiderSeatTargets(FName ModeId, TArray<FRammsStanceMotorTarget>& OutTargets, FVector2D* OutPivot) const
+{
+	OutTargets.Reset();
+	const URammsRobotBaseComponent* Base = SeatState.bResolved ? EnsureBase() : nullptr;
+	if (!Seat.bRestoreRiderSeat || !RiderSeat.bValid || !Base || ModeId.IsNone())
+	{
+		return false;
+	}
+	FVector2D Pivot = RiderSeat.Pivot;
+	// The rider's own pitch against the chassis: as the crossing took the seat where it has (its take-over reads it
+	// with a level assist's trim taken off), else as found.
+	const double Pitch = SeatState.bCmd ? SeatState.PitchOwn : RiderSeat.PitchRad;
+	// No further forward than the seat's limit in that mode.
+	bool bClamped = false;
+	if (const URammsSeatMechanismController* SeatControls = GetOwner() ? GetOwner()->FindComponentByClass<URammsSeatMechanismController>() : nullptr)
+	{
+		const FRammsSeatModeLimit* Limit = SeatControls->ModeLimits.FindByPredicate([ModeId](const FRammsSeatModeLimit& L) { return L.ModeId == ModeId; });
+		if (Limit && Pivot.X > static_cast<double>(Limit->MaxForeAftCm) + RiderSeatLimitSlackCm)
+		{
+			Pivot.X = Limit->MaxForeAftCm;
+			bClamped = true;
+		}
+	}
+	const bool	bTilts = !Seat.TiltMotor.IsNone();
+	const FName Motors[3] = { Seat.Linkage.ProximalMotorA, Seat.Linkage.ProximalMotorB, Seat.TiltMotor };
+	const auto	WithinRanges = [Base, &Motors, bTilts](const float(&Angles)[3]) {
+		 for (int32 i = 0; i < (bTilts ? 3 : 2); ++i)
+		 {
+			 FRammsMotorSpec Spec;
+			 if (Base->GetMotorSpec(Motors[i], Spec) && Spec.ControlRange.X < Spec.ControlRange.Y
+				 && (Angles[i] < Spec.ControlRange.X - 1e-4f || Angles[i] > Spec.ControlRange.Y + 1e-4f))
+			 {
+				 return false;
+			 }
+		 }
+		 return true;
+	};
+	float Angles[3] = { 0.0f, 0.0f, 0.0f };
+	if (!bClamped && RiderSeat.bCommands && FMath::Abs(Pitch - RiderSeat.PitchRad) <= 1e-6)
+	{
+		// The commands as the rider had them, to the bit.
+		FMemory::Memcpy(Angles, RiderSeat.Commands, sizeof(Angles));
+		if (!WithinRanges(Angles))
+		{
+			return false;
+		}
+	}
+	else
+	{
+		// At the rider's height where the mechanism reaches it there (the rider's fore/aft, or the mode's limit), else
+		// the nearest height toward the crossing's own that it does: a seat raised as far as it goes forward of the
+		// limit comes back to the limit as high as it goes there.
+		const FVector2D Hint = RiderSeat.bCommands ? FVector2D(RiderSeat.Commands[0], RiderSeat.Commands[1]) : SeatState.CmdAngles;
+		const double	Toward = SeatState.CrossingHeightCm >= Pivot.Y ? 1.0 : -1.0;
+		const double	Span = FMath::Abs(SeatState.CrossingHeightCm - Pivot.Y);
+		bool			bSolved = false;
+		for (double Moved = 0.0; Moved <= Span + 1e-9 && !bSolved; Moved += RiderHeightSameCm)
+		{
+			const FVector2D		 At(Pivot.X, Pivot.Y + Toward * Moved);
+			FVector2D			 Solved;
+			RammsCurb::FSeatPose Pose;
+			if (!RammsCurb::SeatSolve(Seat, At, Hint, Solved, &Pose))
+			{
+				continue;
+			}
+			Angles[0] = static_cast<float>(Solved.X);
+			Angles[1] = static_cast<float>(Solved.Y);
+			Angles[2] = bTilts ? static_cast<float>(RammsCurb::SeatTiltFor(Seat, Pose.LinkAngle, SeatState.LinkAngle0, Pitch)) : 0.0f;
+			bSolved = WithinRanges(Angles);
+			if (bSolved)
+			{
+				Pivot = At;
+			}
+		}
+		if (!bSolved)
+		{
+			return false;
+		}
+	}
+	for (int32 i = 0; i < (bTilts ? 3 : 2); ++i)
+	{
+		FRammsStanceMotorTarget& Target = OutTargets.AddDefaulted_GetRef();
+		Target.MotorId = Motors[i];
+		Target.Target = Angles[i];
+	}
+	if (OutPivot)
+	{
+		*OutPivot = Pivot;
+	}
+	return true;
+}
+
+void URammsCurbNegotiationController::SeatHeightIntoInput(const RammsCurb::FCurbSchedule& Plan, RammsCurb::FPlannerInput& Input) const
+{
+	if (Plan.bSeatFallback && Input.SeatFallback.bSet)
+	{
+		Input.Model.Seat.HeightCm = Input.SeatFallback.HeightCm;
+		Input.Model.Seat.XRange = Input.SeatFallback.XRange;
+	}
+	// Planned at the height it holds from here: a re-plan of it holds it too.
+	Input.SeatFallback = RammsCurb::FPlannerInput::FSeatFallback();
+}
+
+void URammsCurbNegotiationController::AdoptSeatHeight(const RammsCurb::FCurbSchedule& Plan, bool bForRun)
+{
+	if (!SeatState.bResolved || !Model)
+	{
+		return;
+	}
+	if (Plan.bSeatFallback && SeatState.bFallback)
+	{
+		const double Was = SeatState.HeightCm;
+		SeatState.HeightCm = SeatState.CrossingHeightCm;
+		SeatState.XRange = SeatState.CrossingXRange;
+		SeatState.bLowered = true;
+		// (The height the plan fell back from: the rider's own, or the nearest to it where the seat shifts enough.)
+		SeatState.HeightNote = Plan.SeatFallbackWhy
+			+ (RiderSeat.bValid && FMath::Abs(Was - RiderSeat.Pivot.Y) <= 1e-6
+					? FString(TEXT(", the rider's"))
+					: FString::Printf(TEXT(", the nearest to the rider's %.1f cm where the seat shifts %.0f cm"), RiderSeat.Pivot.Y,
+						  FMath::Max(0.0, static_cast<double>(Seat.MinRiderHeightReachCm))));
+		Model->Seat.HeightCm = SeatState.HeightCm;
+		Model->Seat.XRange = SeatState.XRange;
+		const FString Line = FString::Printf(TEXT("t=%5.2fs the seat to be %s from %.1f to the crossing's %.1f cm for this curb: %s"), Elapsed,
+			Was > SeatState.HeightCm ? TEXT("lowered") : TEXT("raised"), Was, SeatState.HeightCm, *SeatState.HeightNote);
+		StepLog.Add(Line);
+		UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': %s"), *GetNameSafe(GetOwner()), *Line);
+	}
+	// Planned at the height it holds from here: re-plans hold it too.
+	SeatState.bFallback = false;
+	// (A look at a crossing -- CheckFeasibility, StartReplan -- leaves the last run's figures as they are.)
+	if (Telemetry && bForRun)
+	{
+		const bool bRider = Seat.bHoldRiderHeight && RiderSeat.bValid;
+		Telemetry->Stats.SetSeat(static_cast<float>(SeatState.HeightCm), bRider ? static_cast<float>(RiderSeat.Pivot.Y) : 0.0f,
+			bRider && FMath::Abs(RiderSeat.Pivot.Y - SeatState.HeightCm) > RiderHeightSameCm);
+	}
+}
+
+FString URammsCurbNegotiationController::SeatHeightWords() const
+{
+	// Held at another height than the rider's: the rider's did not fit (a plan fell back), or the seat does not hold it,
+	// or the mechanism does not shift enough there.
+	if (!SeatState.bResolved || !Seat.bHoldRiderHeight || !RiderSeat.bValid || SeatState.HeightNote.IsEmpty()
+		|| FMath::Abs(RiderSeat.Pivot.Y - SeatState.HeightCm) <= RiderHeightSameCm)
+	{
+		return FString();
+	}
+	return FString::Printf(TEXT("seat %s to %.0f cm for this curb: %s"), RiderSeat.Pivot.Y > SeatState.HeightCm ? TEXT("lowered") : TEXT("raised"), SeatState.HeightCm,
+		*SeatState.HeightNote);
 }
 
 void URammsCurbNegotiationController::MeasuredSeat(RammsCurb::FMeasuredSeat& Out) const
@@ -1020,7 +1350,7 @@ void URammsCurbNegotiationController::MeasuredSeat(RammsCurb::FMeasuredSeat& Out
 		Seat.TiltMotor.IsNone() ? 0.0 : static_cast<double>(Base->GetMotorValue(Seat.TiltMotor)));
 }
 
-void URammsCurbNegotiationController::CommandSeat(double X)
+void URammsCurbNegotiationController::CommandSeat(double X, float DeltaTime)
 {
 	URammsRobotBaseComponent* Base = SeatState.bResolved ? EnsureBase() : nullptr;
 	if (!Base || !FMath::IsFinite(X))
@@ -1048,8 +1378,7 @@ void URammsCurbNegotiationController::CommandSeat(double X)
 			float Value = 0.0f;
 			return static_cast<double>(Base->GetMotorCommand(Motor, Value) ? Value : Base->GetMotorValue(Motor));
 		};
-		const RammsCurb::FSeatPose Start = RammsCurb::SeatForward(Seat,
-			FVector2D(Commanded(Seat.Linkage.ProximalMotorA), Commanded(Seat.Linkage.ProximalMotorB)));
+		const RammsCurb::FSeatPose Start = CommandedSeatPose(*Base, Seat);
 		// (Against the base: the rider's own setting, which they are brought to
 		// as the base levels in -- StepSeatPitchRef. Where the seat still stands
 		// commanded as the last crossing left it, its tilt making up for the
@@ -1071,8 +1400,21 @@ void URammsCurbNegotiationController::CommandSeat(double X)
 		Now[2] = static_cast<float>(RammsCurb::SeatTiltLessTrim(Seat, Now[2], FoldedTrim));
 		SeatState.PitchOwn = RammsCurb::SeatOwnPitchAtTakeOver(bTilts && bRead && bSeatKept, SeatKeptPitchOwn, SeatKeptCommands, Now, Found - FoldedTrim);
 		SeatState.PitchRef = bTilts ? Found + SeatPitchRad : 0.0;
+		// Taken over at another height than the one the crossing holds (Seat.bHoldRiderHeight: the rider's, or the one
+		// this crossing chose instead): walked there, not stepped. Without the switch the first command is at the
+		// crossing's height at once, as it always was.
+		SeatState.bHeightWalk = Seat.bHoldRiderHeight && Start.bValid && FMath::Abs(Start.Pivot.Y - SeatState.HeightCm) > RiderHeightSameCm;
+		SeatState.CmdHeightCm = SeatState.bHeightWalk ? Start.Pivot.Y : SeatState.HeightCm;
 	}
-	const FVector2D		 Target(FMath::Clamp(X, SeatState.XRange.X, SeatState.XRange.Y), SeatState.HeightCm);
+	else if (SeatState.bHeightWalk)
+	{
+		const double Rate = static_cast<double>(Seat.ShiftSpeedCmS);
+		const double Togo = SeatState.HeightCm - SeatState.CmdHeightCm;
+		const double Step = Rate > 0.0 ? Rate * FMath::Max(0.0, static_cast<double>(DeltaTime)) : FMath::Abs(Togo);
+		SeatState.CmdHeightCm += FMath::Clamp(Togo, -Step, Step);
+		SeatState.bHeightWalk = FMath::Abs(SeatState.HeightCm - SeatState.CmdHeightCm) > 1e-9;
+	}
+	const FVector2D		 Target(FMath::Clamp(X, SeatState.XRange.X, SeatState.XRange.Y), SeatState.bHeightWalk ? SeatState.CmdHeightCm : SeatState.HeightCm);
 	FVector2D			 Angles;
 	RammsCurb::FSeatPose Pose;
 	if (RammsCurb::SeatSolve(Seat, Target, SeatState.CmdAngles, Angles, &Pose))
@@ -1099,7 +1441,27 @@ void URammsCurbNegotiationController::CommandSeat(double X)
 		bSeatKept = Base->GetMotorCommand(Seat.Linkage.ProximalMotorA, SeatKeptCommands[0])
 			&& Base->GetMotorCommand(Seat.Linkage.ProximalMotorB, SeatKeptCommands[1]) && Base->GetMotorCommand(Seat.TiltMotor, SeatKeptCommands[2]);
 		SeatKeptPitchOwn = SeatState.PitchOwn;
+		// ...and the rider's seat it took over, for a crossing that finds the seat as this one leaves it.
+		SeatKeptRider = RiderSeat;
+		SeatKeptRider.PitchRad = SeatState.PitchOwn;
+		bSeatKeptRider = RiderSeat.bValid;
 	}
+}
+
+bool URammsCurbNegotiationController::SeatHeightWalking() const
+{
+	const URammsRobotBaseComponent* Base = SeatState.bResolved && Seat.bHoldRiderHeight ? EnsureBase() : nullptr;
+	if (!Base)
+	{
+		return false;
+	}
+	if (SeatState.bCmd)
+	{
+		return SeatState.bHeightWalk;
+	}
+	// Not taken over yet: walked from where its motors are commanded once it is, as CommandSeat finds it.
+	const RammsCurb::FSeatPose Start = CommandedSeatPose(*Base, Seat);
+	return Start.bValid && FMath::Abs(Start.Pivot.Y - SeatState.HeightCm) > RiderHeightSameCm;
 }
 
 void URammsCurbNegotiationController::StepSeatPitchRef(float DeltaTime)
@@ -2098,6 +2460,8 @@ bool URammsCurbNegotiationController::PlanPerWheel(const FRammsCurbProfile& Prof
 		UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': %s"), *GetNameSafe(GetOwner()), *DumpNote);
 	}
 	*Schedule = RammsCurb::PlanCrossing(In);
+	// (A look at a crossing, CheckFeasibility: not a run's.)
+	AdoptSeatHeight(*Schedule, /*bForRun=*/false);
 	AdoptSchedule();
 	OutReason = Schedule->Summary;
 	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': %s"), *GetNameSafe(GetOwner()), *OutReason);
@@ -2143,6 +2507,8 @@ void URammsCurbNegotiationController::PollReplan()
 		return;
 	}
 	*Schedule = MoveTemp(Done);
+	// (The seat at the height that plan holds, as for a crossing's plan; a look, not a run.)
+	AdoptSeatHeight(*Schedule, /*bForRun=*/false);
 	AdoptSchedule();
 	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': re-planned off the game thread in %.0f ms (the launch held the tick %.2f ms): %s"),
 		*GetNameSafe(GetOwner()), 1000.0 * ReplanTask->PendingSeconds(), 1000.0 * ReplanTask->LaunchSeconds(), *Schedule->Summary);
@@ -2356,6 +2722,10 @@ bool URammsCurbNegotiationController::PreparePerWheel(const FRammsCurbProfile& P
 	// A crossing (or a look at one) planned afresh: the rider's preferences as
 	// they are now (its re-plans keep these).
 	CrossingPreferences = Preferences;
+	if (!SeatState.HeightNote.IsEmpty())
+	{
+		MeasureNotes.Add(TEXT("seat: ") + SeatState.HeightNote);
+	}
 	FillPlannerInput(In);
 	return true;
 }
@@ -2367,6 +2737,13 @@ void URammsCurbNegotiationController::FillPlannerInput(RammsCurb::FPlannerInput&
 	EnsureFiveBarGrids();
 	In = RammsCurb::FPlannerInput();
 	In.Model = *Model;
+	// The seat held at the rider's height: the crossing's own to fall back to, until a plan has (AdoptSeatHeight).
+	if (SeatState.bResolved && SeatState.bFallback)
+	{
+		In.SeatFallback.bSet = true;
+		In.SeatFallback.HeightCm = SeatState.CrossingHeightCm;
+		In.SeatFallback.XRange = SeatState.CrossingXRange;
+	}
 	In.Terrain = ActiveTerrain;
 	In.Origin = ChassisOriginXY;
 	In.OriginZ = MeasuredOriginZ;
@@ -3879,6 +4256,8 @@ void URammsCurbNegotiationController::StartCrossingCommon(const FRammsCurbProfil
 	// A crossing before this one stopped: nothing of it runs on.
 	bStopping = false;
 	StopElapsed = 0.0;
+	// (Nor the rider's seat it put back: this crossing has the seat now.)
+	bRiderSeatRestored = false;
 	LookMismatches = 0;
 	LookMismatchCm = 0.0;
 	PendingRefitCm = FVector2D::ZeroVector;
@@ -4576,7 +4955,32 @@ void URammsCurbNegotiationController::Finish(ERammsCurbPhase EndPhase, const FSt
 			}
 			{
 				TGuardValue<bool> Own(bOwnHandBack, true); // a refusal at rest hands back and may still be tried again
+				// The rider's own seat put back, in that mode's stance change (Seat.bRestoreRiderSeat;
+				// GetHandOverStanceTargets, read as the selector is asked for the switch).
+				HandOverSeatTargets.Reset();
+				HandOverSeatMode = NAME_None;
+				bHandOverSeatTaken = false;
+				FVector2D RiderPivot;
+				if (RiderSeatTargets(Next, HandOverSeatTargets, &RiderPivot))
+				{
+					HandOverSeatMode = Next;
+					const double  Pitch = SeatState.bCmd ? SeatState.PitchOwn : RiderSeat.PitchRad;
+					const FString SeatLine = FString::Printf(TEXT("t=%5.2fs the seat back where the rider had it: pivot (%+.1f, %.1f) cm, tilt %+.1f deg%s"), Elapsed,
+						RiderPivot.X, RiderPivot.Y, FMath::RadiansToDegrees(Pitch),
+						(RiderPivot - RiderSeat.Pivot).Size() > 1e-3
+							? *FString::Printf(TEXT(" (no further forward than '%s' puts it, as high as it goes there; the rider had it at (%+.1f, %.1f))"), *Next.ToString(),
+								  RiderSeat.Pivot.X, RiderSeat.Pivot.Y)
+							: TEXT(""));
+					StepLog.Add(SeatLine);
+					UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *SeatLine);
+				}
 				HandBackTo(Next);
+				// The rider's seat put back only where the mode handed back to took it (its selector asked for it as the
+				// switch was asked for): the seat's own controls go on with a hold this crossing interrupted after that.
+				bRiderSeatRestored = bHandOverSeatTaken;
+				bHandOverSeatTaken = false;
+				HandOverSeatTargets.Reset();
+				HandOverSeatMode = NAME_None;
 			}
 			// The fallback wheels kept from rolling free until that mode has the
 			// robot (ramms.Curb.HandOverOmniHold).
@@ -4674,7 +5078,7 @@ void URammsCurbNegotiationController::StepStopping(float DeltaTime)
 		Executor->Tick(M, *Level, Cmd);
 		CommandPerWheelLegs(Cmd.LegZ, Cmd.LegX);
 		ApplyLoadCaps(Cmd);
-		CommandSeat(Cmd.SeatX);
+		CommandSeat(Cmd.SeatX, DeltaTime);
 		DriveSpeed = static_cast<float>(Cmd.DriveSpeed);
 		TArray<FString> Lines;
 		Executor->TakeLog(Lines);
@@ -6122,8 +6526,16 @@ bool URammsCurbNegotiationController::BuildFinishStance(RammsCurb::FFinishStance
 		Out.bHasCentreX = true;
 		Out.CentreX = Stance.LinkageTranslationCm;
 	}
-	// The seat's pivot where the stance's 5-bar motor targets put it.
-	if (Seat.IsSet())
+	// The seat's pivot where the rider had it (Seat.bRestoreRiderSeat: where the hand-back takes it, within that mode's
+	// limit), else where the stance's 5-bar motor targets put it.
+	TArray<FRammsStanceMotorTarget> RiderTargets;
+	FVector2D						RiderPivot;
+	if (Seat.IsSet() && RiderSeatTargets(Next, RiderTargets, &RiderPivot))
+	{
+		Out.bHasSeatX = true;
+		Out.SeatX = RiderPivot.X;
+	}
+	else if (Seat.IsSet())
 	{
 		double A = 0.0, B = 0.0;
 		if (TargetOf(Seat.Linkage.ProximalMotorA, A) && TargetOf(Seat.Linkage.ProximalMotorB, B))
@@ -6137,6 +6549,17 @@ bool URammsCurbNegotiationController::BuildFinishStance(RammsCurb::FFinishStance
 		}
 	}
 	Out.bValid = true;
+	return true;
+}
+
+bool URammsCurbNegotiationController::GetHandOverStanceTargets(FName IncomingModeId, TArray<FRammsStanceMotorTarget>& OutTargets) const
+{
+	if (HandOverSeatMode.IsNone() || IncomingModeId != HandOverSeatMode || HandOverSeatTargets.Num() == 0)
+	{
+		return false;
+	}
+	OutTargets = HandOverSeatTargets;
+	bHandOverSeatTaken = true;
 	return true;
 }
 
@@ -6642,6 +7065,7 @@ void URammsCurbNegotiationController::GatherExecMeasure(float DeltaTime, RammsCu
 	Out.bSpeedValid = Telemetry && Telemetry->Motion.IsFull();
 	Out.Legs.SetNum(Legs.Num());
 	MeasuredSeat(Out.Seat);
+	Out.bSeatToHeight = SeatHeightWalking();
 	Out.Probes.Reset();
 	const FVector2D Forward = Out.Forward;
 	for (int32 i = 0; i < Legs.Num() && i < LegState.Num(); ++i)
@@ -6734,6 +7158,9 @@ void URammsCurbNegotiationController::TakeCrossingPlan()
 		return;
 	}
 	*Schedule = MoveTemp(Done);
+	// The seat at the height its plan holds: the input it runs on, the model and the seat's state.
+	SeatHeightIntoInput(*Schedule, *CrossingInput);
+	AdoptSeatHeight(*Schedule);
 	AdoptSchedule();
 	const FString Line = FString::Printf(TEXT("t=%5.2fs planned %s in %.0f ms: %s"), Elapsed, bPlanningAtRest ? TEXT("at rest") : TEXT("on the move"),
 		1000.0 * ReplanTask->PendingSeconds(), *Schedule->Summary);
@@ -6793,6 +7220,8 @@ void URammsCurbNegotiationController::TakePerWheelReplan()
 		return;
 	}
 	FString Why;
+	// (Its seat at the height that plan holds, for the executor to run it on.)
+	SeatHeightIntoInput(Done, *ReplanInput);
 	if (!Executor->Adopt(*ReplanInput, Done, Why))
 	{
 		// The plan in force stays, and so do the terrain and the line it runs
@@ -6827,6 +7256,7 @@ void URammsCurbNegotiationController::TakePerWheelReplan()
 	PendingRefitCm = FVector2D::ZeroVector;
 	bPendingHeading = false;
 	*Schedule = MoveTemp(Done);
+	AdoptSeatHeight(*Schedule);
 	AdoptSchedule();
 	*CrossingInput = *ReplanInput;
 	PlannedTerrain = ReplanTerrain;
@@ -7171,7 +7601,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	Executor->Tick(M, *Level, Cmd);
 	CommandPerWheelLegs(Cmd.LegZ, Cmd.LegX);
 	ApplyLoadCaps(Cmd);
-	CommandSeat(Cmd.SeatX);
+	CommandSeat(Cmd.SeatX, DeltaTime);
 	// A re-plan a runtime trigger asks for before any wheel has begun to cross:
 	// the surfaces re-fitted by what the traces found, the heading held the
 	// chassis' own where it turned from the plan's -- undone if the re-plan
@@ -8979,7 +9409,8 @@ FString URammsCurbNegotiationController::GetStatusLine(ERammsControlTextSeverity
 			return HoldSeconds >= 1.0 ? FString::Printf(TEXT("Waiting (%.0f of %.0f s): %s"), HoldSeconds, RammsCurb::HoldTimeoutSeconds, *For)
 									  : TEXT("Waiting: ") + For;
 		}
-		return FString::Printf(TEXT("Crossing %s: %s"), *Crossing, *Status);
+		const FString SeatWords = SeatHeightWords();
+		return FString::Printf(TEXT("Crossing %s: %s"), *Crossing, *Status) + (SeatWords.IsEmpty() ? FString() : TEXT("; ") + SeatWords);
 	}
 	if (bRetryPending)
 	{
@@ -9005,7 +9436,10 @@ FString URammsCurbNegotiationController::GetStatusLine(ERammsControlTextSeverity
 	switch (Phase)
 	{
 		case ERammsCurbPhase::Done:
-			return TEXT("Done: ") + Status;
+		{
+			const FString SeatWords = SeatHeightWords();
+			return TEXT("Done: ") + Status + (SeatWords.IsEmpty() ? FString() : TEXT("; ") + SeatWords);
+		}
 		case ERammsCurbPhase::Aborted:
 			OutSeverity = ESeverity::Attention;
 			return (bStopping ? TEXT("Stopping: ") : TEXT("Stopped: ")) + Status + TEXT(".") + Again;

@@ -8,6 +8,7 @@
 #include "GameFramework/Actor.h"
 #include "RammsCurbNegotiationController.h"
 #include "RammsDriveMode.h"
+#include "RammsDriveModeSelector.h"
 #include "RammsRobotBaseComponent.h"
 
 namespace
@@ -319,6 +320,7 @@ bool URammsSeatMechanismController::TakeOver()
 	// Kept as the floats the base stores, so OwnsSeat compares like with like.
 	HeldAngles = FVector2D(static_cast<float>(Angles.X), static_cast<float>(Angles.Y));
 	PivotNow = PivotGoal = Pivot;
+	bHoldInterrupted = false;
 	TiltNowRad = TiltGoalRad = FMath::Clamp(Pitch, -Max, Max);
 	bLinkFiltered = false;
 	bHolding = true;
@@ -440,10 +442,34 @@ void URammsSeatMechanismController::TickComponent(float DeltaTime, ELevelTick Ti
 	if (IsBusy())
 	{
 		// A crossing has the seat: the stick's deflection is dropped, not
-		// saved up for when it hands the seat back, and the hold ends.
+		// saved up for when it hands the seat back, and the hold ends --
+		// kept to go on with should the seat be handed back where it held it.
 		Jog = FVector2D::ZeroVector;
+		bHoldInterrupted = bHoldInterrupted || bHolding;
 		bHolding = false;
 		return;
+	}
+	if (bHoldInterrupted && !bHolding)
+	{
+		// The crossing over, its hand-back has put the rider's own seat back (FRammsCurbSeat::bRestoreRiderSeat) and
+		// with it the seat's 5-bar where this held it: the hold goes on, its goals as they were -- the tilt kept against
+		// the loaded link's sag again. Not after any other end of a crossing (a stance's seat, a crossing that never
+		// restored the rider's, one still braking to rest after a fault): the next command here takes the seat, as
+		// before.
+		const URammsRobotBaseComponent*		   Base = EnsureBase();
+		const AActor*						   Owner = GetOwner();
+		const URammsDriveModeSelector*		   Selector = Owner ? Owner->FindComponentByClass<URammsDriveModeSelector>() : nullptr;
+		const URammsCurbNegotiationController* Curb = Owner ? Owner->FindComponentByClass<URammsCurbNegotiationController>() : nullptr;
+		float								   A = 0.0f, B = 0.0f;
+		// (Not while a stance change still moves it: only where the hand-back has left it.)
+		if (Base && Curb && Curb->HasRestoredRiderSeat() && !(Selector && Selector->IsSwitchingMode())
+			&& Base->GetMotorCommand(Mechanism.Linkage.ProximalMotorA, A) && Base->GetMotorCommand(Mechanism.Linkage.ProximalMotorB, B)
+			&& FMath::IsNearlyEqual(A, HeldAngles.X, 1e-4) && FMath::IsNearlyEqual(B, HeldAngles.Y, 1e-4))
+		{
+			bHolding = true;
+			bHoldInterrupted = false;
+			bLinkFiltered = false;
+		}
 	}
 	StepHold(DeltaTime);
 }
@@ -964,6 +990,7 @@ void URammsSeatMechanismController::SetContributionSuspended(bool bInSuspended)
 	{
 		Jog = FVector2D::ZeroVector;
 		bHolding = false;
+		bHoldInterrupted = false;
 	}
 }
 
@@ -975,16 +1002,19 @@ void URammsSeatMechanismController::OnRobotStopped(ERammsStopCause /*Cause*/)
 	// motors' commands as they then are (TakeOver).
 	Jog = FVector2D::ZeroVector;
 	bHolding = false;
+	bHoldInterrupted = false;
 }
 
 void URammsSeatMechanismController::OnRobotPowerRestored()
 {
 	Jog = FVector2D::ZeroVector;
 	bHolding = false;
+	bHoldInterrupted = false;
 }
 
 void URammsSeatMechanismController::OnRobotStopCleared()
 {
 	Jog = FVector2D::ZeroVector;
 	bHolding = false;
+	bHoldInterrupted = false;
 }

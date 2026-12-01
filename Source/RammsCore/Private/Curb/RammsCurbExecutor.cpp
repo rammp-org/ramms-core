@@ -619,6 +619,7 @@ namespace RammsCurb
 		ExternalCap = TNumericLimits<double>::Max();
 		OperatorScale = 1.0;
 		bOperatorPaused = false;
+		bSeatHeightWaitSaid = false;
 		bFinishInPlace = false;
 		FinishAttitude = FVector2D::ZeroVector;
 		FinishSentAt = -1.0;
@@ -2758,8 +2759,18 @@ namespace RammsCurb
 		SwingRaise = SwingRaiseCm(Level);
 
 		// The level-in begins where the plan has it (at once on a slope, or for a
-		// stance that needs it) -- with the rider's stick held forward.
-		if (!bLevelInBegun && !bOperatorPaused && (S >= Plan.LevelInFromS - 1e-6 || Plan.LevelInFromS <= 1e-6))
+		// stance that needs it) -- with the rider's stick held forward, and the
+		// seat at the height the plan holds it at (FExecMeasure::bSeatToHeight:
+		// until then the robot stands, or rolls on braked by the level-in's cap, in
+		// its stance; no lift begins before the level-in is done).
+		const bool bLevelInDue = !bLevelInBegun && !bOperatorPaused && (S >= Plan.LevelInFromS - 1e-6 || Plan.LevelInFromS <= 1e-6);
+		if (bLevelInDue && Measure.bSeatToHeight != bSeatHeightWaitSaid)
+		{
+			bSeatHeightWaitSaid = Measure.bSeatToHeight;
+			Log(Measure.bSeatToHeight ? FString(TEXT("the level-in waits for the seat to reach the height the plan holds it at"))
+									  : FString(TEXT("the seat at the plan's height")));
+		}
+		if (bLevelInDue && !Measure.bSeatToHeight)
 		{
 			bLevelInBegun = true;
 			LevelInFrom = Elapsed;
@@ -3953,6 +3964,12 @@ namespace RammsCurb
 			if (Phase == EExecPhase::Settle && In.Finish.bValid && In.Finish.bHasSeatX)
 			{
 				Want = In.Finish.SeatX;
+			}
+			// Still on its way to the plan's height (FExecMeasure::bSeatToHeight): it stays where it is fore and aft,
+			// its margins not yet the plan's (the shift's own hold below reads the plan's height).
+			if (Measure.bSeatToHeight)
+			{
+				Want = SeatCmdX;
 			}
 			Want = FMath::Clamp(Want, Seat.XRange.X, Seat.XRange.Y);
 			// A lift blocked on the margin the robot would stand with
@@ -5207,7 +5224,8 @@ namespace RammsCurb
 		// A seat that shifts follows its command a servo lag behind, from where
 		// the plan starts it, and is measured there.
 		const bool bSeat = In.Model.Seat.Shifts();
-		double	   SeatSimX = bSeat && Plan.Samples.Num() > 0 ? Plan.Samples[0].SeatX : 0.0;
+		double	   SeatSimX = bSeat && Plan.Samples.Num() > 0 ? Plan.Samples[0].SeatX + Options.SeatStartOffCm : 0.0;
+		double	   SeatFirstCmdX = SeatSimX;
 		auto	   MeasureNow = [&]() {
 			  Meas.OriginXY = In.Origin + H * Travel;
 			  Meas.OriginZ = OriginZ;
@@ -5220,6 +5238,7 @@ namespace RammsCurb
 			  Meas.Seat.bValid = bSeat;
 			  Meas.Seat.Pivot = FVector2D(SeatSimX, In.Model.Seat.HeightCm);
 			  Meas.Seat.PitchRad = FMath::DegreesToRadians(Options.SeatPitchOffDeg);
+			  Meas.bSeatToHeight = bSeat && Time < Options.SeatToHeightSeconds;
 			  Meas.Legs.SetNum(N);
 			  Meas.Probes.Reset();
 			  for (int32 i = 0; i < N; ++i)
@@ -5398,6 +5417,19 @@ namespace RammsCurb
 				{
 					++Out.BegunWhilePaused;
 					Note(FString::Printf(TEXT("%.2f s: the level-in began with the stick let go"), Time));
+				}
+				if (!bLevelInWas && E.HasLevelInBegun() && Out.LevelInBegunSeconds < 0.0)
+				{
+					Out.LevelInBegunSeconds = Time;
+				}
+				// (The seat's fore/aft against its first command while it is on its way to the plan's height.)
+				if (bFirstTick)
+				{
+					SeatFirstCmdX = Cmd.SeatX;
+				}
+				if (Meas.bSeatToHeight)
+				{
+					Out.SeatShiftedToHeightCm = FMath::Max(Out.SeatShiftedToHeightCm, FMath::Abs(Cmd.SeatX - SeatFirstCmdX));
 				}
 				if (bFirstTick)
 				{

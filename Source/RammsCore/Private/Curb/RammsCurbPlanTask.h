@@ -45,6 +45,10 @@ namespace RammsCurb
 		/** Block until the pending plan is done (tests; shutdown). */
 		void Wait() const;
 
+		/** A plan already made, pending and done as if launched and planned here
+		 *  (tests: the controller's take of a plan it did not have to make). */
+		void PutDone(FCurbSchedule Made);
+
 		/** Seconds from launch to now (or to when it was taken). */
 		double PendingSeconds() const;
 
