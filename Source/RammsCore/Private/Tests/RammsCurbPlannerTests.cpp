@@ -6059,4 +6059,87 @@ bool FRammsCurbPlannerShapedWalkAtPlannedStop::RunTest(const FString& Parameters
 	return true;
 }
 
+// Catches: a seat height that does not fit kept all the same (no fallback planned, or the plan at the rider's height
+// put out though it refuses); a fallback planned and put out where the rider's height fits; the fallback's plan not
+// said to be one, or not why; the height and reach a plan holds the seat at not said; a refusal at both heights that
+// loses the crossing height's own reason; and a plan's fit judged other than by its refusal, its least margin against
+// MinStabilityMargin and its inclination against MaxPlannedTiltDeg.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbPlannerSeatFallsBack,
+	"Ramms.Curb.Planner.SeatFallsBackToTheCrossingHeight",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbPlannerSeatFallsBack::RunTest(const FString& Parameters)
+{
+	RammsCurb::FPlannerInput In = PlanOn(PlanScenario(TEXT("Square"), true));
+	In.Tuning.LegSpeed = 60.0f;
+	In.Tuning.LegAcceleration = 800.0f;
+	In.Tuning.CenterShiftSpeed = 45.0f;
+	RammsCurb::FModelSeat& Seat = In.Model.Seat;
+	Seat.bHas = true;
+	Seat.ZeroPivot = FVector2D(0.0, 30.0);
+	Seat.MechanismMassKg = 5.0;
+	Seat.PayloadMassKg = 40.0;
+	Seat.PayloadOffset = FVector2D(0.0, 40.0);
+	Seat.HeightCm = 40.0;
+	Seat.XRange = FVector2D(-20.0, 27.0);
+	Seat.ShiftSpeedCmS = 30.0;
+	const FVector2D Reach40 = Seat.XRange;
+	const auto		WithFallback = [&](double RiderHeight) {
+		 RammsCurb::FPlannerInput Out = In;
+		 Out.Model.Seat.HeightCm = RiderHeight;
+		 Out.SeatFallback.bSet = true;
+		 Out.SeatFallback.HeightCm = 40.0;
+		 Out.SeatFallback.XRange = Reach40;
+		 return Out;
+	};
+	// The crossing at its own height, as before: the reference.
+	const RammsCurb::FCurbSchedule At40 = PlanAndLog(*this, In, TEXT("seated at 40 cm"));
+	if (!TestTrue(FString::Printf(TEXT("planned at 40 cm (%s)"), *At40.Summary), At40.IsValid()))
+	{
+		return true;
+	}
+	TestTrue(TEXT("no fallback asked: held at its own height, said so"), !At40.bSeatFallback && At40.SeatHeightCm == 40.0 && At40.SeatXRange == Reach40);
+
+	// At the rider's 45 cm, 40 to fall back to: it fits, and is held there.
+	const RammsCurb::FPlannerInput Rider45 = WithFallback(45.0);
+	const RammsCurb::FCurbSchedule At45 = PlanAndLog(*this, Rider45, TEXT("seated at the rider's 45 cm"));
+	TestTrue(FString::Printf(TEXT("the rider's 45 cm fits: planned and held there (%s)"), *At45.Summary), At45.IsValid() && !At45.bSeatFallback && At45.SeatHeightCm == 45.0);
+	FString Why;
+	TestTrue(TEXT("... a plan that fits at its height"), RammsCurb::SeatHeightFits(Rider45, At45, Why));
+
+	// The rider's seat ten metres up: no crossing fits there; the crossing's 40 cm is planned and put out, and why.
+	const RammsCurb::FPlannerInput High = WithFallback(1000.0);
+	const RammsCurb::FCurbSchedule Fell = PlanAndLog(*this, High, TEXT("seated at the rider's 1000 cm, 40 to fall back to"));
+	TestTrue(FString::Printf(TEXT("fell back to the crossing's 40 cm (%s; %s)"), *Fell.Summary, *Fell.SeatFallbackWhy),
+		Fell.IsValid() && Fell.bSeatFallback && Fell.SeatHeightCm == 40.0 && Fell.SeatXRange == Reach40 && Fell.SeatFallbackWhy.Contains(TEXT("1000.0 cm")));
+	TestTrue(TEXT("... the crossing's own plan at 40 cm"), Fell.Class == At40.Class && Fell.Samples.Num() == At40.Samples.Num() && FMath::IsNearlyEqual(Fell.VFloor, At40.VFloor, 1e-9) && FMath::IsNearlyEqual(Fell.MinMargin, At40.MinMargin, 1e-9));
+	RammsCurb::FPlannerInput Alone = High;
+	Alone.SeatFallback = RammsCurb::FPlannerInput::FSeatFallback();
+	const RammsCurb::FCurbSchedule Refused = PlanAndLog(*this, Alone, TEXT("seated at 1000 cm, nothing to fall back to"));
+	TestFalse(TEXT("(at 1000 cm alone: refused, or not fit)"), RammsCurb::SeatHeightFits(Alone, Refused, Why));
+	// Neither height fits: the crossing height's reason, the rider's said with it.
+	RammsCurb::FPlannerInput Both = High;
+	Both.SeatFallback.HeightCm = 1200.0;
+	const RammsCurb::FCurbSchedule Neither = PlanAndLog(*this, Both, TEXT("seated at 1000 cm, 1200 to fall back to"));
+	if (!Neither.IsValid())
+	{
+		TestTrue(FString::Printf(TEXT("refused at both: said with the rider's height (%s)"), *Neither.Summary), !Neither.bSeatFallback && Neither.Summary.Contains(TEXT("and at the rider's 1000.0 cm")));
+	}
+
+	// A plan's fit at its height.
+	RammsCurb::FCurbSchedule Made = At40;
+	Made.MinMargin = In.Tuning.MinStabilityMargin - 0.5;
+	TestFalse(TEXT("a margin under MinStabilityMargin does not fit"), RammsCurb::SeatHeightFits(In, Made, Why));
+	TestTrue(*FString::Printf(TEXT("... and says by how much (%s)"), *Why), Why.Contains(TEXT("0.5 cm short")));
+	Made.MinMargin = In.Tuning.MinStabilityMargin;
+	TestTrue(TEXT("a margin at MinStabilityMargin fits"), RammsCurb::SeatHeightFits(In, Made, Why));
+	if (Made.Samples.Num() > 2)
+	{
+		Made.Samples[Made.Samples.Num() / 2].PitchDeg = In.Tuning.MaxPlannedTiltDeg + 1.0;
+		TestFalse(TEXT("an attitude past MaxPlannedTiltDeg does not fit"), RammsCurb::SeatHeightFits(In, Made, Why));
+	}
+	TestFalse(TEXT("no plan does not fit"), RammsCurb::SeatHeightFits(In, RammsCurb::FCurbSchedule(), Why));
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

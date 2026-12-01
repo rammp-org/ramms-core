@@ -237,6 +237,15 @@ namespace RammsCurb
 		 *  unlike its time). */
 		EPlanStage Stage = EPlanStage::Refused;
 		int64	   PlanWork = 0;
+		/** The height (cm) its seat's pivot was planned at and the fore/aft reach
+		 *  there (FPlannerInput: Model.Seat's, or SeatFallback's); and whether that
+		 *  is the fallback: no crossing fitted at Model.Seat's height, which
+		 *  SeatFallbackWhy says, from a plan that took SeatFirstPlanMs. */
+		double	  SeatHeightCm = 0.0;
+		FVector2D SeatXRange = FVector2D(1.0, 0.0);
+		bool	  bSeatFallback = false;
+		FString	  SeatFallbackWhy;
+		double	  SeatFirstPlanMs = 0.0;
 
 		bool IsValid() const { return Class != EPlanClass::Refused; }
 

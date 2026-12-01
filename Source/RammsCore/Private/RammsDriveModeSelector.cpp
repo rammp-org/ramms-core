@@ -27,6 +27,16 @@ namespace RammsDrive
 		bool bFrozenSwitch = false;
 		/** A stop left the stance pending: the active mode held, nothing moved until a mode is selected. */
 		bool bStancePending = false;
+		/** What the outgoing mode asked of the incoming mode's stance as the switch to it was asked for
+		 *  (IRammsDriveMode::GetHandOverStanceTargets): that mode's index (INDEX_NONE: nothing asked) and the targets. */
+		int32							HandOverMode = INDEX_NONE;
+		TArray<FRammsStanceMotorTarget> HandOverTargets;
+
+		void ForgetHandOverTargets()
+		{
+			HandOverMode = INDEX_NONE;
+			HandOverTargets.Reset();
+		}
 	};
 } // namespace RammsDrive
 
@@ -59,6 +69,23 @@ namespace
 	/** A motor the stance last commanded is taken to be where it was put if
 	 *  its joint reads within this of it (radians for a hinge). */
 	constexpr float MotorAtCommandTolerance = 0.05f;
+
+	/** Stance with what the outgoing mode asked of it (IRammsDriveMode::GetHandOverStanceTargets): each in place of
+	 *  the stance's own target for its motor (its lead or not as there), or added where the stance names none. */
+	void TakeHandOverTargets(FRammsDriveStance& Stance, const TArray<FRammsStanceMotorTarget>& Asked)
+	{
+		for (const FRammsStanceMotorTarget& Target : Asked)
+		{
+			if (FRammsStanceMotorTarget* Own = Stance.MotorTargets.FindByPredicate([&Target](const FRammsStanceMotorTarget& T) { return T.MotorId == Target.MotorId; }))
+			{
+				Own->Target = Target.Target;
+			}
+			else if (!Target.MotorId.IsNone())
+			{
+				Stance.MotorTargets.Add(Target);
+			}
+		}
+	}
 } // namespace
 
 namespace RammsDrive
@@ -155,6 +182,12 @@ namespace RammsDrive
 		if (!Selector.bApplyLinkageStance || !M || !M->GetRequiredStance(Stance))
 		{
 			return false;
+		}
+		// What the mode it is switched from asked of this stance (the rider's seat after a curb crossing): each in place
+		// of the stance's own target for its motor, its lead or not as there, or added where the stance names none.
+		if (Selector.State && Selector.State->HandOverMode == Mode)
+		{
+			TakeHandOverTargets(Stance, Selector.State->HandOverTargets);
 		}
 		// Every actuator the stance names, from where it is: a linkage axis from
 		// the target its controller holds (the command it is tracking -- after a
@@ -666,6 +699,11 @@ void URammsDriveModeSelector::ApplyStanceFor(UActorComponent* ModeComponent)
 	{
 		return;
 	}
+	// (The end of a stance change into a mode the outgoing one asked things of: those, as the ramp took them.)
+	if (State && Modes.IsValidIndex(State->HandOverMode) && Modes[State->HandOverMode] == ModeComponent)
+	{
+		TakeHandOverTargets(Stance, State->HandOverTargets);
+	}
 	AActor* Owner = GetOwner();
 	if (!Owner)
 	{
@@ -900,9 +938,18 @@ bool URammsDriveModeSelector::SetActiveMode(FName ModeId)
 	// curb crossing's end, on a slope, has the base turn from level to the
 	// ground's attitude within its tilt limits.
 	RammsDrive::FSwitchConfig Config = ConfigOf(*this);
+	// What the outgoing mode asks of the incoming stance, for this switch only (a curb crossing handing back the
+	// rider's seat): nothing asked of a re-selection, and nothing kept from a switch before.
+	State->ForgetHandOverTargets();
 	if (const IRammsDriveMode* Outgoing = ModeAt(ActiveIndex()))
 	{
 		Config.MinStageSeconds = FMath::Max(Config.MinStageSeconds, static_cast<double>(Outgoing->GetStanceChangeMinSeconds()));
+		TArray<FRammsStanceMotorTarget> Asked;
+		if (Wanted != ActiveIndex() && Outgoing->GetHandOverStanceTargets(ModeId, Asked) && Asked.Num() > 0)
+		{
+			State->HandOverMode = Wanted;
+			State->HandOverTargets = MoveTemp(Asked);
+		}
 	}
 	return State->Switcher.Request(Host, Wanted, SampleOf(State.Get()), Config);
 }
@@ -1048,6 +1095,8 @@ bool URammsDriveModeSelector::SelectAfterStop(int32 Wanted)
 	State->Switcher.Abandon(Host, TEXT("given up: the robot was stopped in it"), Config);
 	State->bStancePending = false;
 	State->bFrozenSwitch = false;
+	// The stance from where the joints are, as the stance has it: nothing asked by the switch the stop froze.
+	State->ForgetHandOverTargets();
 	UE_LOG(LogTemp, Log, TEXT("[DriveMode] '%s': %s selected after a stop: its stance taken from where the joints are, no stage faster than %.1f s"), *GetNameSafe(GetOwner()),
 		*ModeName(ModeAt(Wanted)), Config.MinStageSeconds);
 	return State->Switcher.Request(Host, Wanted, SampleOf(State.Get()), Config);
@@ -1095,6 +1144,7 @@ void URammsDriveModeSelector::OnRobotPowerRestored()
 	State->MotorCommands.Reset();
 	State->bFrozenSwitch = false;
 	State->bStancePending = false;
+	State->ForgetHandOverTargets();
 	FName Wanted = InitialModeId;
 	if (Wanted.IsNone())
 	{

@@ -321,6 +321,18 @@ namespace RammsCurb
 		 *  SeatTravel (RammsCurb::SeatReachShare). PlanCrossing plans with the
 		 *  whole reach where no crossing fits the share. */
 		double SeatReachShare = 1.0;
+		/** Where Model.Seat is held at a height of the rider's own
+		 *  (FRammsCurbSeat::bHoldRiderHeight) that may not fit: the seat's own
+		 *  crossing height and its reach there, planned with instead where no
+		 *  crossing fits Model.Seat's (PlanCrossing; RammsCurb::SeatHeightFits).
+		 *  Unset: Model.Seat's only. */
+		struct FSeatFallback
+		{
+			bool	  bSet = false;
+			double	  HeightCm = 0.0;
+			FVector2D XRange = FVector2D(1.0, 0.0);
+		};
+		FSeatFallback SeatFallback;
 		/** Which centre-wheel paths the level search tries (for tests): no walk,
 		 *  the walking knots, the grid search. */
 		bool bTryNoWalk = true;
@@ -825,8 +837,25 @@ namespace RammsCurb
 	 * when depends on the threads' timing, which plan is kept does not.
 	 * Pure: the same input gives the same plan (its lines may say how far the
 	 * other grid got).
+	 *
+	 * With In.SeatFallback set, the crossing is planned with the seat held at
+	 * Model.Seat's height first and, where that plan does not fit
+	 * (SeatHeightFits), at the fallback's height and reach: that plan is put
+	 * out with bSeatFallback and why the first did not fit (with
+	 * Ramms.Curb.PlanForks over 1 the fallback is planned beside the first from
+	 * the start and given up once the first fits). Where neither plans, the
+	 * fallback's refusal is put out, the first's said with it. The schedule
+	 * says the height and reach its seat was planned with (SeatHeightCm,
+	 * SeatXRange) either way.
 	 */
 	FCurbSchedule PlanCrossing(const FPlannerInput& In);
+
+	/** Whether a plan of In's is one the crossing may be held to at the seat
+	 *  height it was planned with: planned (not refused), its least margin no
+	 *  less than Tuning.MinStabilityMargin, and no attitude inclining the base
+	 *  past Tuning.MaxPlannedTiltDeg (what the executor refuses to run). False,
+	 *  with why, where it is not. */
+	bool SeatHeightFits(const FPlannerInput& In, const FCurbSchedule& Plan, FString& OutWhy);
 
 	/** Whether a grid whose work so far is Mine is over its budget against the
 	 *  other grid's finished plan of work Theirs (PlanCrossing, on the move):

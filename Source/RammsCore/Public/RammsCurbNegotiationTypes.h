@@ -220,6 +220,39 @@ struct RAMMSCORE_API FRammsCurbSeat
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Seat")
 	float HeightCm = 0.0f;
 
+	/**
+	 * Each crossing held at the rider's own seat height rather than HeightCm: the pivot's height as the seat's motors
+	 * are commanded when the crossing is planned (the seat's own controls, a drive stance), within the heights where
+	 * the mechanism still reaches MinRiderHeightReachCm fore and aft (the nearest such height, toward HeightCm,
+	 * where it does not), and not where the seat stands more than 3 cm from its commands (it does not hold the rider's
+	 * place under its load: HeightCm, and the status says why). Where no crossing fits at that height -- the planner refuses, the plan's least margin is
+	 * under Tuning.MinStabilityMargin, or it inclines the base past MaxPlannedTiltDeg -- the crossing is planned at
+	 * HeightCm, and the seat taken to that height for it as the crossing takes the seat (at ShiftSpeedCmS); the
+	 * crossing's status says so, and why. A rider's height within half a centimetre of HeightCm is HeightCm. False,
+	 * the default: every crossing at HeightCm, as before.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Seat")
+	bool bHoldRiderHeight = false;
+
+	/** The least fore/aft travel (cm) the mechanism must reach at the rider's height for a crossing to be held there
+	 *  (bHoldRiderHeight): near the top or the bottom of its reach the band it can shift over narrows to nothing. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Seat", meta = (ClampMin = "0.0"))
+	float MinRiderHeightReachCm = 10.0f;
+
+	/**
+	 * After a crossing that hands the robot back (finished, called off by the rider, refused at rest), the seat
+	 * returned to where the rider had it before the crossing -- its pivot (height and fore/aft) and its tilt against
+	 * the chassis, from the motors' commands -- rather than where the drive mode's stance puts it: the stance's own
+	 * seat targets taken to the rider's (and the seat's motors added to a stance that names none), no further forward
+	 * than the seat's limit in that mode (URammsSeatMechanismController::ModeLimits; there as high as the seat goes, up
+	 * to the rider's height), and the crossing finished with the seat at the rider's fore/aft
+	 * (Ramms.Curb.FinishInStance). Through the robot's URammsDriveModeSelector
+	 * (IRammsDriveMode::GetHandOverStanceTargets); nothing without one. Not after a stop or a simulation reset: those
+	 * hand nothing back of the rider's. False, the default: the stance's seat, as before.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Seat")
+	bool bRestoreRiderSeat = false;
+
 	/** How fast the pivot is shifted fore and aft (cm/s) toward the plan's
 	 *  pose; the motors' own profiles (FRammsMotorSpec::MaxVelocity) still
 	 *  bound it. */
@@ -827,6 +860,20 @@ struct RAMMSCORE_API FRammsCurbRunStats
 	 *  positive towards +Y), at the last tick counted. */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Curb|Plan")
 	float YawChangeDeg = 0.0f;
+
+	/** The height (cm, chassis frame) the crossing held the seat's pivot at (0: no seat), and the rider's own as the
+	 *  crossing found it (FRammsCurbSeat::bHoldRiderHeight; 0: not read). */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Curb|Seat")
+	float SeatHeightCm = 0.0f;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Curb|Seat")
+	float RiderSeatHeightCm = 0.0f;
+
+	/** The crossing held the seat at another height than the rider's (FRammsCurbSeat::bHoldRiderHeight): the rider's did
+	 *  not fit and it fell back to HeightCm, or the seat did not hold the rider's place, or the mechanism shifts too
+	 *  little there. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Curb|Seat")
+	bool bSeatLowered = false;
 };
 
 /**
