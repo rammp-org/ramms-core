@@ -147,6 +147,101 @@ bool FRammsRammpGen1CurbStepTest::RunTest(const FString& Parameters)
 		return true;
 	};
 	TestFalse(TEXT("a thin strip is not a curb"), RammsRammpGen1Curb::FindStep(Thin, 0.0f, 150.0f, 2.0f, 3.0f, Step, Why));
+
+	// A 15 cm drop onto a road rising 6 deg away from it (a gutter: the curb test maps' X6, going down): a curb. The
+	// road is 1.05 cm off a level line 10 cm out, which a flat centimetre's tolerance refused.
+	const float Gutter = FMath::Tan(FMath::DegreesToRadians(6.0f));
+	const auto	DownToGutter = [Gutter](float D, float& Z) {
+		 Z = D < 40.0f ? 15.24f : Gutter * (D - 40.0f);
+		 return true;
+	};
+	TestTrue(TEXT("a drop onto a 6 deg gutter is a curb"), RammsRammpGen1Curb::FindStep(DownToGutter, 0.0f, 150.0f, 2.0f, 3.0f, Step, Why));
+	TestNearlyEqual(TEXT("its height, at the face"), Step.HeightCm, -15.24f, 0.25f);
+	TestNearlyEqual(TEXT("its edge"), Step.EdgeDistCm, 40.0f, 0.1f);
+	// The same up a curb whose sidewalk falls 6 deg away from it.
+	const auto UpToFall = [Gutter](float D, float& Z) {
+		Z = D < 60.0f ? 0.0f : 15.24f - Gutter * (D - 60.0f);
+		return true;
+	};
+	TestTrue(TEXT("a curb onto a sidewalk falling 6 deg is a curb"), RammsRammpGen1Curb::FindStep(UpToFall, 0.0f, 150.0f, 2.0f, 3.0f, Step, Why));
+	// Well past the slope it allows (1:3.3, 17 deg), the far side is not level: not a road.
+	const auto DownToSteep = [](float D, float& Z) {
+		Z = D < 40.0f ? 15.24f : 0.3f * (D - 40.0f);
+		return true;
+	};
+	TestFalse(TEXT("a drop onto a 17 deg rise is not a curb"), RammsRammpGen1Curb::FindStep(DownToSteep, 0.0f, 150.0f, 2.0f, 3.0f, Step, Why));
+	TestTrue(TEXT("its far side is not level"), Why.Contains(TEXT("not a curb")));
+	// The bound is about 10 deg back toward the near level: 11 deg is refused, a 10 deg gutter is not.
+	const auto DownTo = [](float Slope) {
+		return [Slope](float D, float& Z) {
+			Z = D < 40.0f ? 15.24f : Slope * (D - 40.0f);
+			return true;
+		};
+	};
+	TestFalse(TEXT("a drop onto an 11 deg rise is not a curb"), RammsRammpGen1Curb::FindStep(DownTo(0.2f), 0.0f, 150.0f, 2.0f, 3.0f, Step, Why));
+	TestTrue(TEXT("a drop onto a 10 deg rise is"), RammsRammpGen1Curb::FindStep(DownTo(0.176f), 0.0f, 150.0f, 2.0f, 3.0f, Step, Why));
+	// Away from the near level the flat centimetre holds: a sidewalk (or driveway) rising 6 deg on past a curb, the curb
+	// test maps' T6 going up, is not a curb ahead, as before.
+	const auto UpToRise = [Gutter](float D, float& Z) {
+		Z = D < 60.0f ? 0.0f : 15.24f + Gutter * (D - 60.0f);
+		return true;
+	};
+	TestFalse(TEXT("a curb onto a sidewalk rising on 6 deg is not taken"), RammsRammpGen1Curb::FindStep(UpToRise, 0.0f, 150.0f, 2.0f, 3.0f, Step, Why));
+	// Nor a rise of 1.6 cm over the 8 cm past the edge (too gentle to be part of its face, 1:5): away from the near
+	// level, which the slope allowance must not let through.
+	const auto Rise = [](float D, float& Z) {
+		Z = D < 40.0f ? 0.0f : 10.0f + 0.2f * FMath::Max(0.0f, D - 42.0f);
+		return true;
+	};
+	TestFalse(TEXT("a curb onto ground rising 1:5 past it is not a curb"), RammsRammpGen1Curb::FindStep(Rise, 0.0f, 150.0f, 2.0f, 3.0f, Step, Why));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsRammpGen1CurbTouchGroundTest, "Ramms.Curb.RammpGen1.TouchGround",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsRammpGen1CurbTouchGroundTest::RunTest(const FString& Parameters)
+{
+	using RammsRammpGen1Curb::WheelGapOverGround;
+	// A 15 cm step's level at z = 0, the wheel's bottom at 3.4 cm.
+	TestNearlyEqual(TEXT("over ground traced within half the step: against that ground"), WheelGapOverGround(3.4f, true, 3.2f, 0.0f, -15.24f), 0.2f, 1e-4f);
+	TestNearlyEqual(TEXT("over ground further off (the other level, a drain): against the level"), WheelGapOverGround(3.4f, true, -9.0f, 0.0f, -15.24f), 3.4f, 1e-4f);
+	TestNearlyEqual(TEXT("the other level, past an edge not cleared"), WheelGapOverGround(3.4f, true, 15.24f, 0.0f, 15.24f), 3.4f, 1e-4f);
+	TestNearlyEqual(TEXT("no ground traced: against the level"), WheelGapOverGround(3.4f, false, 3.2f, 0.0f, -15.24f), 3.4f, 1e-4f);
+	// A small step still trusts a centimetre either way.
+	TestNearlyEqual(TEXT("a 1 cm window at least"), WheelGapOverGround(1.0f, true, 0.9f, 0.0f, 1.0f), 0.1f, 1e-4f);
+	TestNearlyEqual(TEXT("and no more"), WheelGapOverGround(1.0f, true, 1.2f, 0.0f, 1.0f), 1.0f, 1e-4f);
+	// Over ground falling away (lower than the level), a wheel at the level is above it, not down.
+	TestTrue(TEXT("hovering over lower ground"), WheelGapOverGround(0.0f, true, -2.0f, 0.0f, -15.24f) > 1.0f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsRammpGen1CurbFrontLandTest, "Ramms.Curb.RammpGen1.FrontLanding",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsRammpGen1CurbFrontLandTest::RunTest(const FString& Parameters)
+{
+	// The front omni wheels (7.66 cm) set down on a curb's top pass its corner 1 cm above it with their hubs 3.8 cm past
+	// the face: the tyre's height over its lowest point that far from its hub is the corner's clearance.
+	const float R = 7.66f;
+	const float Past = RammsRammpGen1Curb::LandHubPastCm(R, 1.0f);
+	TestNearlyEqual(TEXT("3.8 cm past the face"), Past, 3.78f, 0.01f);
+	TestNearlyEqual(TEXT("the tyre 1 cm over the corner there"), R - FMath::Sqrt(R * R - Past * Past), 1.0f, 1e-3f);
+	TestNearlyEqual(TEXT("no clearance: the hub at the face"), RammsRammpGen1Curb::LandHubPastCm(R, 0.0f), 0.0f, 1e-6f);
+	TestNearlyEqual(TEXT("a clearance of the radius or more: the hub a radius past"), RammsRammpGen1Curb::LandHubPastCm(R, 20.0f), R, 1e-4f);
+	TestTrue(TEXT("more clearance, further past"), RammsRammpGen1Curb::LandHubPastCm(R, 2.0f) > Past);
+
+	// What it leaves at a 4 in curb's crossing height (9.9 cm): the front omni hubs 31.6 cm ahead of the drive hubs along
+	// the heading as they reach the face (the curb maps' S4, measured), the drive tyres (18.4 cm) held 1 cm short of it
+	// until the front omni wheels are down. Off square, the spacing square to the edge shrinks with its cosine, and the
+	// lagging front wheel and the leading drive wheel are half the two tracks (36 and 61 cm) apart across the path.
+	const float Spacing = 31.6f, RD = 18.4f, HalfTracks = 0.5f * (35.9f + 60.8f);
+	const auto	Spare = [&](float LandPast, float OffSquareDeg) {
+		 const float A = FMath::DegreesToRadians(OffSquareDeg);
+		 return Spacing * FMath::Cos(A) - RD - 1.0f - LandPast - HalfTracks * FMath::Tan(A);
+	};
+	TestTrue(TEXT("wholly past (2 cm clear) held 4 deg off square: the crossing could not go on"), Spare(R + 2.0f, 4.0f) < 0.0f);
+	TestTrue(TEXT("now it goes on 4 deg off square"), Spare(Past, 4.0f) > 0.0f);
+	TestTrue(TEXT("and 9 deg off; at 10.1 (an 8 deg start had drifted to that by the face, in the simulator) it held, 0.7 cm short"),
+		Spare(Past, 9.0f) > 0.0f && Spare(Past, 10.1f) < 0.0f);
 	return true;
 }
 
@@ -186,6 +281,23 @@ bool FRammsRammpGen1CurbRuleTest::RunTest(const FString& Parameters)
 	RammsRammpGen1Curb::FRearLiftCheck Up = C;
 	Up.GapCm[1] = 2.0f;
 	TestFalse(TEXT("a wheel not down"), RammsRammpGen1Curb::RearLiftAllowed(Up, Why));
+
+	// Down on a road that rises away from the edge (a 6 deg gutter, the curb test maps' X6 going down): the ground under
+	// the wheels is 3.2 cm over the far level found at the edge's foot, and so are their bottoms.
+	RammsRammpGen1Curb::FRearLiftCheck Gutter = C;
+	Gutter.GroundCm[0] = Gutter.GroundCm[1] = 3.2f;
+	Gutter.GapCm[0] = 3.4f;
+	Gutter.GapCm[1] = 2.5f;
+	TestTrue(TEXT("down on a road rising away from the edge"), RammsRammpGen1Curb::RearLiftAllowed(Gutter, Why));
+	Gutter.GapCm[0] = 5.2f;
+	TestFalse(TEXT("2 cm over that road is not down"), RammsRammpGen1Curb::RearLiftAllowed(Gutter, Why));
+	TestTrue(TEXT("says over what"), Why.Contains(TEXT("above the ground under it")));
+
+	// A wheel at the far level over ground 3 cm lower (it hovers there) is not down: the ground under it counts.
+	RammsRammpGen1Curb::FRearLiftCheck Hover = C;
+	Hover.GroundCm[0] = -3.0f;
+	Hover.GapCm[0] = 0.0f;
+	TestFalse(TEXT("a wheel over lower ground is not down"), RammsRammpGen1Curb::RearLiftAllowed(Hover, Why));
 
 	RammsRammpGen1Curb::FRearLiftCheck NoGround = C;
 	NoGround.bGroundFound[0] = false;

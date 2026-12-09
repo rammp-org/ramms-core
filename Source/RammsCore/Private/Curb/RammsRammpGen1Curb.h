@@ -48,9 +48,11 @@ namespace RammsRammpGen1Curb
 	/**
 	 * The first step of at least MinStepCm whose edge begins between FromCm and ToCm, sampled every StepCm:
 	 * a run of intervals steeper than 1:4 (so a ramp is never a step), its height the ground just after the
-	 * run minus the ground just before, its edge bisected to a millimetre. The far level must hold, within a
-	 * centimetre, for 10 cm past the run. False, with the reason, when there is no step, the ground past it
-	 * is not level (a strip, a second step) or the ground is missing at any sample up to there.
+	 * run minus the ground just before, its edge bisected to a millimetre. The far level must hold for 10 cm past
+	 * the run: within a centimetre, or, where the ground slopes back toward the near level (a gutter past a descent's
+	 * edge, a sidewalk falling away past a climb's), up to about 10 deg. False, with the reason, when there is no step,
+	 * the ground past it is not level (a strip, a second step, ground rising on away from a climb's edge) or the ground
+	 * is missing at any sample up to there.
 	 */
 	bool FindStep(TFunctionRef<bool(float DistCm, float& OutZ)> SurfaceAt, float FromCm, float ToCm, float StepCm, float MinStepCm,
 		FStep& OutStep, FString& OutReason);
@@ -59,7 +61,8 @@ namespace RammsRammpGen1Curb
 	struct FRearLiftCheck
 	{
 		// Each drive wheel: its hub past the edge along the heading, and the ground under its hub and its bottom,
-		// both from the far level (cm).
+		// both from the far level (cm). It is down when its bottom is on that ground, which on a road or sidewalk
+		// sloping away from the edge (a gutter) is not the far level found at the edge.
 		float PastEdgeCm[2] = { 0.0f, 0.0f };
 		bool  bGroundFound[2] = { false, false };
 		float GroundCm[2] = { 0.0f, 0.0f };
@@ -74,9 +77,26 @@ namespace RammsRammpGen1Curb
 		float MinComMarginCm = 3.0f;
 	};
 
+	/**
+	 * A wheel's bottom (BottomZ) over the ground under its hub, for a touchdown on the level LevelZ of a StepCm step: the
+	 * ground traced there when it is within half the step (at least 1 cm) of that level, else the level itself -- a
+	 * trace further off is not that level's ground (the other level, past an edge the hub has not cleared; a drain;
+	 * something under the wheel that is not the ground). On a road sloping away from the edge (a gutter) the ground
+	 * under the wheel, not the level found at the edge, is what it lands on.
+	 */
+	float WheelGapOverGround(float BottomZ, bool bGroundFound, float GroundZ, float LevelZ, float StepCm);
+
+	/**
+	 * How far past a curb's face (cm) a wheel of RadiusCm needs its hub to be set straight down on the curb's top with
+	 * its tyre passing the corner at least CornerCm above it: sqrt(2 R c - c^2), the half chord of the tyre CornerCm up
+	 * from its lowest point (the radius for a CornerCm at or over it; 0 for none). A tyre lowered from above never
+	 * touches the corner with its hub past it by that much; it does not have to be wholly past the face.
+	 */
+	float LandHubPastCm(float RadiusCm, float CornerCm);
+
 	/** The rear omni wheels are not lifted until both drive wheels are past the edge, over the far level and
-	 *  down on it, translated aft, with the centre of mass ahead of their axle. False, with the reason, when
-	 *  not. */
+	 *  down on the ground under them, translated aft, with the centre of mass ahead of their axle. False, with the
+	 *  reason, when not. */
 	bool RearLiftAllowed(const FRearLiftCheck& In, FString& OutReason);
 
 	/** The centre of mass along the heading from the chassis-fixed mass and the two drive assemblies
