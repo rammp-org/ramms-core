@@ -1480,6 +1480,10 @@ private:
 	/** Selected without a manoeuvre to run (picked from the mode list): hand
 	 *  the robot back on the next tick, outside the selector's switch. */
 	bool bHandBackPending = false;
+	/** That selection was the operator's, from another mode (the mode list, the mode button), not the selector's
+	 *  initial mode: the pending hand-back first tries the curb ahead, as curb.negotiate does, and hands back only
+	 *  when that is refused -- saying why, which a hand-back alone never did. */
+	bool bSelectedByHand = false;
 
 	/** The wheels held where they stand (StopWheels without letting go): each
 	 *  wheel's speed loop asked back towards the angle it was latched at

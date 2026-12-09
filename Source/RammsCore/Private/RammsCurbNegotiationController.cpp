@@ -4296,7 +4296,7 @@ void URammsCurbNegotiationController::StartCrossingCommon(const FRammsCurbProfil
 	EndHandOverHold(TEXT("a crossing takes the wheels"));
 	SetActiveModeThroughSelector(GetDriveModeId());
 	bDriveModeActive = true;
-	bHandBackPending = false;
+	bHandBackPending = bSelectedByHand = false;
 
 	ActiveProfile = Profile;
 	LastSimTime = -1.0;
@@ -5190,6 +5190,9 @@ void URammsCurbNegotiationController::SetDriveModeActive(bool bActive)
 		// other way in -- the mode list, cycling, a selector whose initial mode
 		// is this -- leaves the robot in a mode with nothing to do.
 		bHandBackPending = true;
+		// From another mode, the operator chose it (the initial mode has none before it): the hand-back tries the
+		// curb ahead first.
+		bSelectedByHand = !Other.IsNone();
 	}
 	bDriveModeActive = bActive;
 	// The stick at rest either way: taken over, the selector carries over what
@@ -5197,7 +5200,7 @@ void URammsCurbNegotiationController::SetDriveModeActive(bool bActive)
 	StickInput = FVector::ZeroVector;
 	if (!bActive)
 	{
-		bHandBackPending = false;
+		bHandBackPending = bSelectedByHand = false;
 		if (IsNegotiating())
 		{
 			// The other mode takes the robot over at once: nothing to brake for.
@@ -8145,6 +8148,23 @@ void URammsCurbNegotiationController::TickComponent(float DeltaTime, ELevelTick 
 	if (bHandBackPending)
 	{
 		bHandBackPending = false;
+		const bool bByHand = bSelectedByHand;
+		bSelectedByHand = false;
+		if (bByHand && bDriveModeActive && !IsNegotiating() && !bStopping)
+		{
+			// Selected by hand: the crossing it is for, as Cross curb ahead starts it. Refused (no curb ahead, or one
+			// it cannot cross), the reason is the status line's "Not crossing: ..." -- a prompt on the HUD -- and the
+			// robot is handed back below.
+			FString Why;
+			if (NegotiateStepAhead(Why))
+			{
+				bRetriedOnce = false; // the rider's own start, as curb.negotiate's
+			}
+			else if (Status != Why)
+			{
+				Status = Why; // NegotiateStepAhead refuses some starts without setting it (the robot stopped)
+			}
+		}
 		if (bDriveModeActive && !IsNegotiating())
 		{
 			FName Next = !PreviousModeId.IsNone() ? PreviousModeId : FallbackModeId();
