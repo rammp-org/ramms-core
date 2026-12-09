@@ -7,6 +7,7 @@
 #include "RammsJointMotionMonitorComponent.generated.h"
 
 class URammsSkeletalPoseComponent;
+class URammsJointPoseAsset;
 
 /** Whether the arm sits in its stowed pose or anywhere else. */
 UENUM(BlueprintType)
@@ -49,9 +50,21 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Joint Motion|Arm")
 	TArray<FName> ArmJointNames;
 
-	/** Arm joint targets (degrees, this display's convention) that count as stowed. Defaults to RAMMP gen_1_5's rest pose (its arm driver's presets.home). */
+	/** Arm joint targets (degrees) that count as stowed. Defaults to Kinova_Static_Poses "Retracted". */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Joint Motion|Arm")
 	TArray<float> StowedPose;
+
+	/**
+	 * Optional: when play begins, StowedPose is taken from this asset's pose named StowedPoseName
+	 * (e.g. Kinova_Static_Poses and a robot's own rest pose), before the arm is put there. Unset, or
+	 * no pose of that name (warned): StowedPose as set.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Joint Motion|Arm")
+	TObjectPtr<URammsJointPoseAsset> StowedPoseAsset;
+
+	/** The pose in StowedPoseAsset to use as StowedPose. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Joint Motion|Arm")
+	FString StowedPoseName;
 
 	/**
 	 * Put the arm joints at StowedPose when play begins (snapped, not interpolated), so the arm
@@ -113,6 +126,7 @@ private:
 	void HandleJointTargetsSet();
 
 	void ResolveJointIndices();
+	void ApplyStowedPoseAsset();
 	void ApplyStowedPose();
 	void SetArmPoseState(ERammsArmPoseState NewState);
 	void SetWheelsMoving(bool bMoving);
