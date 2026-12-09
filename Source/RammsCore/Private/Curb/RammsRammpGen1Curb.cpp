@@ -93,10 +93,13 @@ namespace RammsRammpGen1Curb
 		// An edge is a run of sample intervals steeper than 1:4, all rising or all falling: a curb's face is near
 		// vertical, a ramp 1:12 or gentler, so a ramp never adds up to a step however long it runs. Its height is
 		// the run's rise, from the ground just before it to the ground just after, and the far level must hold for
-		// LevelCheckCm past it: a strip, or a second step, is not a curb.
+		// LevelCheckCm past it: a strip, or a second step, is not a curb. "Level" allows the far surface a slope of
+		// up to LevelSlope away from the edge: a road falling 6 deg toward its curb (a gutter) is 1.05 cm off a level
+		// line 10 cm out, which a flat centimetre's tolerance alone refused, so a descent onto one was never begun.
 		constexpr float SteepSlope = 0.25f;
 		constexpr float LevelCheckCm = 10.0f;
 		constexpr float LevelToleranceCm = 1.0f;
+		constexpr float LevelSlope = 0.15f; // tan 8.5 deg: a 6 deg gutter on a 6 deg grade
 		const auto		Sample = [&](float D, float& OutZ) {
 			 if (SurfaceAt(D, OutZ))
 			 {
@@ -156,7 +159,7 @@ namespace RammsRammpGen1Curb
 			{
 				return false;
 			}
-			if (FMath::Abs(Z - FarZ) > LevelToleranceCm)
+			if (FMath::Abs(Z - FarZ) > LevelToleranceCm + LevelSlope * (D - PrevD))
 			{
 				OutReason = FString::Printf(TEXT("the ground %.0f cm past the %.1f cm edge at %.0f cm is %.1f cm off its level: not a curb"),
 					D - PrevD, FarZ - NearZ, RunD, Z - FarZ);
@@ -182,6 +185,13 @@ namespace RammsRammpGen1Curb
 		return true;
 	}
 
+	float LandHubPastCm(float RadiusCm, float CornerCm)
+	{
+		const float R = FMath::Max(0.0f, RadiusCm);
+		const float C = FMath::Clamp(CornerCm, 0.0f, R);
+		return FMath::Sqrt(FMath::Max(0.0f, 2.0f * R * C - C * C));
+	}
+
 	bool RearLiftAllowed(const FRearLiftCheck& In, FString& OutReason)
 	{
 		for (int32 i = 0; i < 2; ++i)
@@ -199,10 +209,11 @@ namespace RammsRammpGen1Curb
 					: FString::Printf(TEXT("no ground under the %s drive wheel"), Side);
 				return false;
 			}
-			if (In.GapCm[i] > In.TouchToleranceCm || In.GapCm[i] < -(In.PreloadCm + In.TouchToleranceCm))
+			const float Down = In.GapCm[i] - In.GroundCm[i]; // its bottom over the ground under it
+			if (Down > In.TouchToleranceCm || Down < -(In.PreloadCm + In.TouchToleranceCm))
 			{
-				OutReason = FString::Printf(TEXT("the %s drive wheel is %.1f cm %s the far level, not down on it"), Side, FMath::Abs(In.GapCm[i]),
-					In.GapCm[i] > 0.0f ? TEXT("above") : TEXT("below"));
+				OutReason = FString::Printf(TEXT("the %s drive wheel is %.1f cm %s the ground under it, not down on it"), Side, FMath::Abs(Down),
+					Down > 0.0f ? TEXT("above") : TEXT("below"));
 				return false;
 			}
 		}

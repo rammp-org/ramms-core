@@ -36,6 +36,14 @@ namespace
 	constexpr float RammpGen1CurbHeightStopCm = 5.0f;
 	constexpr float RammpGen1CurbFrontClearStopCm = 2.0f;
 	constexpr float RammpGen1CurbDriveDownStopCm = 2.0f;
+	/** Climbing, the front omni wheels are set down on the curb once their hubs are far enough past its face for the
+	 *  tyres to pass its corner this far above it (cm; RammsRammpGen1Curb::LandHubPastCm: 3.8 cm for their 7.66 cm
+	 *  radius). They waited to be wholly past it, 2 cm clear (hubs 9.7 cm past): the drive wheels are held 1 cm short of
+	 *  the face until the front omni wheels are down, and at a 4 in curb's crossing height that left 2.4 cm of the
+	 *  wheels' spacing to spare, which an approach under 3 deg off square used up (the lagging front wheel and the
+	 *  leading drive wheel are half their tracks apart across the path): the crossing held there with nothing moving,
+	 *  and faulted. Now 8.3 cm square: enough to about 9.5 deg off square there (MaxApproachDeg is 10). */
+	constexpr float RammpGen1CurbFrontLandCornerCm = 1.0f;
 	/** Rolled through, a stop is never passed faster than the robot could still brake to rest this far short of the face
 	 *  or edge its own stop is short of (cm), should what it waits for not come. */
 	constexpr float RammpGen1CurbRollKeepOffCm = 0.5f;
@@ -2194,12 +2202,13 @@ void URammsRammpGen1CurbController::StepBlended(float Dt)
 	// Each pair as it reaches the edge.
 	if (bClimb)
 	{
-		// The front omni wheels: up (they may start up); down on the curb once wholly over it.
+		// The front omni wheels: up (they may start up); down on the curb once far enough over it that their tyres pass
+		// its corner (RammpGen1CurbFrontLandCornerCm).
 		if (PF == EPair::Near && LowGap(ESupport::Front, FarZ) >= Config.BlendClearCm)
 		{
 			PF = EPair::Up;
 		}
-		if (PF == EPair::Up && LaggingAlong(ESupport::Front) - RF >= 2.0f)
+		if (PF == EPair::Up && LaggingAlong(ESupport::Front) >= RammsRammpGen1Curb::LandHubPastCm(RF, RammpGen1CurbFrontLandCornerCm))
 		{
 			if (!StartBlendTouch(ESupport::Front, FarZ))
 			{
@@ -2647,7 +2656,7 @@ bool URammsRammpGen1CurbController::StartBlendTouch(ESupport S, float LevelZ)
 	T.bActive = true;
 	T.bPreload = false;
 	T.LevelZ = LevelZ;
-	T.PlanCm = HeightNow(S) - Gap(S, LevelZ); // where both its wheels meet the level, as measured
+	T.PlanCm = HeightNow(S) - TouchGap(S, LevelZ); // where both its wheels meet the ground, as measured
 	// One move at the lift's speed, on past that (up to 4 cm, as far as it reaches): StepBlendTouch stops it at contact.
 	const RammsRammpGen1Curb::FSupportTable Table = RammpGen1CurbTable(TableOf(S));
 	if (!StartHeights({ { S, FMath::Max(Table.MinHeight() + 0.01f, T.PlanCm - 4.0f) } }, 0.0f))
@@ -2677,7 +2686,7 @@ bool URammsRammpGen1CurbController::StepBlendTouch(ESupport S)
 																						   : TEXT("rear omni wheels");
 	if (!T.bPreload)
 	{
-		if (Gap(S, T.LevelZ) <= Config.TouchToleranceCm)
+		if (TouchGap(S, T.LevelZ) <= Config.TouchToleranceCm)
 		{
 			// Both down: on past contact by the preload, from wherever the command is, so it takes load.
 			T.bPreload = true;
@@ -2698,7 +2707,7 @@ bool URammsRammpGen1CurbController::StepBlendTouch(ESupport S)
 		}
 		else if (bArrived && !Moving()) // nothing else moving either: descending, the chassis comes down with the rear
 		{
-			Finish(true, FString::Printf(TEXT("the %s did not touch down (%.1f cm above the level)"), Name, Gap(S, T.LevelZ)));
+			Finish(true, FString::Printf(TEXT("the %s did not touch down (%.1f cm above the ground)"), Name, TouchGap(S, T.LevelZ)));
 		}
 		return false;
 	}
@@ -2740,7 +2749,7 @@ float URammsRammpGen1CurbController::TimeToTouch(ESupport S, float LevelZ) const
 {
 	const RammsRammpGen1Curb::FSupportTable Table = RammpGen1CurbTable(TableOf(S));
 	float									To = 0.0f;
-	if (!Table.AngleFor(FMath::Max(Table.MinHeight() + 0.01f, HeightNow(S) - Gap(S, LevelZ)), To))
+	if (!Table.AngleFor(FMath::Max(Table.MinHeight() + 0.01f, HeightNow(S) - TouchGap(S, LevelZ)), To))
 	{
 		return 0.0f;
 	}
@@ -3101,7 +3110,7 @@ void URammsRammpGen1CurbController::StartTouchdown(ESupport Support, float Level
 	TouchSupport = Support;
 	TouchLevelZ = LevelZ;
 	TouchStage = 0;
-	TouchTargetCm = TouchPlanCm = HeightNow(Support) - Gap(Support, LevelZ); // lowered by the measured gap
+	TouchTargetCm = TouchPlanCm = HeightNow(Support) - TouchGap(Support, LevelZ); // lowered by the measured gap
 	if (!StartHeights({ { Support, TouchTargetCm } }, 0.3f))
 	{
 		Finish(true, Status);
@@ -3114,7 +3123,7 @@ bool URammsRammpGen1CurbController::StepTouchdown(float Dt)
 	{
 		return false;
 	}
-	const float G = Gap(TouchSupport, TouchLevelZ);
+	const float G = TouchGap(TouchSupport, TouchLevelZ);
 	if (TouchStage == 0)
 	{
 		if (G <= Config.TouchToleranceCm)
@@ -3138,8 +3147,8 @@ bool URammsRammpGen1CurbController::StepTouchdown(float Dt)
 		TouchTargetCm -= 0.5f;
 		if (TouchTargetCm < TouchPlanCm - 4.0f || !StartHeights({ { TouchSupport, TouchTargetCm } }, 0.2f))
 		{
-			Finish(true, FString::Printf(TEXT("the %s did not touch down (%.1f cm above the level)"), TouchSupport == ESupport::Drive ? TEXT("drive wheels") : TouchSupport == ESupport::Front ? TEXT("front omni wheels")
-																																															   : TEXT("rear omni wheels"),
+			Finish(true, FString::Printf(TEXT("the %s did not touch down (%.1f cm above the ground)"), TouchSupport == ESupport::Drive ? TEXT("drive wheels") : TouchSupport == ESupport::Front ? TEXT("front omni wheels")
+																																																: TEXT("rear omni wheels"),
 							 G));
 		}
 		return false;
@@ -3333,6 +3342,29 @@ float URammsRammpGen1CurbController::Gap(ESupport S, float LevelZ) const
 	return static_cast<float>(Highest - Radius(S) - LevelZ);
 }
 
+float URammsRammpGen1CurbController::TouchGap(ESupport S, float LevelZ) const
+{
+	const FName Left = S == ESupport::Drive ? Config.DriveWheelLeftBody : S == ESupport::Front ? Config.FrontOmniLeftBody
+																							   : Config.RearOmniLeftBody;
+	const FName Right = S == ESupport::Drive ? Config.DriveWheelRightBody : S == ESupport::Front ? Config.FrontOmniRightBody
+																								 : Config.RearOmniRightBody;
+	// Within half the step of the level: anything further off is not that level's ground (the other level, past an
+	// edge the hub has not cleared; or something under the wheel that is not the ground).
+	const float Within = FMath::Max(1.0f, 0.5f * FMath::Abs(StepCm));
+	float		Highest = -TNumericLimits<float>::Max();
+	for (const FName Name : { Left, Right })
+	{
+		const FVector Hub = BodyPos(Name);
+		float		  Ground = 0.0f;
+		if (!SurfaceZ(Hub, Ground) || FMath::Abs(Ground - LevelZ) > Within)
+		{
+			Ground = LevelZ;
+		}
+		Highest = FMath::Max(Highest, static_cast<float>(Hub.Z - Radius(S) - Ground));
+	}
+	return Highest;
+}
+
 const FRammsRammpGen1SupportTable& URammsRammpGen1CurbController::TableOf(ESupport S) const
 {
 	return S == ESupport::Drive ? Config.DriveTable : S == ESupport::Front ? Config.FrontTable
@@ -3433,7 +3465,7 @@ bool URammsRammpGen1CurbController::CheckRearLift(FString& OutWhy, bool& bOutDri
 		Check.bGroundFound[i] = SurfaceZ(Hub, Ground);
 		Check.GroundCm[i] = Ground - FarZ;
 		Check.GapCm[i] = static_cast<float>(Hub.Z) - Config.DriveWheelRadiusCm - FarZ;
-		bOutDriveAbove |= Check.GapCm[i] > Config.TouchToleranceCm;
+		bOutDriveAbove |= Check.GapCm[i] - (Check.bGroundFound[i] ? Check.GroundCm[i] : 0.0f) > Config.TouchToleranceCm;
 	}
 	Check.StepCm = StepCm;
 	Check.TouchToleranceCm = Config.TouchToleranceCm;

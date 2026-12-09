@@ -622,6 +622,7 @@ private:
 	float							   LeadingAlong(ESupport S) const; // the pair's hub further on
 	float							   Radius(ESupport S) const;
 	float							   Gap(ESupport S, float LevelZ) const; // the higher wheel's bottom above LevelZ
+	float							   TouchGap(ESupport S, float LevelZ) const; // the same above the ground under its hub (a touchdown's)
 	float							   HeightNow(ESupport S) const;			// its table height at the joint's angle
 	float							   PitchRad() const;					// positive nose up
 	float							   ComAheadOfAxleCm() const;
