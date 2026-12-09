@@ -2,6 +2,7 @@
 
 #include "RammsJointMotionMonitorComponent.h"
 #include "RammsSkeletalPoseComponent.h"
+#include "RammsJointPoseAsset.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 
@@ -13,7 +14,8 @@ URammsJointMotionMonitorComponent::URammsJointMotionMonitorComponent()
 	// Kinova Gen3 on BP_RAMMP_RemoteDisplay.
 	ArmJointNames = { "link_0", "link_1", "link_2", "link_3", "link_4", "link_5", "link_6" };
 
-	// Kinova_Static_Poses "Retracted".
+	// Kinova_Static_Poses "Retracted". A robot whose arm rests elsewhere sets StowedPose, or
+	// StowedPoseAsset and StowedPoseName, on its own monitor.
 	StowedPose = { 22.918312f, 0.0f, 1.145916f, 130.061417f, -89.954376f, -48.128457f, 112.872688f };
 
 	// RAMMP Gen1 drive wheels (the casters are passive).
@@ -33,6 +35,7 @@ void URammsJointMotionMonitorComponent::BeginPlay()
 		return;
 	}
 
+	ApplyStowedPoseAsset();
 	ResolveJointIndices();
 	if (bStartStowed)
 	{
@@ -82,6 +85,24 @@ void URammsJointMotionMonitorComponent::ResolveJointIndices()
 
 	LastWheelTargets.Reset();
 	bHaveWheelBaseline = false;
+}
+
+void URammsJointMotionMonitorComponent::ApplyStowedPoseAsset()
+{
+	if (!StowedPoseAsset || StowedPoseName.IsEmpty())
+	{
+		return;
+	}
+	TArray<float> Angles;
+	if (StowedPoseAsset->GetPoseByName(StowedPoseName, Angles))
+	{
+		StowedPose = MoveTemp(Angles);
+	}
+	else
+	{
+		UE_LOG(LogTemp, Warning, TEXT("RammsJointMotionMonitor: %s has no pose '%s'; StowedPose stays as set."),
+			*StowedPoseAsset->GetName(), *StowedPoseName);
+	}
 }
 
 void URammsJointMotionMonitorComponent::ApplyStowedPose()
