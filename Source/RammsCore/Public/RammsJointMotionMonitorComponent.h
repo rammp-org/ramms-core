@@ -30,6 +30,10 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnRammsWheelsMovingChanged, bool, b
  *
  * Bind OnArmPoseStateChanged / OnWheelsMovingChanged, or read ArmPoseState /
  * bWheelsMoving directly.
+ *
+ * With bStartStowed, it also puts the arm joints at StowedPose when play begins,
+ * so the arm is drawn stowed (not at the joints' zero, straight up) until the
+ * first command says where it really is.
  */
 UCLASS(ClassGroup = (Custom), meta = (BlueprintSpawnableComponent))
 class RAMMSCORE_API URammsJointMotionMonitorComponent : public UActorComponent
@@ -48,6 +52,14 @@ public:
 	/** Arm joint targets (degrees) that count as stowed. Defaults to Kinova_Static_Poses "Retracted". */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Joint Motion|Arm")
 	TArray<float> StowedPose;
+
+	/**
+	 * Put the arm joints at StowedPose when play begins (snapped, not interpolated), so the arm
+	 * is drawn stowed until the first command arrives. Off: they start at whatever the pose
+	 * component's targets are (0, straight up, unless something else set them).
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Joint Motion|Arm")
+	bool bStartStowed = true;
 
 	/** How far (degrees) each arm joint may be from StowedPose and still count as stowed. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Joint Motion|Arm", meta = (ClampMin = "0.0"))
@@ -101,6 +113,7 @@ private:
 	void HandleJointTargetsSet();
 
 	void ResolveJointIndices();
+	void ApplyStowedPose();
 	void SetArmPoseState(ERammsArmPoseState NewState);
 	void SetWheelsMoving(bool bMoving);
 

@@ -34,6 +34,11 @@ void URammsJointMotionMonitorComponent::BeginPlay()
 	}
 
 	ResolveJointIndices();
+	if (bStartStowed)
+	{
+		// Before binding: this is our own starting pose, not a command to classify.
+		ApplyStowedPose();
+	}
 	PoseComponent->OnJointTargetsSet.AddDynamic(this, &URammsJointMotionMonitorComponent::HandleJointTargetsSet);
 
 	// Classify whatever the targets already are, so the state is right before the first command.
@@ -77,6 +82,25 @@ void URammsJointMotionMonitorComponent::ResolveJointIndices()
 
 	LastWheelTargets.Reset();
 	bHaveWheelBaseline = false;
+}
+
+void URammsJointMotionMonitorComponent::ApplyStowedPose()
+{
+	const int32 NumArm = FMath::Min(ArmIndices.Num(), StowedPose.Num());
+	bool		bAny = false;
+	for (int32 i = 0; i < NumArm; ++i)
+	{
+		if (ArmIndices[i] != INDEX_NONE)
+		{
+			PoseComponent->SetJointTarget(ArmIndices[i], StowedPose[i]);
+			bAny = true;
+		}
+	}
+	if (bAny)
+	{
+		// Drawn there at once, not swung up from zero if the pose component interpolates.
+		PoseComponent->SnapToTargets();
+	}
 }
 
 void URammsJointMotionMonitorComponent::HandleJointTargetsSet()
