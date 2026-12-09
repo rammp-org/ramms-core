@@ -93,13 +93,16 @@ namespace RammsRammpGen1Curb
 		// An edge is a run of sample intervals steeper than 1:4, all rising or all falling: a curb's face is near
 		// vertical, a ramp 1:12 or gentler, so a ramp never adds up to a step however long it runs. Its height is
 		// the run's rise, from the ground just before it to the ground just after, and the far level must hold for
-		// LevelCheckCm past it: a strip, or a second step, is not a curb. "Level" allows the far surface a slope of
-		// up to LevelSlope away from the edge: a road falling 6 deg toward its curb (a gutter) is 1.05 cm off a level
-		// line 10 cm out, which a flat centimetre's tolerance alone refused, so a descent onto one was never begun.
+		// LevelCheckCm past it: a strip, or a second step, is not a curb. "Level" allows the far surface to slope back
+		// toward the near level by up to LevelSlope (about 10 deg, LevelSlopeNoiseCm allowing for sampling): a road
+		// falling 6 deg toward its curb (a gutter, going down) is 1.05 cm off a level line 10 cm out, which a flat
+		// centimetre's tolerance alone refused, so a descent onto one was never begun. The other way -- a sidewalk or
+		// driveway that keeps rising past a curb, a road that keeps falling past an edge -- keeps the flat centimetre.
 		constexpr float SteepSlope = 0.25f;
 		constexpr float LevelCheckCm = 10.0f;
 		constexpr float LevelToleranceCm = 1.0f;
-		constexpr float LevelSlope = 0.15f; // tan 8.5 deg: a 6 deg gutter on a 6 deg grade
+		constexpr float LevelSlope = 0.15f;		  // tan 8.5 deg
+		constexpr float LevelSlopeNoiseCm = 0.3f; // so 10 cm out a slope of 0.18 (10 deg) still passes, 0.2 (11 deg) not
 		const auto		Sample = [&](float D, float& OutZ) {
 			 if (SurfaceAt(D, OutZ))
 			 {
@@ -159,7 +162,10 @@ namespace RammsRammpGen1Curb
 			{
 				return false;
 			}
-			if (FMath::Abs(Z - FarZ) > LevelToleranceCm + LevelSlope * (D - PrevD))
+			const float Off = Z - FarZ;
+			const bool	bBack = Off * (FarZ - NearZ) < 0.0f; // back toward the near level
+			const float Allowed = bBack ? FMath::Max(LevelToleranceCm, LevelSlope * (D - PrevD) + LevelSlopeNoiseCm) : LevelToleranceCm;
+			if (FMath::Abs(Off) > Allowed)
 			{
 				OutReason = FString::Printf(TEXT("the ground %.0f cm past the %.1f cm edge at %.0f cm is %.1f cm off its level: not a curb"),
 					D - PrevD, FarZ - NearZ, RunD, Z - FarZ);
@@ -183,6 +189,13 @@ namespace RammsRammpGen1Curb
 		OutStep.HeightCm = FarZ - NearZ;
 		OutStep.NearZ = NearZ;
 		return true;
+	}
+
+	float WheelGapOverGround(float BottomZ, bool bGroundFound, float GroundZ, float LevelZ, float StepCm)
+	{
+		const float Within = FMath::Max(1.0f, 0.5f * FMath::Abs(StepCm));
+		const float Under = bGroundFound && FMath::Abs(GroundZ - LevelZ) <= Within ? GroundZ : LevelZ;
+		return BottomZ - Under;
 	}
 
 	float LandHubPastCm(float RadiusCm, float CornerCm)

@@ -44,6 +44,9 @@ namespace
 	 *  leading drive wheel are half their tracks apart across the path): the crossing held there with nothing moving,
 	 *  and faulted. Now 8.3 cm square: enough to about 9.5 deg off square there (MaxApproachDeg is 10). */
 	constexpr float RammpGen1CurbFrontLandCornerCm = 1.0f;
+	// The face is taken to be at the edge point, where the ground is half way up the rise: a vertical face's corner. A
+	// battered (sloping) face's corner lies half its run further on, which comes off this clearance (a 1.3 cm batter
+	// leaves about 0.4 cm).
 	/** Rolled through, a stop is never passed faster than the robot could still brake to rest this far short of the face
 	 *  or edge its own stop is short of (cm), should what it waits for not come. */
 	constexpr float RammpGen1CurbRollKeepOffCm = 0.5f;
@@ -3332,35 +3335,19 @@ float URammsRammpGen1CurbController::Radius(ESupport S) const
 																				   : Config.RearOmniRadiusCm;
 }
 
-float URammsRammpGen1CurbController::Gap(ESupport S, float LevelZ) const
-{
-	const FName Left = S == ESupport::Drive ? Config.DriveWheelLeftBody : S == ESupport::Front ? Config.FrontOmniLeftBody
-																							   : Config.RearOmniLeftBody;
-	const FName Right = S == ESupport::Drive ? Config.DriveWheelRightBody : S == ESupport::Front ? Config.FrontOmniRightBody
-																								 : Config.RearOmniRightBody;
-	const float Highest = FMath::Max(BodyPos(Left).Z, BodyPos(Right).Z);
-	return static_cast<float>(Highest - Radius(S) - LevelZ);
-}
-
 float URammsRammpGen1CurbController::TouchGap(ESupport S, float LevelZ) const
 {
 	const FName Left = S == ESupport::Drive ? Config.DriveWheelLeftBody : S == ESupport::Front ? Config.FrontOmniLeftBody
 																							   : Config.RearOmniLeftBody;
 	const FName Right = S == ESupport::Drive ? Config.DriveWheelRightBody : S == ESupport::Front ? Config.FrontOmniRightBody
 																								 : Config.RearOmniRightBody;
-	// Within half the step of the level: anything further off is not that level's ground (the other level, past an
-	// edge the hub has not cleared; or something under the wheel that is not the ground).
-	const float Within = FMath::Max(1.0f, 0.5f * FMath::Abs(StepCm));
 	float		Highest = -TNumericLimits<float>::Max();
 	for (const FName Name : { Left, Right })
 	{
 		const FVector Hub = BodyPos(Name);
 		float		  Ground = 0.0f;
-		if (!SurfaceZ(Hub, Ground) || FMath::Abs(Ground - LevelZ) > Within)
-		{
-			Ground = LevelZ;
-		}
-		Highest = FMath::Max(Highest, static_cast<float>(Hub.Z - Radius(S) - Ground));
+		const bool	  bFound = SurfaceZ(Hub, Ground);
+		Highest = FMath::Max(Highest, RammsRammpGen1Curb::WheelGapOverGround(static_cast<float>(Hub.Z) - Radius(S), bFound, Ground, LevelZ, StepCm));
 	}
 	return Highest;
 }
@@ -3465,7 +3452,9 @@ bool URammsRammpGen1CurbController::CheckRearLift(FString& OutWhy, bool& bOutDri
 		Check.bGroundFound[i] = SurfaceZ(Hub, Ground);
 		Check.GroundCm[i] = Ground - FarZ;
 		Check.GapCm[i] = static_cast<float>(Hub.Z) - Config.DriveWheelRadiusCm - FarZ;
-		bOutDriveAbove |= Check.GapCm[i] - (Check.bGroundFound[i] ? Check.GroundCm[i] : 0.0f) > Config.TouchToleranceCm;
+		// As a touchdown measures it (the ground under the wheel within half the step, else the far level): a trace
+		// into a drain is not ground the wheel could be pressed down onto.
+		bOutDriveAbove |= RammsRammpGen1Curb::WheelGapOverGround(Check.GapCm[i], Check.bGroundFound[i], Check.GroundCm[i], 0.0f, StepCm) > Config.TouchToleranceCm;
 	}
 	Check.StepCm = StepCm;
 	Check.TouchToleranceCm = Config.TouchToleranceCm;
