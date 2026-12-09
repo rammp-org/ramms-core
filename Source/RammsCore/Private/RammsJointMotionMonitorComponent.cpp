@@ -13,8 +13,14 @@ URammsJointMotionMonitorComponent::URammsJointMotionMonitorComponent()
 	// Kinova Gen3 on BP_RAMMP_RemoteDisplay.
 	ArmJointNames = { "link_0", "link_1", "link_2", "link_3", "link_4", "link_5", "link_6" };
 
-	// Kinova_Static_Poses "Retracted".
-	StowedPose = { 22.918312f, 0.0f, 1.145916f, 130.061417f, -89.954376f, -48.128457f, 112.872688f };
+	// RAMMP gen_1_5's rest pose (rammp-deployments config/robots/gen_1_5/arm_presets.yaml,
+	// presets.home: [0.4711, -2.0048, 3.1208, -2.1846, 0.0614, -1.1793, 1.2785] rad,
+	// arm_joint_1..7, read off the arm on 2026-11-30), in this display's joint convention:
+	// degrees, signs (-, +, -, +, -, -, -) as the UI bridge's setJoints applies them. The arm
+	// folds up beside the chair on its own side. Kinova_Static_Poses "Retracted" (22.9, 0, 1.1,
+	// 130.1, -90, -48.1, 112.9), used before, put the hand out over the front of the seat, and
+	// the real arm at rest read as Active.
+	StowedPose = { -26.992f, -114.8666f, -178.8087f, -125.1684f, -3.518f, 67.5689f, -73.2527f };
 
 	// RAMMP Gen1 drive wheels (the casters are passive).
 	WheelJointNames = { "drive_wheel_l", "drive_wheel_r" };

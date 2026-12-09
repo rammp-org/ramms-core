@@ -49,7 +49,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Joint Motion|Arm")
 	TArray<FName> ArmJointNames;
 
-	/** Arm joint targets (degrees) that count as stowed. Defaults to Kinova_Static_Poses "Retracted". */
+	/** Arm joint targets (degrees, this display's convention) that count as stowed. Defaults to RAMMP gen_1_5's rest pose (its arm driver's presets.home). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Joint Motion|Arm")
 	TArray<float> StowedPose;
 
