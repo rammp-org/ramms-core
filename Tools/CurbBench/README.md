@@ -6,14 +6,18 @@ RammsCore's curb planner and executor (`Source/RammsCore/Private/Curb`) as a com
 
 | | |
 |---|---|
-| `shim/` | The stand-in: numbers, vectors, arrays, strings, console variables, tasks. Written for this |
+| `shim/` | The stand-in: numbers, vectors, arrays, strings, console variables, tasks; and for whole components, objects with their properties, actors, a world with its ticks, timers and traces, and data tables. Written for this |
+| `tools/reflect.py` | Writes what Unreal's header tool would for the headers it is given (`.generated.h`): `StaticClass`, `Super`, enum names, a visit of every property |
+| `standins/` | Four headers of this plugin's cut down to what the planner and executor need of them |
 | `src/curb_bench.cpp` | The program: a crossing a line in, its result a line of JSON out |
 | `src/planner_input.cpp` | Reads the planner inputs RammsCore writes (`.planin`), and sets the tuning's fields by name |
 | `src/curb_tests.cpp` | Runs `Private/Tests/RammsCurb*Tests.cpp` |
 
+ramms-sim's `mujoco/robot_host` runs all of a robot's components on this stand-in, against its MuJoCo model.
+
 ## Build
 
-Needs CMake 3.20 and a C++20 compiler (Visual Studio 2022 or later, GCC 13, Clang 18).
+Needs CMake 3.20, Python 3.8 and a C++20 compiler (Visual Studio 2022 or later, GCC 13, Clang 18).
 
 ```bash
 cmake -S Tools/CurbBench -B build/curb -DCMAKE_BUILD_TYPE=Release
@@ -65,4 +69,4 @@ Two things in the stand-in are there for that:
 - **`TArray::Sort` keeps Unreal's order of equals** when there are few. Two wheels are often equal, and which goes first is what the robot does. With another order, 2 of the 99 runs changed, one's least margin from 3.9 to 4.6 cm.
 - **Work done beside the plan** (`ParallelFor`, tasks) is done on the same thread, and a plan started early is made only if it is asked for.
 
-What this folder needs from the curb code is that it stays free of the engine: a new Core type or function may need a line in `shim/`, and an include of the engine's does not belong in these files.
+What this folder needs from the curb code is that it stays free of the engine: a new Core type or function may need a line in `shim/`, and an include of the engine's does not belong in these files. The components are not free of it, and need no more than `shim/` has: a new engine function in one may need a line there too.

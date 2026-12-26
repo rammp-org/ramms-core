@@ -73,3 +73,26 @@ public:
 private:
 	std::atomic<T> Value;
 };
+
+/** One that holds words. */
+template <>
+class TAutoConsoleVariable<FString> : public IConsoleVariable
+{
+public:
+	TAutoConsoleVariable(const char* InName, const char* Default, const char* InHelp, uint32 = ECVF_Default)
+		: Value(Default)
+	{
+		Name = InName;
+		Help = InHelp;
+		IConsoleManager::Get().Variables.push_back(this);
+	}
+	FString			  GetValueOnAnyThread() const { return Value; }
+	FString			  GetValueOnGameThread() const { return Value; }
+	IConsoleVariable* operator->() { return this; }
+	IConsoleVariable* AsVariable() { return this; }
+	double			  GetNumber() const override { return FCString::Atod(*Value); }
+	void			  SetNumber(double V) override { Value = FString::Printf("%g", V); }
+	FString			  GetString() const { return Value; }
+
+	FString Value;
+};
