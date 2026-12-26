@@ -1080,7 +1080,9 @@ namespace RammsCurb
 		for (int32 j = 0; j <= Quarter / 2; ++j)
 		{
 			const double	Big = j == 0 ? T : FMath::RadiansToDegrees(FMath::Atan(TanT * FMath::Cos(j * Step)));
-			const double	Small = j == 0 ? 0.0 : FMath::RadiansToDegrees(FMath::Atan(TanT * FMath::Sin(j * Step)));
+			// (On the diagonal the two are one number: a sine and a cosine of 45 deg
+			// need not be, to the bit, and then the ring has four tilts twice.)
+			const double	Small = j == 0 ? 0.0 : (2 * j == Quarter ? Big : FMath::RadiansToDegrees(FMath::Atan(TanT * FMath::Sin(j * Step))));
 			const FVector2D Ring[8] = { { Big, Small }, { -Big, Small }, { Small, Big }, { Small, -Big }, { Big, -Small }, { -Big, -Small },
 				{ -Small, Big }, { -Small, -Big } };
 			for (const FVector2D& D : Ring)

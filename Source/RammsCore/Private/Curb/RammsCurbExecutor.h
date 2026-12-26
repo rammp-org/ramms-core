@@ -1645,6 +1645,11 @@ namespace RammsCurb
 		 *  held -- a linkage sagged under its load -- so the rider's mass
 		 *  stands aft of where the plan has it. */
 		double SeatPitchOffDeg = 0.0;
+		/** The robot as it is, where its masses are not as planned (a heavier
+		 *  rider, one sat further back): the run's least margin
+		 *  (FExecDryRunResult::MinMarginCm) is taken of it, while the executor
+		 *  goes on by the model it was given. Null: that model. */
+		const FRobotModel* TrueModel = nullptr;
 		/** The seat on its way to the plan's height for the run's first this
 		 *  many seconds (FExecMeasure::bSeatToHeight), and starting this far (cm)
 		 *  fore/aft of where the plan begins it. */

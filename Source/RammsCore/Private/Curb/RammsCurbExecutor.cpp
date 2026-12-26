@@ -5744,7 +5744,8 @@ namespace RammsCurb
 					W.bSupport = E.IsSupport(i);
 					W.Gradient = (E.GetWheels()[i].Plane == 1 ? TrueT.Far : TrueT.Near).Gradient;
 				}
-				const FPoseMargin R = MeasuredMargin(In.Model, Meas.Frame, XZ, Ws, Meas.Seat, H, MarginAccelOf(In), MarginDecelOf(In));
+				const FPoseMargin R = MeasuredMargin(Options.TrueModel ? *Options.TrueModel : In.Model, Meas.Frame, XZ, Ws, Meas.Seat, H,
+					MarginAccelOf(In), MarginDecelOf(In));
 				if (R.Support >= 3)
 				{
 					Out.MinMarginCm = FMath::Min(Out.MinMarginCm, R.DynamicCm);

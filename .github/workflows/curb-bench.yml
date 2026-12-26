@@ -1,0 +1,31 @@
+name: curb bench
+
+# The curb planner's and executor's own tests, without Unreal (Tools/CurbBench).
+
+on:
+  pull_request:
+    paths:
+      - "Source/RammsCore/**"
+      - "Tools/CurbBench/**"
+      - ".github/workflows/curb-bench.yml"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: |
+          cmake -S Tools/CurbBench -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build -j "$(nproc)"
+      - name: The planner's own tests
+        run: ctest --test-dir build -j "$(nproc)" --output-on-failure
+      - name: A crossing up and one down
+        run: printf 'id=up step=15.24\nid=down step=-15.24\n' | build/curb_bench | tee out.jsonl && [ "$(grep -c '"exec":{"done":true' out.jsonl)" = 2 ]
