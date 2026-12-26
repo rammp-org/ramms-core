@@ -27,7 +27,7 @@ add_library(ramms_curb STATIC ${CURB_SOURCES}
 # standins/ first: what the planner's files name of RammsCore's components, without the components.
 target_include_directories(ramms_curb PUBLIC standins shim ${CORE}/Private ${CORE}/Public ${CMAKE_BINARY_DIR}/generated)
 if(MSVC)
-  target_compile_options(ramms_curb PUBLIC /Zc:preprocessor)
+  target_compile_options(ramms_curb PUBLIC /Zc:preprocessor /bigobj /utf-8 /W0)
 else()
   target_compile_options(ramms_curb PUBLIC -w -ffp-contract=off) # no fused multiply-adds: the same numbers on every processor
 endif()
@@ -52,9 +52,10 @@ find_package(Threads REQUIRED)
 add_executable(curb_bench src/curb_bench.cpp src/planner_input.cpp)
 target_link_libraries(curb_bench PRIVATE ramms_curb Threads::Threads)
 
-set(TESTS Planner Level LoadShare RunStats Safety Seat SpeedLaw Stability Terrain WalkShape)
-list(TRANSFORM TESTS PREPEND ${CORE}/Private/Tests/RammsCurb OUTPUT_VARIABLE TEST_SOURCES)
-list(TRANSFORM TEST_SOURCES APPEND Tests.cpp)
+# Every file of the curb's tests but those of what is not built here: the components that drive it, what is drawn, the editor's settings.
+# (A new one is built, or breaks the build.)
+file(GLOB TEST_SOURCES CONFIGURE_DEPENDS ${CORE}/Private/Tests/RammsCurb*.cpp)
+list(FILTER TEST_SOURCES EXCLUDE REGEX "RammsCurb(Assist|DebugView|Preferences|Stick|WheelFollow)Tests\\.cpp$")
 add_executable(curb_tests src/curb_tests.cpp ${TEST_SOURCES})
 target_link_libraries(curb_tests PRIVATE ramms_curb)
 

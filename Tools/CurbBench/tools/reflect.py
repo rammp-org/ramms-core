@@ -24,11 +24,11 @@ def strip(text):
             j = n if j < 0 else j + 2
             out.append(re.sub(r"[^\n]", " ", text[i:j]))
             i = j
-        elif text[i] == '"':
+        elif text[i] == '"' or (text[i] == "'" and not (i and (text[i - 1].isalnum() or text[i - 1] == "_"))):   # (not the ' of 1'000)
             j = i + 1
-            while j < n and text[j] != '"':
+            while j < n and text[j] != text[i]:
                 j += 2 if text[j] == "\\" else 1
-            out.append('"' + " " * (j - i - 1) + '"')
+            out.append(text[i] + " " * (j - i - 1) + text[i])
             i = j + 1
         else:
             out.append(text[i])
@@ -151,9 +151,20 @@ def enums(text):
     return out
 
 
+def complete(path, text):
+    """Ends the build where a header has reflected types or properties that were not read: they would be missing without a word."""
+    s = strip(text)
+    read = types(text)
+    for what, there, found in (("UPROPERTY", len(re.findall(r"\bUPROPERTY\s*\(", s)), sum(len(t[4]) for t in read)),
+                               ("type", len(HEAD.findall(s)), sum(t[0] != "IINTERFACE" for t in read)), ("UENUM", len(ENUM.findall(s)), len(enums(text)))):
+        if there != found:
+            raise SystemExit("%s: %d of its %d %ss could be read (reflect.py)" % (path, found, there, what))
+
+
 def generated(path):
     with open(path, encoding="utf-8-sig") as f:
         text = f.read()
+    complete(path, text)
     base = os.path.basename(path)[:-2]
     fid = "FID_" + re.sub(r"\W", "_", base)
     lines = ["// Written by reflect.py from %s. Do not edit." % os.path.basename(path), "#undef CURRENT_FILE_ID", "#define CURRENT_FILE_ID %s" % fid, ""]

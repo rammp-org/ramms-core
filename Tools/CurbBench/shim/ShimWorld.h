@@ -467,21 +467,36 @@ public:
 	}
 	void Tick(double Dt)
 	{
-		const uint64										  Until = Next; // (one set by a call waits for the next frame)
-		std::vector<std::pair<uint64, std::function<void()>>> Due;
+		const uint64		Until = Next; // (one set by a call waits for the next frame)
+		std::vector<uint64> Due;
 		for (FCall& C : Calls)
 		{
 			C.Left -= Dt;
 			if (C.Id <= Until && C.Left <= 0.0)
 			{
-				Due.emplace_back(C.Id, C.Fn);
-				C.Left += C.Every;
+				Due.push_back(C.Id);
 			}
 		}
-		Calls.erase(std::remove_if(Calls.begin(), Calls.end(), [](const FCall& C) { return C.Left <= 0.0 && C.Every <= 0.0f; }), Calls.end());
-		for (const auto& D : Due)
+		for (const uint64 Id : Due)
 		{
-			D.second();
+			// (Until it is no longer due: one that comes round twice a frame is called twice. Unless another of this frame's, or itself,
+			// has cleared it.)
+			for (bool bAgain = true; bAgain;)
+			{
+				const auto C = std::find_if(Calls.begin(), Calls.end(), [&](const FCall& K) { return K.Id == Id; });
+				if (C == Calls.end() || C->Left > 0.0)
+				{
+					break;
+				}
+				const std::function<void()> Fn = C->Fn;
+				bAgain = C->Every > 0.0f;
+				C->Left += C->Every;
+				if (!bAgain)
+				{
+					Calls.erase(C);
+				}
+				Fn();
+			}
 		}
 	}
 

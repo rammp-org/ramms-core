@@ -11,7 +11,7 @@ RammsCore's curb planner and executor (`Source/RammsCore/Private/Curb`) as a com
 | `standins/` | Four headers of this plugin's cut down to what the planner and executor need of them |
 | `src/curb_bench.cpp` | The program: a crossing a line in, its result a line of JSON out |
 | `src/planner_input.cpp` | Reads the planner inputs RammsCore writes (`.planin`), and sets the tuning's fields by name |
-| `src/curb_tests.cpp` | Runs `Private/Tests/RammsCurb*Tests.cpp` |
+| `src/curb_tests.cpp` | Runs `Private/Tests/RammsCurb*Tests.cpp`, but for five files about what is not here (the curb assist, the stick, the wheel follower, the debug view, the editor's preferences): those run in Unreal only |
 
 ramms-sim's `mujoco/robot_host` runs all of a robot's components on this stand-in, against its MuJoCo model.
 
@@ -34,7 +34,7 @@ curb_bench --cvars                                # every console variable the c
 curb_bench --cvar Ramms.Curb.RiseEarly=0 < cases.txt
 ```
 
-A case is a line of `key=value`. A key it does not know is an error.
+A case is a line of `key=value`, a value with spaces in quotes. A key it does not know, one given twice and a number that is none are errors: the case's result says which, and the program ends with 3.
 
 | Key | What |
 |---|---|
@@ -54,7 +54,7 @@ A case is a line of `key=value`. A key it does not know is an error.
 
 The result has the plan's class and figures, `dry` (the plan followed open loop: `DryRun`) and `exec` (the executor closed round a kinematic robot: `ExecDryRun`).
 
-**What it does not show.** The robot is kinematic. Nothing has inertia, no wheel slips and no motor is too weak.
+**What it does not show.** The robot is kinematic. Nothing has inertia, no wheel slips and no motor is too weak. And a plan takes no time: one made on the move is taken up at once, where in Unreal the robot rolls on for the tenth of a second or so that it takes (`ReplanDelaySeconds`, for the executor's tests).
 
 ## A robot's input
 
@@ -68,5 +68,9 @@ Two things in the stand-in are there for that:
 
 - **`TArray::Sort` keeps Unreal's order of equals** when there are few. Two wheels are often equal, and which goes first is what the robot does. With another order, 2 of the 99 runs changed, one's least margin from 3.9 to 4.6 cm.
 - **Work done beside the plan** (`ParallelFor`, tasks) is done on the same thread, and a plan started early is made only if it is asked for.
+
+What Unreal would stop the editor on (a `check`, an index out of an array) is an exception here in every build: that case is an error, that test fails.
+
+Some of it is not the same to the last digit: `FMath::Atan2` is a polynomial in Unreal, and a vector is divided by way of a reciprocal. With both changed to that in a copy, 27 of 72 crossings changed in their last digits, and none in its plan.
 
 What this folder needs from the curb code is that it stays free of the engine: a new Core type or function may need a line in `shim/`, and an include of the engine's does not belong in these files. The components are not free of it, and need no more than `shim/` has: a new engine function in one may need a line there too.

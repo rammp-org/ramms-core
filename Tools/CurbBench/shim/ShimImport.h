@@ -55,11 +55,14 @@ struct FShimValue
 		return Out;
 	}
 
-	/** Unreal's export text. */
-	static FShimValue FromExport(const std::string& Text)
+	/** Unreal's export text. False where it is cut short, or goes on past its value: what there is of it is in Out. */
+	static bool FromExport(const std::string& Text, FShimValue& Out)
 	{
 		std::size_t At = 0;
-		return Export(Text, At);
+		bool		bWhole = true;
+		Out = Export(Text, At, bWhole);
+		Skip(Text, At);
+		return bWhole && At >= Text.size();
 	}
 	static bool FromJson(const std::string& Text, FShimValue& Out)
 	{
@@ -100,7 +103,7 @@ private:
 		++At;
 		return Out;
 	}
-	static FShimValue Export(const std::string& S, std::size_t& At)
+	static FShimValue Export(const std::string& S, std::size_t& At, bool& bWhole)
 	{
 		FShimValue V;
 		Skip(S, At);
@@ -122,11 +125,11 @@ private:
 					V.Kind = EKind::Fields;
 					std::string Name = S.substr(At, End - At);
 					At = End + 1;
-					V.Fields.emplace_back(std::move(Name), Export(S, At));
+					V.Fields.emplace_back(std::move(Name), Export(S, At, bWhole));
 				}
 				else
 				{
-					V.Items.push_back(Export(S, At));
+					V.Items.push_back(Export(S, At, bWhole));
 				}
 				Skip(S, At);
 				if (At < S.size() && S[At] == ',')
@@ -135,6 +138,7 @@ private:
 				}
 				Skip(S, At);
 			}
+			bWhole = bWhole && At < S.size(); // (no bracket to close it)
 			++At;
 			return V;
 		}
@@ -144,10 +148,24 @@ private:
 			V.Word = Quoted(S, At);
 			return V;
 		}
-		while (At < S.size() && S[At] != ',' && S[At] != ')')
+		// (A text's NSLOCTEXT("a", "b", "c") is one word, commas, brackets and all.)
+		int Depth = 0;
+		while (At < S.size() && (Depth > 0 || (S[At] != ',' && S[At] != ')')))
 		{
-			V.Word += S[At++];
+			const std::size_t From = At;
+			if (S[At] == '"')
+			{
+				Quoted(S, At);
+			}
+			else
+			{
+				Depth += S[At] == '(' ? 1 : S[At] == ')' ? -1
+														 : 0;
+				++At;
+			}
+			V.Word += S.substr(From, std::min(At, S.size()) - From);
 		}
+		bWhole = bWhole && Depth == 0;
 		return V;
 	}
 	static bool Json(const std::string& S, std::size_t& At, FShimValue& V)
@@ -266,7 +284,8 @@ struct TShimImport
 	{
 		if (const FShimValue* Text = V.Kind == FShimValue::EKind::Fields && V.Field("struct") ? V.Field("text") : nullptr)
 		{
-			return Read(FShimValue::FromExport(Text->Word), Out);
+			FShimValue Whole;
+			return FShimValue::FromExport(Text->Word, Whole) && Read(Whole, Out);
 		}
 		if constexpr (std::is_same_v<T, bool>)
 		{
@@ -284,9 +303,16 @@ struct TShimImport
 		{
 			char*		 End = nullptr;
 			const double X = std::strtod(V.Word.c_str(), &End);
-			if (V.Kind != FShimValue::EKind::Word || End == V.Word.c_str() || *End)
+			if (V.Kind != FShimValue::EKind::Word || End == V.Word.c_str() || *End || !std::isfinite(X))
 			{
 				return false;
+			}
+			if constexpr (std::is_integral_v<T>)
+			{
+				if (X != std::floor(X) || X < static_cast<double>(std::numeric_limits<T>::lowest()) || X > static_cast<double>(std::numeric_limits<T>::max()))
+				{
+					return false;
+				}
 			}
 			Out = static_cast<T>(X);
 			return true;
@@ -330,6 +356,14 @@ struct TShimImport
 		{
 			Out = FText::FromString(FString(V.Word));
 			return true;
+		}
+		else if constexpr (std::is_same_v<T, FColor> || std::is_same_v<T, FLinearColor>)
+		{
+			// (Fields that are not there stay as they are.)
+			const FShimValue *R = V.Field("R"), *G = V.Field("G"), *B = V.Field("B"), *A = V.Field("A");
+			using C = decltype(Out.R);
+			return (R || G || B) && (!R || TShimImport<C>::Read(*R, Out.R)) && (!G || TShimImport<C>::Read(*G, Out.G)) && (!B || TShimImport<C>::Read(*B, Out.B))
+				&& (!A || TShimImport<C>::Read(*A, Out.A));
 		}
 		else if constexpr (std::is_same_v<T, FVector2D> || std::is_same_v<T, FVector>)
 		{

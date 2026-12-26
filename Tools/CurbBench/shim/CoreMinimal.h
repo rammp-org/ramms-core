@@ -14,7 +14,6 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
-#include <cassert>
 #include <cctype>
 #include <cmath>
 #include <cstdarg>
@@ -30,6 +29,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -38,6 +38,15 @@
 #include <vector>
 
 // --- What Unreal's build and its header tool take care of ---------------------
+
+/** What Unreal stops the editor on (a check, an index out of an array) is an exception here, in every build: a crossing that runs into
+ *  one ends as an error of its own, and never goes on with what it read. */
+[[noreturn]] inline void ShimWrong(const char* What, const char* File, int Line)
+{
+	const std::string Path(File);
+	throw std::logic_error("check failed: " + std::string(What) + " (" + Path.substr(Path.find_last_of("/\\") + 1) + ":" + std::to_string(Line) + ")");
+}
+#define SHIM_CHECK(X) ((X) ? static_cast<void>(0) : ShimWrong(#X, __FILE__, __LINE__))
 
 #define WITH_DEV_AUTOMATION_TESTS 1
 #define WITH_EDITOR 0
@@ -60,8 +69,8 @@
 #define FORCEINLINE inline
 #define FORCENOINLINE
 #define TEXT(X) X
-#define check(X) assert(X)
-#define checkf(X, ...) assert(X)
+#define check(X) SHIM_CHECK(X)
+#define checkf(X, ...) SHIM_CHECK(X)
 #define ensure(X) (!!(X))
 #define ensureMsgf(X, ...) (!!(X))
 #define UTF8_TO_TCHAR(S) (S)
@@ -780,12 +789,12 @@ public:
 	const T* GetData() const { return Data; }
 	T&		 operator[](int32 i)
 	{
-		assert(IsValidIndex(i));
+		SHIM_CHECK(IsValidIndex(i));
 		return Data[i];
 	}
 	const T& operator[](int32 i) const
 	{
-		assert(IsValidIndex(i));
+		SHIM_CHECK(IsValidIndex(i));
 		return Data[i];
 	}
 	T&		 Last(int32 Back = 0) { return (*this)[Count - 1 - Back]; }
@@ -1250,7 +1259,7 @@ public:
 	T*	  GetData() const { return Data; }
 	T&	  operator[](int32 i) const
 	{
-		assert(IsValidIndex(i));
+		SHIM_CHECK(IsValidIndex(i));
 		return Data[i];
 	}
 	T&		   Last(int32 Back = 0) const { return (*this)[Count - 1 - Back]; }

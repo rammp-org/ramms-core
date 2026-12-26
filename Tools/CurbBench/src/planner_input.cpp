@@ -18,7 +18,7 @@ namespace CurbBench
 		{
 			char* End = nullptr;
 			Out = std::strtod(S.c_str(), &End);
-			return End != S.c_str() && *End == 0;
+			return End != S.c_str() && *End == 0 && !std::isnan(Out);
 		}
 		std::vector<double> Numbers(const std::string& S)
 		{

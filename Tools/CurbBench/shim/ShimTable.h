@@ -6,6 +6,10 @@ struct FTableRowBase
 {
 	virtual ~FTableRowBase() = default;
 };
+/** An address of its own for each type of row. */
+template <typename Row>
+inline const char ShimRowKind = 0;
+
 class UDataTable : public UObject
 {
 public:
@@ -80,7 +84,7 @@ private:
 	template <typename Row>
 	Row* RowOf(const std::pair<FName, FShimValue>& G) const
 	{
-		std::shared_ptr<void>& Kept = Read[&G];
+		std::shared_ptr<void>& Kept = Read[{ &G, &ShimRowKind<Row> }]; // (as each struct it is asked for as)
 		if (!Kept)
 		{
 			std::shared_ptr<Row>  R = std::make_shared<Row>();
@@ -100,7 +104,7 @@ private:
 		return static_cast<Row*>(Kept.get());
 	}
 	std::vector<std::pair<FName, FShimValue>>									 Given;
-	mutable std::map<const std::pair<FName, FShimValue>*, std::shared_ptr<void>> Read;
+	mutable std::map<std::pair<const void*, const void*>, std::shared_ptr<void>> Read;
 };
 class UBlueprintFunctionLibrary : public UObject
 {

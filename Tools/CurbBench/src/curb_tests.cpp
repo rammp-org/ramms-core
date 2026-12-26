@@ -42,7 +42,15 @@ int main(int argc, char** argv)
 			continue;
 		}
 		const double Began = FPlatformTime::Seconds();
-		const bool	 bOk = T->RunTest(FString()) && T->Errors.empty();
+		bool		 bOk = false;
+		try
+		{
+			bOk = T->RunTest(FString()) && T->Errors.empty();
+		}
+		catch (const std::exception& Wrong) // what Unreal would have stopped on
+		{
+			T->Errors.push_back(Wrong.what());
+		}
 		++Ran;
 		Failed += bOk ? 0 : 1;
 		std::printf("%s  %-70s %6.2f s\n", bOk ? "ok  " : "FAIL", T->Name.c_str(), FPlatformTime::Seconds() - Began);

@@ -329,7 +329,8 @@ private:
 template <typename E>
 struct TShimImport<TEnumAsByte<E>, void>
 {
-	static bool From(const void*, TEnumAsByte<E>&) { return true; }
+	/** (No names of an engine enum here to read one by.) */
+	static bool From(const void*, TEnumAsByte<E>&) { return false; }
 };
 
 struct FColor
@@ -358,16 +359,6 @@ struct FLinearColor
 };
 inline const FLinearColor FLinearColor::White(1, 1, 1), FLinearColor::Black(0, 0, 0), FLinearColor::Red(1, 0, 0), FLinearColor::Green(0, 1, 0),
 	FLinearColor::Blue(0, 0, 1), FLinearColor::Yellow(1, 1, 0), FLinearColor::Gray(0.5f, 0.5f, 0.5f), FLinearColor::Transparent(0, 0, 0, 0);
-template <>
-struct TShimImport<FColor, void>
-{
-	static bool From(const void*, FColor&) { return true; }
-};
-template <>
-struct TShimImport<FLinearColor, void>
-{
-	static bool From(const void*, FLinearColor&) { return true; }
-};
 
 template <typename T>
 struct TObjectPtr
