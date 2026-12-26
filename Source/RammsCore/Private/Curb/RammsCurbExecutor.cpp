@@ -96,9 +96,10 @@ namespace RammsCurb
 			TEXT("1: a centre wheel carrying the robot that sits at its load cap for half the frame, or carries more than 0.7 of the "
 				 "weight, does not walk aft (nor count its loading) until it carries less. 0 (the default): not."),
 			ECVF_Default);
-		TAutoConsoleVariable<float> CVarCurbLoadTouchN(TEXT("Ramms.Curb.LoadTouchN"), 0.0f,
-			TEXT("A wheel being set down near its surface whose leg carries more than this (N, from its motors' efforts) has touched "
-				 "down. 0 (the default): not used."),
+		TAutoConsoleVariable<float> CVarCurbLoadTouchN(TEXT("Ramms.Curb.LoadTouchN"), 300.0f,
+			TEXT("A wheel being set down near its surface whose leg carries more than this (N, from its motors' efforts; 300 by default) "
+				 "has touched down: on ground a little higher than it was seen, at once, rather than when the leg stalls or lifts the "
+				 "robot. 0: not used. Without a backend that reads the motors' efforts it does nothing."),
 			ECVF_Default);
 
 		/** Of the frame a load motor sat at its load cap, the share at which
@@ -5248,6 +5249,8 @@ namespace RammsCurb
 				  L.XZ = FVector2D(M.IsCentre(i) ? Leg[i].X : M.CornerX(i, Shown[i]), Shown[i]);
 				  L.LagZ = LagZ[i];
 				  L.bValid = true;
+				  L.bLoad = Options.LoadNPerCm > 0.0;
+				  L.LoadN = Options.LoadNPerCm * FMath::Max(0.0, Shown[i] - LagZ[i]);
 				  if (M.IsCentre(i))
 				  {
 					  L.HipTurnPerCmX = Options.CentreHipTurnPerCmX;

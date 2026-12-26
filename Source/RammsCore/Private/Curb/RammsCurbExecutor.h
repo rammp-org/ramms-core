@@ -1641,6 +1641,9 @@ namespace RammsCurb
 		/** The executor works out the load caps (FExecutor::SetLoadCaps); the
 		 *  kinematic robot takes no notice of them. */
 		bool bLoadCaps = false;
+		/** The legs' loads read (FExecLeg::LoadN): this much (N) for each cm the
+		 *  ground holds a leg above where its servos have it. 0: not read. */
+		double LoadNPerCm = 0.0;
 		/** The seat's platform measures this far (deg) nose-up of where it is
 		 *  held -- a linkage sagged under its load -- so the rider's mass
 		 *  stands aft of where the plan has it. */

@@ -4074,6 +4074,59 @@ bool FRammsCurbExecutorTracedTouchdown::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbExecutorLoadTouchdown,
+	"Ramms.Curb.Executor.LoadTouchdown",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbExecutorLoadTouchdown::RunTest(const FString& Parameters)
+{
+	// The sidewalk 1 cm higher than planned and no traces to say so: a wheel set
+	// down on it stands on it 1 cm early. By default its leg's load says so
+	// (Ramms.Curb.LoadTouchN); without that, or on a robot that does not read
+	// its legs' loads, it is down only once its leg has stopped.
+	const RammsCurb::FPlannerInput In = PlanOn(PlanScenario(TEXT("Square"), true));
+	const RammsCurb::FCurbSchedule S = RammsCurb::PlanCrossing(In);
+	if (!TestTrue(TEXT("planned"), S.IsValid()))
+	{
+		return true;
+	}
+	const auto Run = [&](const FString& What, double Higher, double LoadNPerCm, int32& ByLoad, double& FirstDownAt) {
+		RammsCurb::FExecDryRunOptions Options;
+		Options.bProbes = false;
+		Options.TrueOffsetCm = FVector2D(0.0, Higher);
+		Options.LoadNPerCm = LoadNPerCm;
+		const RammsCurb::FExecDryRunResult R = ExecDisturbed(*this, What, In, S, Options);
+		TestTrue(FString::Printf(TEXT("%s: done, no fault (%s)"), *What, *R.FaultWhy), R.bDone && !R.bFaulted);
+		ByLoad = 0;
+		FirstDownAt = -1.0;
+		for (const FString& L : R.Log)
+		{
+			ByLoad += L.Contains(TEXT("touched down (its leg carrying")) ? 1 : 0;
+			if (FirstDownAt < 0.0 && L.Contains(TEXT("touched down (")))
+			{
+				FirstDownAt = FCString::Atod(*L.Mid(2));
+			}
+		}
+	};
+	int32  ByLoad = 0, ByLoadOff = 0, ByLoadUnread = 0, ByLoadFlat = 0;
+	double At = 0.0, AtOff = 0.0, AtUnread = 0.0, AtFlat = 0.0;
+	Run(TEXT("Square up, the sidewalk 1 cm high"), 1.0, 2000.0, ByLoad, At);
+	TestTrue(FString::Printf(TEXT("wheels down by their legs' loads: %d"), ByLoad), ByLoad >= 2);
+	Run(TEXT("Square up, the sidewalk 1 cm high, no loads read"), 1.0, 0.0, ByLoadUnread, AtUnread);
+	TestEqual(TEXT("no loads read: none down by it"), ByLoadUnread, 0);
+	{
+		FScopedCVarFloat Off(TEXT("Ramms.Curb.LoadTouchN"), 0.0f);
+		Run(TEXT("Square up, the sidewalk 1 cm high, LoadTouchN 0"), 1.0, 2000.0, ByLoadOff, AtOff);
+		TestEqual(TEXT("LoadTouchN 0: none down by it"), ByLoadOff, 0);
+	}
+	TestTrue(FString::Printf(TEXT("the first wheel known to be down sooner: at %.2f s, not %.2f (LoadTouchN 0) or %.2f (no loads read)"), At, AtOff, AtUnread),
+		At > 0.0 && At < AtOff - 0.05 && At < AtUnread - 0.05);
+	// Where the sidewalk is where it was planned, the surface itself says it first.
+	Run(TEXT("Square up, the sidewalk as planned"), 0.0, 2000.0, ByLoadFlat, AtFlat);
+	TestEqual(TEXT("the sidewalk as planned: none down by its load"), ByLoadFlat, 0);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbExecutorRidge,
 	"Ramms.Curb.Executor.Ridge",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
