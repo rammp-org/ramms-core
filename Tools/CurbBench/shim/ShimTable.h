@@ -73,6 +73,8 @@ public:
 	}
 	const UScriptStruct* GetRowStruct() const { return nullptr; }
 	int32				 Num() const { return static_cast<int32>(Given.size()); }
+	/** What the rows read so far have that their struct does not, or could not be read: a line each. */
+	mutable std::string Notes;
 
 private:
 	template <typename Row>
@@ -85,6 +87,14 @@ private:
 			FShimFieldVisitor	  Each(G.second);
 			FShimPropertyVisitor& V = Each;
 			R->VisitProperties(V);
+			for (const std::string& P : Each.Problems)
+			{
+				Notes += G.first.ToString().Str() + "." + P + "\n";
+			}
+			for (const std::string& U : Each.Unknown())
+			{
+				Notes += U == "name" ? "" : G.first.ToString().Str() + "." + U + " unknown\n";
+			}
 			Kept = R;
 		}
 		return static_cast<Row*>(Kept.get());

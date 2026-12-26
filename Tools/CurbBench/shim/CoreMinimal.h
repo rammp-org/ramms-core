@@ -1527,9 +1527,6 @@ private:
 	std::unordered_map<K, int32, TShimHash<K>> At;
 	std::vector<FPair>						   Pairs;
 };
-template <typename K, typename V>
-struct TShimIsMap;
-
 /** A set, walked likewise. */
 template <typename K>
 class TSet
@@ -1568,9 +1565,13 @@ public:
 			Add(X);
 		}
 	}
-	int32	  Remove(const K& Key) { return Map.Remove(Key); }
-	bool	  Contains(const K& Key) const { return Map.Contains(Key); }
-	const K*  Find(const K& Key) const { return Map.Contains(Key) ? &Key : nullptr; }
+	int32	 Remove(const K& Key) { return Map.Remove(Key); }
+	bool	 Contains(const K& Key) const { return Map.Contains(Key); }
+	const K* Find(const K& Key) const
+	{
+		const auto It = Map.At.find(Key);
+		return It == Map.At.end() ? nullptr : &Map.Pairs[It->second].Key;
+	}
 	int32	  Num() const { return Map.Num(); }
 	bool	  IsEmpty() const { return Map.IsEmpty(); }
 	void	  Reset() { Map.Reset(); }

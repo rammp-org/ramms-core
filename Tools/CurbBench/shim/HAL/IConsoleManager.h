@@ -17,10 +17,24 @@ public:
 	virtual ~IConsoleVariable() = default;
 	virtual double GetNumber() const = 0;
 	virtual void   SetNumber(double Value) = 0;
-	float		   GetFloat() const { return static_cast<float>(GetNumber()); }
-	int32		   GetInt() const { return static_cast<int32>(GetNumber()); }
-	bool		   GetBool() const { return GetNumber() != 0.0; }
-	uint32		   GetFlags() const { return ECVF_Default; }
+	/** From text; false where it is not one of its kind. */
+	virtual bool SetText(const char* Text)
+	{
+		char*		 End = nullptr;
+		const double V = std::strtod(Text, &End);
+		if (End == Text || *End)
+		{
+			return false;
+		}
+		SetNumber(V);
+		return true;
+	}
+	/** As it was at first. */
+	virtual void Reset() = 0;
+	float		 GetFloat() const { return static_cast<float>(GetNumber()); }
+	int32		 GetInt() const { return static_cast<int32>(GetNumber()); }
+	bool		 GetBool() const { return GetNumber() != 0.0; }
+	uint32		 GetFlags() const { return ECVF_Default; }
 	template <typename T, typename = std::enable_if_t<std::is_arithmetic_v<T>>>
 	void Set(T Value, EConsoleVariableFlags = ECVF_SetByCode)
 	{
@@ -57,7 +71,7 @@ class TAutoConsoleVariable : public IConsoleVariable
 {
 public:
 	TAutoConsoleVariable(const char* InName, const T& Default, const char* InHelp, uint32 = ECVF_Default)
-		: Value(Default)
+		: Value(Default), First(Default)
 	{
 		Name = InName;
 		Help = InHelp;
@@ -69,9 +83,11 @@ public:
 	IConsoleVariable* AsVariable() { return this; }
 	double			  GetNumber() const override { return static_cast<double>(GetValueOnAnyThread()); }
 	void			  SetNumber(double V) override { Value.store(static_cast<T>(V), std::memory_order_relaxed); }
+	void			  Reset() override { Value.store(First, std::memory_order_relaxed); }
 
 private:
 	std::atomic<T> Value;
+	const T		   First;
 };
 
 /** One that holds words. */
@@ -80,7 +96,7 @@ class TAutoConsoleVariable<FString> : public IConsoleVariable
 {
 public:
 	TAutoConsoleVariable(const char* InName, const char* Default, const char* InHelp, uint32 = ECVF_Default)
-		: Value(Default)
+		: Value(Default), First(Default)
 	{
 		Name = InName;
 		Help = InHelp;
@@ -93,6 +109,13 @@ public:
 	double			  GetNumber() const override { return FCString::Atod(*Value); }
 	void			  SetNumber(double V) override { Value = FString::Printf("%g", V); }
 	FString			  GetString() const { return Value; }
+	bool			  SetText(const char* Text) override
+	{
+		Value = Text;
+		return true;
+	}
+	void Reset() override { Value = First; }
 
-	FString Value;
+	FString		  Value;
+	const FString First;
 };

@@ -201,8 +201,7 @@ private:
 					V.Items.push_back(std::move(Item));
 				}
 			}
-			++At;
-			return true;
+			return At++ < S.size(); // (cut short: no bracket to close it)
 		}
 		V.Kind = EKind::Word;
 		while (At < S.size() && S[At] != ',' && S[At] != ']' && S[At] != '}' && !std::isspace(static_cast<unsigned char>(S[At])))
@@ -275,14 +274,17 @@ struct TShimImport
 			{
 				return false;
 			}
-			Out = ShimCompareNoCase(V.Word.c_str(), "true") == 0 || V.Word == "1";
-			return true;
+			char*		 End = nullptr;
+			const double X = std::strtod(V.Word.c_str(), &End);
+			const bool	 bNumber = End != V.Word.c_str() && *End == 0;
+			Out = bNumber ? X != 0.0 : ShimCompareNoCase(V.Word.c_str(), "true") == 0;
+			return bNumber || Out || ShimCompareNoCase(V.Word.c_str(), "false") == 0;
 		}
 		else if constexpr (std::is_arithmetic_v<T>)
 		{
 			char*		 End = nullptr;
 			const double X = std::strtod(V.Word.c_str(), &End);
-			if (V.Kind != FShimValue::EKind::Word || End == V.Word.c_str())
+			if (V.Kind != FShimValue::EKind::Word || End == V.Word.c_str() || *End)
 			{
 				return false;
 			}

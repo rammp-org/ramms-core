@@ -44,8 +44,14 @@ namespace CurbBench
 		}
 		bool SetField(bool& F, const std::string& S)
 		{
-			F = S == "1" || S == "true";
-			return F || S == "0" || S == "false";
+			double V = 0.0;
+			if (Parse(V, S))
+			{
+				F = V != 0.0;
+				return true;
+			}
+			F = S == "true" || S == "True";
+			return F || S == "false" || S == "False";
 		}
 		bool SetField(FVector2D& F, const std::string& S)
 		{
@@ -62,7 +68,7 @@ namespace CurbBench
 		bool SetField(ERammsCurbGait& F, const std::string& S)
 		{
 			F = S.find("PerAxle") != std::string::npos ? ERammsCurbGait::PerAxle : ERammsCurbGait::PerWheel;
-			return true;
+			return F == ERammsCurbGait::PerAxle || S.find("PerWheel") != std::string::npos;
 		}
 
 		const FField Fields[] = {

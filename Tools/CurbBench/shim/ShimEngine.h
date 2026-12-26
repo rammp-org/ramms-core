@@ -16,7 +16,7 @@ class UActorComponent;
 class USceneComponent;
 struct FShimPropertyVisitor;
 
-/** What a property is set through (src/import.h): one call a property, by its name in the declaration. */
+/** What a property is set through (ShimImport.h): one call a property, by its name in the declaration. */
 template <typename T, typename = void>
 struct TShimImport;
 struct FShimPropertyVisitor
@@ -562,13 +562,14 @@ public:
 	template <typename F>
 	FDelegateHandle AddLambda(F&& Fn)
 	{
-		Calls.push_back({ ++Next, std::function<void(Args...)>(static_cast<F&&>(Fn)) });
+		Calls.push_back({ ++Next, nullptr, {}, std::function<void(Args...)>(static_cast<F&&>(Fn)) });
 		return FDelegateHandle{ Next };
 	}
 	template <typename O, typename C>
 	FDelegateHandle AddUObject(O* Obj, void (C::*M)(Args...))
 	{
-		return AddLambda([Obj, M](Args... A) { (static_cast<C*>(Obj)->*M)(A...); });
+		Calls.push_back({ ++Next, Obj, Bytes(M), [Obj, M](Args... A) { (static_cast<C*>(Obj)->*M)(A...); } });
+		return FDelegateHandle{ Next };
 	}
 	template <typename O, typename C>
 	void ShimAddDynamic(O* Obj, void (C::*M)(Args...))
@@ -576,33 +577,58 @@ public:
 		AddUObject(Obj, M);
 	}
 	template <typename O, typename C>
-	void ShimRemoveDynamic(O*, void (C::*)(Args...))
+	void ShimAddUnique(O* Obj, void (C::*M)(Args...))
 	{
+		ShimRemoveDynamic(Obj, M);
+		AddUObject(Obj, M);
+	}
+	template <typename O, typename C>
+	void ShimRemoveDynamic(O* Obj, void (C::*M)(Args...))
+	{
+		Drop([&](const FCall& C_) { return C_.Of == Obj && C_.Method == Bytes(M); });
 	}
 	void Remove(FDelegateHandle H)
 	{
-		Calls.erase(std::remove_if(Calls.begin(), Calls.end(), [&](const auto& C) { return C.first == H.Id; }), Calls.end());
+		Drop([&](const FCall& C) { return C.Id == H.Id; });
 	}
-	template <typename O>
-	void RemoveAll(const O*)
+	void RemoveAll(const void* Obj)
 	{
+		Drop([&](const FCall& C) { return C.Of == Obj; });
 	}
 	void Clear() { Calls.clear(); }
 	bool IsBound() const { return !Calls.empty(); }
 	void Broadcast(Args... A) const
 	{
-		for (const auto& C : std::vector<std::pair<int, std::function<void(Args...)>>>(Calls))
+		for (const FCall& C : std::vector<FCall>(Calls))
 		{
-			C.second(A...);
+			C.Fn(A...);
 		}
 	}
 
 private:
-	std::vector<std::pair<int, std::function<void(Args...)>>> Calls;
-	int														  Next = 0;
+	/** Of and Method: the object and which of its functions, where it is one's. */
+	struct FCall
+	{
+		int							 Id;
+		const void*					 Of;
+		std::string					 Method;
+		std::function<void(Args...)> Fn;
+	};
+	template <typename M>
+	static std::string Bytes(M Method)
+	{
+		return std::string(reinterpret_cast<const char*>(&Method), sizeof(Method));
+	}
+	template <typename F>
+	void Drop(F&& If)
+	{
+		Calls.erase(std::remove_if(Calls.begin(), Calls.end(), If), Calls.end());
+	}
+	std::vector<FCall> Calls;
+	int				   Next = 0;
 };
 #define AddDynamic(Obj, Fn) ShimAddDynamic(Obj, Fn)
-#define AddUniqueDynamic(Obj, Fn) ShimAddDynamic(Obj, Fn)
+#define AddUniqueDynamic(Obj, Fn) ShimAddUnique(Obj, Fn)
 #define RemoveDynamic(Obj, Fn) ShimRemoveDynamic(Obj, Fn)
 template <typename R, typename... Args>
 class TShimDelegate

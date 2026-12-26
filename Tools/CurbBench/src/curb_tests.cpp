@@ -60,5 +60,5 @@ int main(int argc, char** argv)
 		std::fflush(stdout);
 	}
 	std::printf("%d of %d tests passed\n", Ran - Failed, Ran);
-	return Failed ? 1 : 0;
+	return Failed || At == 0 ? 1 : 0; // (none by that name)
 }

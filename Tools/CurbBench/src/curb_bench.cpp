@@ -372,12 +372,11 @@ int main(int argc, char** argv)
 		}
 		const std::size_t At = Value.find('=');
 		IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Value.substr(0, At).c_str());
-		if (!Var || At == std::string::npos)
+		if (!Var || At == std::string::npos || !Var->SetText(Value.c_str() + At + 1))
 		{
 			std::fprintf(stderr, "no console variable %s\n", Value.c_str());
 			return 2;
 		}
-		Var->Set(std::strtod(Value.c_str() + At + 1, nullptr));
 	}
 
 	std::vector<std::string>			 Cases;

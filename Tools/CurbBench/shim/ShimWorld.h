@@ -524,7 +524,7 @@ public:
 	}
 	UClass* GetClass() const override { return StaticClass(); }
 	UWorld* GetWorld() const override { return const_cast<UWorld*>(this); }
-	/** A trace straight through the world: what the physics has there (src/host.cpp). True with the first surface met. */
+	/** A trace straight through the world: what the physics has there (whoever runs the world sets it). True with the first surface met. */
 	std::function<bool(const FVector& From, const FVector& To, FHitResult& Out)> Trace;
 	bool																		 LineTraceSingleByChannel(FHitResult& Out, const FVector& From, const FVector& To, ECollisionChannel, const FCollisionQueryParams& = FCollisionQueryParams()) const
 	{
