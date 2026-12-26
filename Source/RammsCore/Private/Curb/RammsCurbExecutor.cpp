@@ -1564,6 +1564,7 @@ namespace RammsCurb
 		W.SwingLow.Reset();
 		W.LandHigh.Reset();
 		W.NoGround.Reset();
+		W.LoadTouch.Reset();
 		W.Press.Reset();
 		LatestAxle = M->Axle(Leg);
 	}
@@ -3388,9 +3389,9 @@ namespace RammsCurb
 					const bool bPressing = W.Press.Tick(L.WheelWorld.Z, L.XZ.Y, Dt);
 					const bool bPress = bNear && bPressing;
 					// Or its leg carrying the robot (Ramms.Curb.LoadTouchN, its motors'
-					// efforts).
+					// efforts), for longer than a jolt of it lasts (LoadTouchSeconds).
 					const double LoadTouchN = static_cast<double>(CVarCurbLoadTouchN.GetValueOnAnyThread());
-					const bool	 bLoadTouch = LoadTouchN > 0.0 && bNear && L.bLoad && L.LoadN > LoadTouchN;
+					const bool	 bLoadTouch = W.LoadTouch.Tick(LoadTouchN > 0.0 && bBegun && bNear && L.bLoad && L.LoadN > LoadTouchN, Dt, LoadTouchSeconds);
 					// The landing check. Stopped by something above where it is to
 					// land by more than LandingToleranceCm -- the lip, a thing lying
 					// there -- (for TouchdownFaultSeconds), or pressing on it there:
@@ -5129,6 +5130,10 @@ namespace RammsCurb
 		return X + FMath::Sign(Rate) * Slower * FMath::Max(Slower / (2.0 * Accel), Dt);
 	}
 
+	/** The dry run's robot stands on a wheel the executor has for down while it is no further (cm) over the ground than this: what a leg
+	 *  gives as it takes its load up, and gives up. One taken for down higher than that holds nothing up. */
+	static constexpr double CarryWithinCm = 0.6;
+
 	FExecDryRunResult ExecDryRun(const FPlannerInput& In, const FCurbSchedule& Plan, const FExecDryRunOptions& Options)
 	{
 		FExecDryRunResult Out;
@@ -5201,6 +5206,8 @@ namespace RammsCurb
 		WalkSeen.Init(0, N);
 		WalkCmdWas.Init(0.0, N);
 		WalkRateWas.Init(0.0, N);
+		TArray<double> FalseLoadFor; // (FExecDryRunOptions::FalseLoadN)
+		FalseLoadFor.Init(0.0, N);
 		// (...and the span of fore/aft the plan's walk has for each side.)
 		FVector2D WalkSpan[2] = { FVector2D(TNumericLimits<double>::Max(), -TNumericLimits<double>::Max()), FVector2D(TNumericLimits<double>::Max(), -TNumericLimits<double>::Max()) };
 		for (const FScheduleSample& Sm : Plan.Samples)
@@ -5266,6 +5273,12 @@ namespace RammsCurb
 				  L.bValid = true;
 				  L.bLoad = Options.LoadNPerCm > 0.0;
 				  L.LoadN = Options.LoadNPerCm * FMath::Max(0.0, Shown[i] - LagZ[i]);
+				  if (Options.FalseLoadN != 0.0 && E.GetWheels().Num() == N && E.GetWheels()[i].State == ERammsCurbWheelState::Planting
+					  && E.GetWheels()[i].BottomCm <= T.LandingToleranceCm + TerrainToleranceCm)
+				  {
+					  FalseLoadFor[i] += Dt;
+					  L.LoadN = FalseLoadFor[i] <= Options.FalseLoadSeconds ? Options.FalseLoadN : L.LoadN;
+				  }
 				  if (M.IsCentre(i))
 				  {
 					  L.HipTurnPerCmX = Options.CentreHipTurnPerCmX;
@@ -5620,7 +5633,9 @@ namespace RammsCurb
 				for (int32 i = 0; i < N; ++i)
 				{
 					const FVector W = WheelWorld(F0, i);
-					Carry |= (E.IsSupport(i) || W.Z <= NeedAt(i, W, Attitude) + 1e-3 ? 1u : 0u) << i;
+					// (A wheel the executor has for down carries where it is down, within what a leg gives as it takes up its
+					// load: one taken for down in the air holds nothing up.)
+					Carry |= (W.Z <= NeedAt(i, W, Attitude) + (E.IsSupport(i) ? CarryWithinCm : 1e-3) ? 1u : 0u) << i;
 				}
 				double Sx = 0, Sy = 0, Sxx = 0, Syy = 0, Sxy = 0, Sr = 0, Sxr = 0, Syr = 0;
 				int32  n = 0;
@@ -5759,13 +5774,17 @@ namespace RammsCurb
 					XZ.Add(Meas.Legs[i].XZ);
 					FMeasuredWheel& W = Ws.AddDefaulted_GetRef();
 					W.Centre = Meas.Legs[i].WheelWorld;
-					W.bSupport = E.IsSupport(i);
+					W.bSupport = E.IsSupport(i) && ((Carry >> i) & 1u);
 					W.Gradient = (E.GetWheels()[i].Plane == 1 ? TrueT.Far : TrueT.Near).Gradient;
 				}
 				const FPoseMargin R = MeasuredMargin(In.Model, Meas.Frame, XZ, Ws, Meas.Seat, H, MarginAccelOf(In), MarginDecelOf(In));
 				if (R.Support >= 3)
 				{
 					Out.MinMarginCm = FMath::Min(Out.MinMarginCm, R.DynamicCm);
+				}
+				else if (R.Support > 0) // on two it has for down, or one: as far outside them as it is
+				{
+					Out.MinMarginCm = FMath::Min(Out.MinMarginCm, FMath::Min(0.0, R.DynamicCm));
 				}
 			}
 			bMoved = bMoved || Speed >= 5.0;

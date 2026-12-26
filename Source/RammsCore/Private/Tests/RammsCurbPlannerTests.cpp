@@ -4127,6 +4127,60 @@ bool FRammsCurbExecutorLoadTouchdown::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbExecutorFalseLoad,
+	"Ramms.Curb.Executor.FalseLoad",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbExecutorFalseLoad::RunTest(const FString& Parameters)
+{
+	// A load read of a wheel that is still in the air on its way down. A jolt
+	// (under LoadTouchSeconds) is not taken for the ground. One that stays is:
+	// the wheel is taken for down, the robot does not stand on it, and the dry
+	// run says so (its margin).
+	int32  Fooled = 0;
+	double Least = TNumericLimits<double>::Max(), LeastSound = TNumericLimits<double>::Max();
+	for (const TCHAR* Name : { TEXT("Square"), TEXT("Oblique30"), TEXT("ObliqueNeg30") })
+	{
+		for (const bool bUp : { true, false })
+		{
+			const RammsCurb::FPlannerInput In = PlanOn(PlanScenario(Name, bUp));
+			const RammsCurb::FCurbSchedule S = RammsCurb::PlanCrossing(In);
+			if (!TestTrue(TEXT("planned"), S.IsValid()))
+			{
+				return true;
+			}
+			const auto Run = [&](const TCHAR* What, double Seconds, int32& ByLoad) {
+				RammsCurb::FExecDryRunOptions Options;
+				Options.LoadNPerCm = 2000.0;
+				Options.FalseLoadN = 400.0;
+				Options.FalseLoadSeconds = Seconds;
+				const RammsCurb::FExecDryRunResult R = ExecDisturbed(*this, FString::Printf(TEXT("%s %s, %s"), Name, bUp ? TEXT("up") : TEXT("down"), What), In, S, Options);
+				ByLoad = 0;
+				for (const FString& L : R.Log)
+				{
+					ByLoad += L.Contains(TEXT("touched down (its leg carrying")) ? 1 : 0;
+				}
+				return R;
+			};
+			int32							   None = 0, Jolted = 0, By = 0;
+			const RammsCurb::FExecDryRunResult Sound = Run(TEXT("its loads as they are"), 0.0, None);
+			const RammsCurb::FExecDryRunResult Jolt = Run(TEXT("each wheel's load jolted on its way down"), 0.04, Jolted);
+			const RammsCurb::FExecDryRunResult False = Run(TEXT("a load read of each wheel all its way down"), 10.0, By);
+			TestEqual(TEXT("none down by its load"), None, 0);
+			TestEqual(TEXT("none by a jolt"), Jolted, 0);
+			TestTrue(FString::Printf(TEXT("done, no fault (%s)"), *Jolt.FaultWhy), Jolt.bDone && !Jolt.bFaulted);
+			TestNearlyEqual(TEXT("a jolt changes nothing"), Jolt.MinMarginCm, Sound.MinMarginCm, 1e-6);
+			AddInfo(FString::Printf(TEXT("margin %.2f cm, with a false load %.2f, %d wheels down by it"), Sound.MinMarginCm, False.MinMarginCm, By));
+			Fooled += By;
+			Least = FMath::Min(Least, False.MinMarginCm);
+			LeastSound = FMath::Min(LeastSound, Sound.MinMarginCm);
+		}
+	}
+	TestTrue(FString::Printf(TEXT("a load that is not there is believed: %d wheels"), Fooled), Fooled >= 20);
+	TestTrue(FString::Printf(TEXT("and the robot does not stand on those: %.1f cm, not %.1f"), Least, LeastSound), Least < 0.0 && LeastSound > 2.0);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbExecutorLoadedBias,
 	"Ramms.Curb.Executor.LoadedBias",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)

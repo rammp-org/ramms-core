@@ -229,6 +229,9 @@ namespace RammsCurb
 	 *  their start (FExecutor::LegStartSeconds): until then a leg not yet
 	 *  descending is not one held up by something under its wheel. */
 	constexpr double PlantBegunCm = 0.4;
+	/** The load of a wheel being set down says that it is down (Ramms.Curb.LoadTouchN) once it has been there for this long (s): a
+	 *  frame of the curb runner's, three at 60 a second. A jolt of the leg, read as load for less, is not the ground. */
+	constexpr double LoadTouchSeconds = 0.05;
 	/** How fast the executor's running tick time (FExecutor::TickDt) follows
 	 *  each tick's: the share of the difference taken per tick. */
 	constexpr double TickDtSmoothing = 0.25;
@@ -699,6 +702,7 @@ namespace RammsCurb
 		FPersist	SwingLow;
 		FPersist	LandHigh;
 		FPersist	NoGround;
+		FPersist	LoadTouch;
 		FPressWatch Press;
 		double		PlantingFor = 0.0;
 		bool		bLateLogged = false;
@@ -1644,6 +1648,10 @@ namespace RammsCurb
 		/** The legs' loads read (FExecLeg::LoadN): this much (N) for each cm the
 		 *  ground holds a leg above where its servos have it. 0: not read. */
 		double LoadNPerCm = 0.0;
+		/** A load read that is not there (N): of every wheel being set down, from where it could be taken for the ground
+		 *  (LandingToleranceCm over its surface), for this long (s). */
+		double FalseLoadN = 0.0;
+		double FalseLoadSeconds = 0.0;
 		/** The seat's platform measures this far (deg) nose-up of where it is
 		 *  held -- a linkage sagged under its load -- so the rider's mass
 		 *  stands aft of where the plan has it. */
