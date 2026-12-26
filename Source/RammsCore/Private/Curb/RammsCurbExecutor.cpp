@@ -106,6 +106,13 @@ namespace RammsCurb
 		 *  the leg counts as bound by it. */
 		constexpr double LoadCapBoundShare = 0.2;
 
+		TAutoConsoleVariable<int32> CVarCurbBiasLoadedWheels(TEXT("Ramms.Curb.BiasLoadedWheels"), 2,
+			TEXT("How many wheels planted on a surface say how far it is off its plane (its bias), where each one's leg carries more "
+				 "than Ramms.Curb.LoadTouchN: it stands on the ground, and the ground is where its bottom is. 2 by default: the first "
+				 "axle down says it for the next one to be set down on. 0, or no loads read: three wheels, whatever they carry (two "
+				 "that carry nothing may both float over it)."),
+			ECVF_Default);
+
 		TAutoConsoleVariable<int32> CVarCurbAttitudeSlowGentle(TEXT("Ramms.Curb.AttitudeSlowGentle"), 1,
 			TEXT("1 (the default): the base off its planned attitude slows the robot braking at MarginHoldDecelShare of Deceleration, "
 				 "as the margin hold does -- braking pitches the base onto its front wheels, and at a brisk smoothness's harder "
@@ -2663,6 +2670,8 @@ namespace RammsCurb
 		TArray<float, TInlineAllocator<8>> NearRes, FarRes;
 		double							   LowestRaw[2] = { TNumericLimits<double>::Max(), TNumericLimits<double>::Max() };
 		int32							   Standing[2] = { 0, 0 };
+		bool							   bAllCarry[2] = { true, true };
+		const double					   CarryN = static_cast<double>(CVarCurbLoadTouchN.GetValueOnAnyThread());
 		for (int32 i = 0; i < N; ++i)
 		{
 			const FExecWheel& W = Wheels[i];
@@ -2674,11 +2683,17 @@ namespace RammsCurb
 			{
 				(W.Plane == 1 ? FarRes : NearRes).Add(static_cast<float>(W.RawBottomCm));
 			}
+			bAllCarry[W.Plane] = bAllCarry[W.Plane] && Measure.Legs[i].bLoad && CarryN > 0.0 && Measure.Legs[i].LoadN > CarryN;
 			LowestRaw[W.Plane] = FMath::Min(LowestRaw[W.Plane], W.RawBottomCm);
 			++Standing[W.Plane];
 		}
-		Level.NearBias.Tick(NearRes, static_cast<float>(Dt));
-		Level.FarBias.Tick(FarRes, static_cast<float>(Dt));
+		// (How many wheels it takes to say it: fewer where they are known to stand on it, Ramms.Curb.BiasLoadedWheels.)
+		const int32 LoadedEnough = CVarCurbBiasLoadedWheels.GetValueOnAnyThread();
+		const auto	Enough = [&](int32 Plane) {
+			 return LoadedEnough > 0 && bAllCarry[Plane] ? FMath::Min(LoadedEnough, MinWheelsForBias) : MinWheelsForBias;
+		};
+		Level.NearBias.Tick(NearRes, static_cast<float>(Dt), Enough(0));
+		Level.FarBias.Tick(FarRes, static_cast<float>(Dt), Enough(1));
 
 		// The terrain monitor: the probes ahead of and under each wheel against
 		// the planes. Off by more than TerrainMismatchCm: the terrain is not as
@@ -2731,7 +2746,7 @@ namespace RammsCurb
 			for (int32 Plane = 0; Plane < 2; ++Plane)
 			{
 				const double Off = TC.MedianCm[Plane];
-				if (TC.Probes[Plane] >= 2 && FMath::Abs(Off) >= TerrainSeenCm && Standing[Plane] < MinWheelsForBias)
+				if (TC.Probes[Plane] >= 2 && FMath::Abs(Off) >= TerrainSeenCm && Standing[Plane] < Enough(Plane))
 				{
 					(Plane == 1 ? Level.FarBias : Level.NearBias).Follow(static_cast<float>(Off), static_cast<float>(Dt));
 				}

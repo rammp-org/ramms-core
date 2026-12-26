@@ -328,6 +328,9 @@ bool FRammsCurbLevelPlaneBias::RunTest(const FString& Parameters)
 		const TArray<float> Two = { -1.0f, -1.0f };
 		Bias.Tick(Two, 1.0f);
 		CheckNear(*this, TEXT("two wheels alone do not move it"), Bias.Get(), RammsCurb::MaxPlaneBiasCm, 1e-4f);
+		// Two known to carry do.
+		Bias.Tick(Two, 100.0f, 2);
+		CheckNear(*this, TEXT("two that carry do"), Bias.Get(), -1.0f, 1e-4f);
 	}
 	return true;
 }

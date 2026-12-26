@@ -4127,6 +4127,54 @@ bool FRammsCurbExecutorLoadTouchdown::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbExecutorLoadedBias,
+	"Ramms.Curb.Executor.LoadedBias",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbExecutorLoadedBias::RunTest(const FString& Parameters)
+{
+	// The sidewalk 1 cm higher than planned and no traces to say so. The first
+	// axle down on it, carrying, says where it is (Ramms.Curb.BiasLoadedWheels):
+	// the next is set down there, and is not pressed on towards a surface 1 cm
+	// under it, which lifts the robot off its other wheels.
+	const RammsCurb::FPlannerInput In = PlanOn(PlanScenario(TEXT("Square"), true));
+	const RammsCurb::FCurbSchedule S = RammsCurb::PlanCrossing(In);
+	if (!TestTrue(TEXT("planned"), S.IsValid()))
+	{
+		return true;
+	}
+	// How high over the surface as then known each wheel was when it was down.
+	const auto Run = [&](const FString& What) {
+		RammsCurb::FExecDryRunOptions Options;
+		Options.bProbes = false;
+		Options.TrueOffsetCm = FVector2D(0.0, 1.0);
+		Options.LoadNPerCm = 2000.0;
+		const RammsCurb::FExecDryRunResult R = ExecDisturbed(*this, What, In, S, Options);
+		TestTrue(FString::Printf(TEXT("%s: done, no fault (%s)"), *What, *R.FaultWhy), R.bDone && !R.bFaulted);
+		TArray<double> Over;
+		for (const FString& L : R.Log)
+		{
+			const int32 At = L.Contains(TEXT("touched down (")) ? L.Find(TEXT("its bottom ")) : INDEX_NONE;
+			if (At != INDEX_NONE)
+			{
+				Over.Add(FCString::Atod(*L.Mid(At + 11)));
+			}
+		}
+		return Over;
+	};
+	const TArray<double> Over = Run(TEXT("Square up, the sidewalk 1 cm high"));
+	FScopedCVarFloat	 Off(TEXT("Ramms.Curb.BiasLoadedWheels"), 0.0f);
+	const TArray<double> OverOff = Run(TEXT("Square up, the sidewalk 1 cm high, BiasLoadedWheels 0"));
+	if (TestTrue(TEXT("six wheels down"), Over.Num() == 6 && OverOff.Num() == 6))
+	{
+		TestTrue(FString::Printf(TEXT("the first axle finds it high: %+.2f, %+.2f cm"), Over[0], Over[1]), Over[0] > 0.7 && Over[1] > 0.5);
+		TestTrue(FString::Printf(TEXT("the second is set down on it: %+.2f, %+.2f cm"), Over[2], Over[3]), FMath::Max(Over[2], Over[3]) < 0.4);
+		TestTrue(FString::Printf(TEXT("BiasLoadedWheels 0: the second finds it high too: %+.2f, %+.2f cm"), OverOff[2], OverOff[3]),
+			FMath::Min(OverOff[2], OverOff[3]) > 0.5);
+	}
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbExecutorRidge,
 	"Ramms.Curb.Executor.Ridge",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
