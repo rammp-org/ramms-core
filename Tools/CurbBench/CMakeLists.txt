@@ -1,0 +1,63 @@
+# RammsCore's curb planner and executor without Unreal: the same source files, on a small stand-in for Unreal's Core (shim/).
+# README.md, beside this, has how.
+cmake_minimum_required(VERSION 3.20)
+project(CurbBench CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+set(CORE ${CMAKE_CURRENT_SOURCE_DIR}/../../Source/RammsCore)
+
+# Unreal's header tool writes a .generated.h for each header with reflected types. Nothing here needs what is in them.
+file(GLOB HEADERS ${CORE}/Public/*.h)
+foreach(H ${HEADERS})
+  get_filename_component(NAME ${H} NAME_WE)
+  file(WRITE ${CMAKE_BINARY_DIR}/generated/${NAME}.generated.h "#pragma once\n")
+endforeach()
+
+set(PARTS Planner PlanTask Executor DryRun TerrainFit SpeedLaw RobotModel Seat Level LoadShare RunStats Safety Stick)
+list(TRANSFORM PARTS PREPEND ${CORE}/Private/Curb/RammsCurb OUTPUT_VARIABLE CURB_SOURCES)
+list(TRANSFORM CURB_SOURCES APPEND .cpp)
+add_library(ramms_curb STATIC ${CURB_SOURCES}
+  ${CORE}/Private/Ramms4BarKinematics.cpp ${CORE}/Private/Ramms5BarKinematics.cpp ${CORE}/Private/RammsMotionProfile.cpp)
+# shim/ first: a few of RammsCore's own headers have a stand-in there too.
+target_include_directories(ramms_curb PUBLIC shim ${CORE}/Private ${CORE}/Public ${CMAKE_BINARY_DIR}/generated)
+if(NOT MSVC)
+  target_compile_options(ramms_curb PUBLIC -w -ffp-contract=off) # no fused multiply-adds: the same numbers on every processor
+endif()
+
+# The tuning's fields by name, from its declaration, for what sets one from text (src/planner_input.cpp).
+file(READ ${CORE}/Public/RammsCurbNegotiationTypes.h TYPES)
+string(REPLACE ";" "," TYPES "${TYPES}")
+string(FIND "${TYPES}" "struct RAMMSCORE_API FRammsCurbTuning" AT)
+string(SUBSTRING "${TYPES}" ${AT} -1 TYPES)
+string(FIND "${TYPES}" "\n}," AT)
+string(SUBSTRING "${TYPES}" 0 ${AT} TYPES)
+string(REGEX MATCHALL "\n\t(float|bool|FVector2D|FVector|ERammsCurbGait)[ \t]+[A-Za-z0-9_]+ =" TYPES "${TYPES}")
+set(FIELDS "")
+foreach(F ${TYPES})
+  string(REGEX REPLACE "\n\t([A-Za-z0-9_]+)[ \t]+([A-Za-z0-9_]+) =" "TUNING(\\1, \\2)\n" F "${F}")
+  string(APPEND FIELDS "${F}")
+endforeach()
+file(WRITE ${CMAKE_BINARY_DIR}/generated/curb_tuning_fields.inc "${FIELDS}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CORE}/Public/RammsCurbNegotiationTypes.h)
+
+find_package(Threads REQUIRED)
+add_executable(curb_bench src/curb_bench.cpp src/planner_input.cpp)
+target_link_libraries(curb_bench PRIVATE ramms_curb Threads::Threads)
+
+set(TESTS Planner Level LoadShare RunStats Safety Seat SpeedLaw Stability Terrain WalkShape)
+list(TRANSFORM TESTS PREPEND ${CORE}/Private/Tests/RammsCurb OUTPUT_VARIABLE TEST_SOURCES)
+list(TRANSFORM TEST_SOURCES APPEND Tests.cpp)
+add_executable(curb_tests src/curb_tests.cpp ${TEST_SOURCES})
+target_link_libraries(curb_tests PRIVATE ramms_curb)
+
+enable_testing()
+# In parts, for ctest -j: five minutes of work, most of it the planner's.
+foreach(PART RANGE 1 8)
+  add_test(NAME curb_tests_${PART} COMMAND curb_tests -p ${PART}/8)
+endforeach()

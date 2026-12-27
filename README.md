@@ -19,6 +19,7 @@
   - [Quick Start](#quick-start)
   - [Developing](#developing)
     - [Code style](#code-style)
+    - [The curb planner without Unreal](#the-curb-planner-without-unreal)
   - [Components](#components)
     - [Mobility](#mobility)
     - [Manipulation](#manipulation)
@@ -90,6 +91,13 @@ please follow the code style guidelines below.
   ```
 
 This helps ensure that consistent code formatting is applied.
+
+### The curb planner without Unreal
+
+[`Tools/CurbBench`](Tools/CurbBench/README.md) builds the curb planner and its
+executor from this source as a command-line program, runs their automation
+tests, and plans and dry-runs a crossing per core. Every pull request that
+touches the source runs those tests there.
 
 ## Components
 
