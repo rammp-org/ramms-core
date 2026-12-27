@@ -46,6 +46,6 @@ jobs:
           cmake -S Tools/CurbBench -B build -DCMAKE_BUILD_TYPE=None -DCMAKE_CXX_COMPILER=g++ "-DCMAKE_CXX_FLAGS=-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"
           cmake --build build -j "$(nproc)"
       - name: The tests of all but the planner
-        run: build/curb_tests Level LoadShare RunStats Safety Seat SpeedLaw Stability Terrain WalkShape Executor.Load Executor.FalseLoad
+        run: build/shim_tests && build/input_tests && build/curb_tests Level LoadShare RunStats Safety Seat SpeedLaw Stability Terrain WalkShape Executor.Load
       - name: Crossings, two of them disturbed
         run: printf 'id=1 step=15.24\nid=2 step=-15.24\nid=3 step=12 approach=20 true_far=0.8\nid=4 step=-18 approach=-15 kick_at=3 kick_pitch=2\n' | build/curb_bench > out.jsonl && [ "$(wc -l < out.jsonl)" = 4 ]

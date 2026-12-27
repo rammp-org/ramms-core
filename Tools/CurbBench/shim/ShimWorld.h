@@ -44,7 +44,6 @@ struct FTickFunction
 	bool					   bRunOnAnyThread = false;
 	bool					   bEnabled = true;
 	bool					   bHighPriority = false;
-	float					   TickInterval = 0.0f;
 	TEnumAsByte<ETickingGroup> TickGroup = TG_PrePhysics;
 	TEnumAsByte<ETickingGroup> EndTickGroup = TG_PrePhysics;
 	std::vector<UObject*>	   After;
@@ -82,14 +81,17 @@ public:
 	virtual void SetComponentTickEnabled(bool b) { PrimaryComponentTick.bEnabled = b; }
 	bool		 IsComponentTickEnabled() const { return PrimaryComponentTick.bEnabled; }
 	void		 SetTickGroup(ETickingGroup G) { PrimaryComponentTick.TickGroup = G; }
-	void		 SetComponentTickInterval(float S) { PrimaryComponentTick.TickInterval = S; }
-	void		 AddTickPrerequisiteComponent(UActorComponent* C) { PrimaryComponentTick.After.push_back(C); }
-	void		 RemoveTickPrerequisiteComponent(UActorComponent* C)
+	void		 SetComponentTickInterval(float S)
+	{
+		SHIM_CHECK(S <= 0.0f); // every tick comes every frame here (a slower one is not made out to be as fast)
+	}
+	void AddTickPrerequisiteComponent(UActorComponent* C) { PrimaryComponentTick.After.push_back(C); }
+	void RemoveTickPrerequisiteComponent(UActorComponent* C)
 	{
 		auto& A = PrimaryComponentTick.After;
 		A.erase(std::remove(A.begin(), A.end(), C), A.end());
 	}
-	void	AddTickPrerequisiteActor(AActor*) {}
+	void	AddTickPrerequisiteActor(AActor*) { SHIM_CHECK(!"an actor's own tick, which there is not here"); }
 	AActor* GetOwner() const { return Owner; }
 	template <typename T>
 	T*							GetOwner() const;

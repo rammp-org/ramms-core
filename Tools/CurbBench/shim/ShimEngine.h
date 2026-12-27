@@ -236,7 +236,9 @@ const T* Cast(const F* O)
 template <typename T, typename F>
 T* CastChecked(F* O)
 {
-	return static_cast<T*>(O);
+	T* Is = Cast<T>(O);
+	SHIM_CHECK(Is);
+	return Is;
 }
 template <typename T>
 T* NewObject(UObject* Outer = nullptr, FName Name = NAME_None, uint32 = 0)

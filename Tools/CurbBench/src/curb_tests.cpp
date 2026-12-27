@@ -29,6 +29,17 @@ int main(int argc, char** argv)
 			Parts.push_back(argv[i]);
 		}
 	}
+	// (A name that is none's: the tests asked for are not all there.)
+	bool bLost = false;
+	for (const std::string& P : Parts)
+	{
+		const auto& All = FAutomationTestBase::All();
+		if (std::none_of(All.begin(), All.end(), [&](const FAutomationTestBase* T) { return T->Name.find(P) != std::string::npos; }))
+		{
+			std::printf("no test is called %s\n", P.c_str());
+			bLost = true;
+		}
+	}
 	int Ran = 0, Failed = 0;
 	for (FAutomationTestBase* T : FAutomationTestBase::All())
 	{
@@ -68,5 +79,5 @@ int main(int argc, char** argv)
 		std::fflush(stdout);
 	}
 	std::printf("%d of %d tests passed\n", Ran - Failed, Ran);
-	return Failed || At == 0 ? 1 : 0; // (none by that name)
+	return Failed || bLost || At == 0 ? 1 : 0;
 }

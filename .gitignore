@@ -73,3 +73,6 @@ Plugins/*/Intermediate/*
 # Cache files for the editor to use
 DerivedDataCache/*
 __pycache__
+
+# Tools/CurbBench, built where its README has it
+/build/

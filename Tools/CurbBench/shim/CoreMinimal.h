@@ -914,17 +914,20 @@ public:
 	void Empty(int32 N = 0) { Reset(N); }
 	void Insert(const T& V, int32 At)
 	{
+		SHIM_CHECK(At >= 0 && At <= Count);
 		Add(V);
 		std::rotate(Data + At, Data + Count - 1, Data + Count);
 	}
 	void RemoveAt(int32 At, EAllowShrinking) { RemoveAt(At); }
 	void RemoveAt(int32 At, int32 N = 1, EAllowShrinking = EAllowShrinking::No)
 	{
+		SHIM_CHECK(At >= 0 && N >= 0 && At + N <= Count);
 		std::move(Data + At + N, Data + Count, Data + At);
 		Cut(Count - N);
 	}
 	void RemoveAtSwap(int32 At)
 	{
+		SHIM_CHECK(IsValidIndex(At));
 		if (At != Count - 1)
 		{
 			Data[At] = MoveTemp(Data[Count - 1]);
@@ -1265,7 +1268,11 @@ public:
 	T&		   Last(int32 Back = 0) const { return (*this)[Count - 1 - Back]; }
 	T*		   begin() const { return Data; }
 	T*		   end() const { return Data + Count; }
-	TArrayView Slice(int32 At, int32 N) const { return TArrayView(Data + At, N); }
+	TArrayView Slice(int32 At, int32 N) const
+	{
+		SHIM_CHECK(At >= 0 && N >= 0 && At + N <= Count);
+		return TArrayView(Data + At, N);
+	}
 	TArrayView Left(int32 N) const { return TArrayView(Data, FMath::Min(N, Count)); }
 	template <typename U>
 	bool Contains(const U& V) const
@@ -1382,10 +1389,20 @@ public:
 		return It == At.end() ? nullptr : &Pairs[It->second].Value;
 	}
 	const V* Find(const K& Key) const { return const_cast<TMap*>(this)->Find(Key); }
-	V&		 FindChecked(const K& Key) { return *Find(Key); }
-	const V& FindChecked(const K& Key) const { return *Find(Key); }
-	V&		 FindOrAdd(const K& Key) { return SlotOf(Key); }
-	V&		 FindOrAdd(const K& Key, const V& Else)
+	V&		 FindChecked(const K& Key)
+	{
+		V* There = Find(Key);
+		SHIM_CHECK(There);
+		return *There;
+	}
+	const V& FindChecked(const K& Key) const
+	{
+		const V* There = Find(Key);
+		SHIM_CHECK(There);
+		return *There;
+	}
+	V& FindOrAdd(const K& Key) { return SlotOf(Key); }
+	V& FindOrAdd(const K& Key, const V& Else)
 	{
 		V* Found = Find(Key);
 		return Found ? *Found : Add(Key, Else);
@@ -1400,8 +1417,8 @@ public:
 		const V* Found = Find(Key);
 		return Found ? *Found : Else;
 	}
-	V&		 operator[](const K& Key) { return *Find(Key); }
-	const V& operator[](const K& Key) const { return *Find(Key); }
+	V&		 operator[](const K& Key) { return FindChecked(Key); }
+	const V& operator[](const K& Key) const { return FindChecked(Key); }
 	bool	 Contains(const K& Key) const { return At.count(Key) != 0; }
 	int32	 Num() const { return static_cast<int32>(Pairs.size()); }
 	bool	 IsEmpty() const { return Pairs.empty(); }
@@ -1637,11 +1654,19 @@ public:
 	void		   Init(bool bValue, int32 N) { Bits.assign(N, bValue ? 1 : 0); }
 	int32		   Num() const { return static_cast<int32>(Bits.size()); }
 	bool		   IsValidIndex(int32 i) const { return i >= 0 && i < Num(); }
-	unsigned char& operator[](int32 i) { return Bits[i]; }
-	bool		   operator[](int32 i) const { return Bits[i] != 0; }
-	void		   Reset() { Bits.clear(); }
-	void		   Empty() { Bits.clear(); }
-	int32		   CountSetBits() const { return static_cast<int32>(std::count(Bits.begin(), Bits.end(), 1)); }
+	unsigned char& operator[](int32 i)
+	{
+		SHIM_CHECK(IsValidIndex(i));
+		return Bits[i];
+	}
+	bool operator[](int32 i) const
+	{
+		SHIM_CHECK(IsValidIndex(i));
+		return Bits[i] != 0;
+	}
+	void  Reset() { Bits.clear(); }
+	void  Empty() { Bits.clear(); }
+	int32 CountSetBits() const { return static_cast<int32>(std::count(Bits.begin(), Bits.end(), 1)); }
 
 private:
 	std::vector<unsigned char> Bits;
@@ -1687,13 +1712,21 @@ public:
 		: Value(MoveTemp(V)) {}
 	bool	 IsSet() const { return Value.has_value(); }
 	explicit operator bool() const { return IsSet(); }
-	T&		 GetValue() { return *Value; }
-	const T& GetValue() const { return *Value; }
+	T&		 GetValue()
+	{
+		SHIM_CHECK(IsSet());
+		return *Value;
+	}
+	const T& GetValue() const
+	{
+		SHIM_CHECK(IsSet());
+		return *Value;
+	}
 	T		 Get(const T& Default) const { return Value ? *Value : Default; }
-	T&		 operator*() { return *Value; }
-	const T& operator*() const { return *Value; }
-	T*		 operator->() { return &*Value; }
-	const T* operator->() const { return &*Value; }
+	T&		 operator*() { return GetValue(); }
+	const T& operator*() const { return GetValue(); }
+	T*		 operator->() { return &GetValue(); }
+	const T* operator->() const { return &GetValue(); }
 	void	 Reset() { Value.reset(); }
 	template <typename... Args>
 	T& Emplace(Args&&... A)

@@ -59,7 +59,15 @@ list(FILTER TEST_SOURCES EXCLUDE REGEX "RammsCurb(Assist|DebugView|Preferences|S
 add_executable(curb_tests src/curb_tests.cpp ${TEST_SOURCES})
 target_link_libraries(curb_tests PRIVATE ramms_curb)
 
+# The stand-in itself, all of it (robot_host in ramms-sim builds on what the planner does not need), and the bench's curbs.
+add_executable(shim_tests src/shim_tests.cpp)
+target_link_libraries(shim_tests PRIVATE ramms_curb)
+add_executable(input_tests src/input_tests.cpp src/planner_input.cpp)
+target_link_libraries(input_tests PRIVATE ramms_curb)
+
 enable_testing()
+add_test(NAME shim_tests COMMAND shim_tests)
+add_test(NAME input_tests COMMAND input_tests)
 # In parts, for ctest -j: five minutes of work, most of it the planner's.
 foreach(PART RANGE 1 8)
   add_test(NAME curb_tests_${PART} COMMAND curb_tests -p ${PART}/8)

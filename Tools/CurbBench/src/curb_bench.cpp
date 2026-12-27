@@ -199,38 +199,21 @@ namespace
 		return FMath::DegreesToRadians(Deg);
 	}
 
-	/** Stand the robot, as it stood on its own near surface, on a curb of the case's: at the world's origin, heading +X. */
+	/** The curb of the case, with the robot standing before it. */
 	void Place(FCase& C, FPlannerInput& In)
 	{
-		const double	Step = C.Number("step"), A = Rad(C.Number("approach"));
-		const FVector2D N(std::cos(A), std::sin(A)), E(-N.Y, N.X);
-		const double	Height = In.OriginZ - In.Terrain.Near.HeightAt(In.Origin);
-		const FVector2D NearG = N * std::tan(Rad(C.Number("near_rise"))) + E * std::tan(Rad(C.Number("near_side")));
-		const FVector2D FarG = N * std::tan(Rad(C.Number("far_rise"))) + E * std::tan(Rad(C.Number("far_side")));
-		const FVector2D At(C.Number("gap", 120.0), 0.0);
-
-		FRammsCurbTerrain T;
-		T.bValid = true;
-		T.EdgeNormal = N;
-		T.EdgeDirection = E;
-		T.ApproachAngleDeg = static_cast<float>(FMath::RadiansToDegrees(A));
-		T.Near.Gradient = NearG;
-		T.EdgePoint = FVector(At, T.Near.HeightAt(At));
-		T.Far.Origin = FVector(At, T.EdgePoint.Z + Step);
-		T.Far.Gradient = FarG;
-		T.StepHeightCm = static_cast<float>(Step);
-		const double Half = 45.0; // the stretch of edge under the robot, either side
-		T.StepHeightRangeCm = FVector2D(FMath::Min(T.StepAt(-Half), T.StepAt(Half)), FMath::Max(T.StepAt(-Half), T.StepAt(Half)));
-		T.FarDepthCm = static_cast<float>(C.Number("far_depth", 300.0));
-		In.Terrain = T;
-
-		In.Origin = FVector2D::ZeroVector;
-		In.Heading = FVector2D(1.0, 0.0);
-		In.OriginZ = Height * std::sqrt(1.0 + NearG.SizeSquared()); // as far from the plane as it was, its legs as they were
-		In.AttitudeDeg = FVector2D(FMath::RadiansToDegrees(std::atan(NearG.X)),
-			FMath::RadiansToDegrees(std::atan2(NearG.Y, std::sqrt(1.0 + NearG.X * NearG.X))));
-		In.EntrySpeedCmS = 0.0;
-		In.bOnTheMove = false;
+		CurbBench::FCurb Curb;
+		Curb.StepCm = C.Number("step");
+		Curb.ApproachDeg = C.Number("approach");
+		Curb.GapCm = C.Number("gap", Curb.GapCm);
+		Curb.FarDepthCm = C.Number("far_depth", Curb.FarDepthCm);
+		Curb.NearDeg = FVector2D(C.Number("near_rise"), C.Number("near_side"));
+		Curb.FarDeg = FVector2D(C.Number("far_rise"), C.Number("far_side"));
+		if (std::fabs(Curb.GapCm) > 2000.0 || std::fabs(Curb.StepCm) > 200.0)
+		{
+			throw std::runtime_error("a curb this far off, or this high, is none to plan for (gap=, step=: cm)");
+		}
+		CurbBench::StandBefore(Curb, In);
 	}
 
 	/** What the case has otherwise than the recording. */

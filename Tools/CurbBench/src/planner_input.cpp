@@ -355,6 +355,53 @@ namespace CurbBench
 		return true;
 	}
 
+	namespace
+	{
+		double Rad(double Deg)
+		{
+			return FMath::DegreesToRadians(Deg);
+		}
+		/** The attitude (deg: X pitch, Y roll) of a base standing flat on a surface, heading that way. */
+		FVector2D FlatOn(const FVector2D& Gradient, const FVector2D& Heading)
+		{
+			const double Ahead = FVector2D::DotProduct(Gradient, Heading), Right = FVector2D::DotProduct(Gradient, FVector2D(-Heading.Y, Heading.X));
+			return FVector2D(FMath::RadiansToDegrees(std::atan(Ahead)), FMath::RadiansToDegrees(std::atan2(Right, std::sqrt(1.0 + Ahead * Ahead))));
+		}
+	} // namespace
+
+	void StandBefore(const FCurb& Curb, RammsCurb::FPlannerInput& In)
+	{
+		const double	A = Rad(Curb.ApproachDeg);
+		const FVector2D N(std::cos(A), std::sin(A)), E(-N.Y, N.X);
+		const double	Height = In.OriginZ - In.Terrain.Near.HeightAt(In.Origin);
+		const FVector2D Off = In.AttitudeDeg - FlatOn(In.Terrain.Near.Gradient, In.Heading.GetSafeNormal());
+		const FVector2D NearG = N * std::tan(Rad(Curb.NearDeg.X)) + E * std::tan(Rad(Curb.NearDeg.Y));
+		const FVector2D FarG = N * std::tan(Rad(Curb.FarDeg.X)) + E * std::tan(Rad(Curb.FarDeg.Y));
+		const FVector2D At(Curb.GapCm, 0.0);
+
+		FRammsCurbTerrain T;
+		T.bValid = true;
+		T.EdgeNormal = N;
+		T.EdgeDirection = E;
+		T.ApproachAngleDeg = static_cast<float>(FMath::RadiansToDegrees(A));
+		T.Near.Gradient = NearG;
+		T.EdgePoint = FVector(At, T.Near.HeightAt(At));
+		T.Far.Origin = FVector(At, T.EdgePoint.Z + Curb.StepCm);
+		T.Far.Gradient = FarG;
+		T.StepHeightCm = static_cast<float>(Curb.StepCm);
+		const double Half = 45.0; // the stretch of edge under the robot, either side
+		T.StepHeightRangeCm = FVector2D(FMath::Min(T.StepAt(-Half), T.StepAt(Half)), FMath::Max(T.StepAt(-Half), T.StepAt(Half)));
+		T.FarDepthCm = static_cast<float>(Curb.FarDepthCm);
+		In.Terrain = T;
+
+		In.Origin = FVector2D::ZeroVector;
+		In.Heading = FVector2D(1.0, 0.0);
+		In.OriginZ = Height * std::sqrt(1.0 + NearG.SizeSquared()); // as far from the plane as it was, its legs as they were
+		In.AttitudeDeg = FlatOn(NearG, In.Heading) + Off;
+		In.EntrySpeedCmS = 0.0;
+		In.bOnTheMove = false;
+	}
+
 	RammsCurb::FPlannerInput MadeUpRobot()
 	{
 		constexpr double Radius = 9.0, Stand = 14.0;
