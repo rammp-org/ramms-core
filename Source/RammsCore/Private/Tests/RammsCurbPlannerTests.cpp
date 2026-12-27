@@ -3356,6 +3356,29 @@ bool FRammsCurbExecutorWalkedRoom::RunTest(const FString& Parameters)
 	TestTrue(FString::Printf(TEXT("walking forward into its window within its 1:1 room: %.2f cm, not 1.99"), Forward), Forward <= 1.99);
 	const double Within = RammsCurb::WalkedRoomCm(-12.09, Window, 1.0, 1.99, [](double A) { return 0.39 * A; });
 	TestTrue(FString::Printf(TEXT("its window 1.50 cm on: a room of %.2f cm"), Within), Within <= 1.5 + 1e-9);
+	// Forward into its window and back out of it by the end of its 1:1 room:
+	// it goes no further than where it comes to it.
+	const double There = RammsCurb::WalkedRoomCm(-15.0, Window, 1.0, 4.9, [](double A) { return A < 3.0 ? 3.0 * FMath::Min(A, 1.0) : 3.0 * FMath::Max(0.0, 4.0 - A); });
+	TestTrue(FString::Printf(TEXT("forward into its window and back: a room of %.2f cm"), There), There <= 2.0 + 1e-9);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbExecutorHeldShort,
+	"Ramms.Curb.Executor.HeldShort",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbExecutorHeldShort::RunTest(const FString& Parameters)
+{
+	// A robot at rest a little short of where a wheel lifts, held by that
+	// wheel's braking cap: the lift begins there. (As it was found: at 144.22 cm
+	// for a lift at 144.63, until the hold timed out.)
+	using RammsCurb::IsHeldShortOfLift;
+	TestTrue(TEXT("0.41 cm short, held by that wheel's cap"), IsHeldShortOfLift(144.22, 144.63, true, 0.0));
+	TestTrue(TEXT("0.99 cm short"), IsHeldShortOfLift(143.64, 144.63, true, 0.0));
+	TestFalse(TEXT("1.5 cm short: it comes nearer, or its deadline says so"), IsHeldShortOfLift(143.13, 144.63, true, 0.0));
+	TestFalse(TEXT("held for another wheel"), IsHeldShortOfLift(144.22, 144.63, false, 0.0));
+	TestFalse(TEXT("its cap lets it go on: held by something else"), IsHeldShortOfLift(144.22, 144.63, true, 9.0));
+	TestFalse(TEXT("there already: the plan's position itself"), IsHeldShortOfLift(144.63, 144.63, true, 0.0));
 	return true;
 }
 

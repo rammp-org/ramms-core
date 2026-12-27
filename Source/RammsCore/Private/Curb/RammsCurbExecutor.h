@@ -293,9 +293,6 @@ namespace RammsCurb
 	 *  for that lift, begins it: the wheel's braking cap (StopShortCm, and
 	 *  TouchMarginCm for its walk) may stop it so with nothing left to wait for. */
 	constexpr double HeldShortCm = 1.0;
-	/** The traces on a surface, at least, for one of them to say that a wheel
-	 *  stands on something that the surface is not (FExecutor::IsOnBump). */
-	constexpr int32 MinProbesForBump = 4;
 	/** A walking centre wheel's room for its braking cap is looked for this far
 	 *  (cm of travel) past where the wheel would meet its window 1:1. */
 	constexpr double WalkedSearchCm = 40.0;
@@ -416,6 +413,14 @@ namespace RammsCurb
 	 *  WindowCm (Cos the heading's share along the edge normal); TouchMarginCm
 	 *  less where that is past OneToOneCm (the room taken 1:1). */
 	double WalkedRoomCm(double PastEdgeCm, double WindowCm, double Cos, double OneToOneCm, TFunctionRef<double(double)> Walk);
+
+	/** Whether a robot held at rest at travel S (cm) waits for a lift planned at
+	 *  LiftS that it comes no nearer to: within HeldShortCm of it, and what
+	 *  stops it that wheel's own braking cap (bItsCap, CapCmS). */
+	inline bool IsHeldShortOfLift(double S, double LiftS, bool bItsCap, double CapCmS)
+	{
+		return bItsCap && CapCmS < HoldSpeedCmS && S < LiftS && S + HeldShortCm >= LiftS;
+	}
 
 	/** Where the executor is: the controller's phase. */
 	enum class EExecPhase : uint8
@@ -1135,9 +1140,6 @@ namespace RammsCurb
 		 *  centre wheel, or a lifting one still on the ground (ToCm: the room is
 		 *  to there past the edge -- its unloading room -- not to its window). */
 		double WalkedDistance(int32 Leg, const FExecMeasure& Measure, double OneToOneCm, double ToCm = TNumericLimits<double>::Max()) const;
-		/** Whether the trace under a wheel finds it on something: its surface there
-		 *  TerrainSeenCm and more above what the traces find of the rest of it. */
-		bool IsOnBump(int32 Leg, TConstArrayView<FTerrainProbe> Probes, const FTerrainCheck& Check) const;
 		/** Centre wheel Leg's fore/aft (chassis frame, cm; + forward) AheadCm
 		 *  more travel on, less where it is now -- at most what it can be, so the
 		 *  wheel is taken to reach any point ahead no later than it can: the walk

@@ -2465,22 +2465,6 @@ namespace RammsCurb
 			FMath::Max(0.1, M->NormalShare()), OneToOneCm, [&](double A) { return WalkAhead(Leg, Measure, A); });
 	}
 
-	bool FExecutor::IsOnBump(int32 Leg, TConstArrayView<FTerrainProbe> Probes, const FTerrainCheck& Check) const
-	{
-		const int32				 Plane = Wheels[Leg].Plane;
-		const FRammsCurbTerrain& Terrain = M->GetTerrain();
-		const auto&				 Surface = Plane == 1 ? Terrain.Far : Terrain.Near;
-		for (const FTerrainProbe& P : Probes)
-		{
-			if (P.Leg == Leg && P.bHit && FMath::Abs(P.AheadCm) < 1e-6 && Check.Probes[Plane] >= MinProbesForBump
-				&& P.Z - Surface.HeightAt(P.XY) > Check.MedianCm[Plane] + TerrainSeenCm)
-			{
-				return true;
-			}
-		}
-		return false;
-	}
-
 	double WalkedRoomCm(double PastEdgeCm, double WindowCm, double Cos, double OneToOneCm, TFunctionRef<double(double)> Walk)
 	{
 		const double Most = OneToOneCm + WalkedSearchCm;
@@ -2493,7 +2477,7 @@ namespace RammsCurb
 		{
 			if (PastEdgeCm + (A + Walk(A)) * Cos >= WindowCm)
 			{
-				return FMath::Max(Least, A - (A > OneToOneCm ? TouchMarginCm : 0.0));
+				return A > OneToOneCm ? FMath::Max(Least, A - TouchMarginCm) : A;
 			}
 		}
 		return Most;
@@ -2724,7 +2708,7 @@ namespace RammsCurb
 			// (Not a wheel that stands on something: where the trace under it finds
 			// it higher than the rest of its surface, that is not where the
 			// surface is.)
-			bAllCarry[W.Plane] = bAllCarry[W.Plane] && Measure.Legs[i].bLoad && CarryN > 0.0 && Measure.Legs[i].LoadN > CarryN && !IsOnBump(i, Probes, TC);
+			bAllCarry[W.Plane] = bAllCarry[W.Plane] && Measure.Legs[i].bLoad && CarryN > 0.0 && Measure.Legs[i].LoadN > CarryN && !IsOnBump(i, W.Plane, Terrain, Probes, TC);
 			LowestRaw[W.Plane] = FMath::Min(LowestRaw[W.Plane], W.RawBottomCm);
 			++Standing[W.Plane];
 		}
@@ -3225,7 +3209,7 @@ namespace RammsCurb
 					// short of the plan's position (HeldShortCm): it comes no nearer
 					// with the wheel down, so the lift would wait on the travel and the
 					// travel on the lift.
-					const bool bHeldShort = !bOnPosition && bHolding && Diag.BrakingLeg == i && Diag.Braking < HoldSpeedCmS && S + HeldShortCm >= P.SLiftStart;
+					const bool bHeldShort = bHolding && IsHeldShortOfLift(S, P.SLiftStart, Diag.BrakingLeg == i, Diag.Braking);
 					if (!bOnPosition && !bOnTick && !bOnTime && !bHeldShort)
 					{
 						break;
