@@ -80,6 +80,8 @@ int main()
 	Slope.StepCm = Level.StepCm = 10.0;
 	CurbBench::StandBefore(Slope, Sloped);
 	CurbBench::StandBefore(Level, Sloped);
+	const double Stood = CurbBench::MadeUpRobot().OriginZ;
+	Say(FMath::Abs(Sloped.OriginZ - Stood) < 1e-9, "from a slope to level ground: %.3f cm high, not %.3f", Sloped.OriginZ, Stood);
 	Say(Sloped.AttitudeDeg.Size() < 1e-9, "from a slope to level ground: %.3f deg of pitch, %.3f of roll", Sloped.AttitudeDeg.X, Sloped.AttitudeDeg.Y);
 	std::printf(GFailed ? "%d wrong\n" : "the curbs are as they should be\n", GFailed);
 	return GFailed ? 1 : 0;

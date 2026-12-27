@@ -373,7 +373,7 @@ namespace CurbBench
 	{
 		const double	A = Rad(Curb.ApproachDeg);
 		const FVector2D N(std::cos(A), std::sin(A)), E(-N.Y, N.X);
-		const double	Height = In.OriginZ - In.Terrain.Near.HeightAt(In.Origin);
+		const double	Height = (In.OriginZ - In.Terrain.Near.HeightAt(In.Origin)) / std::sqrt(1.0 + In.Terrain.Near.Gradient.SizeSquared()); // off the plane
 		const FVector2D Off = In.AttitudeDeg - FlatOn(In.Terrain.Near.Gradient, In.Heading.GetSafeNormal());
 		const FVector2D NearG = N * std::tan(Rad(Curb.NearDeg.X)) + E * std::tan(Rad(Curb.NearDeg.Y));
 		const FVector2D FarG = N * std::tan(Rad(Curb.FarDeg.X)) + E * std::tan(Rad(Curb.FarDeg.Y));
@@ -396,7 +396,7 @@ namespace CurbBench
 
 		In.Origin = FVector2D::ZeroVector;
 		In.Heading = FVector2D(1.0, 0.0);
-		In.OriginZ = Height * std::sqrt(1.0 + NearG.SizeSquared()); // as far from the plane as it was, its legs as they were
+		In.OriginZ = Height * std::sqrt(1.0 + NearG.SizeSquared()); // as far off it, its legs as they were
 		In.AttitudeDeg = FlatOn(NearG, In.Heading) + Off;
 		In.EntrySpeedCmS = 0.0;
 		In.bOnTheMove = false;
