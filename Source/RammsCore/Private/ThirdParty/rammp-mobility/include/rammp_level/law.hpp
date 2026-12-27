@@ -430,14 +430,18 @@ namespace rammp::level {
 /** What one step is told. Nothing here is kept between steps. */
 struct Inputs {
   /** The levelled legs, the same ones in the same order every step.
-   *  support and baseline_clearance_cm are ignored unless support_given. */
+   *  support and baseline_clearance_cm are ignored unless support_given.
+   *  With more than kMaxLegs, or more than kMaxPoints points, there is no
+   *  levelling: the step is as with no legs and enable off, and stays off. */
   std::span<const LegReach> legs;
   /** The underside points to keep clear; may be empty. */
   std::span<const ClearancePoint> points;
   /** The chassis' attitude as read (deg; X pitch nose up, Y roll +Y up),
-   *  unfiltered, and whether it was read at all. */
+   *  unfiltered, and whether it was read at all: false until said, and to be
+   *  said false once the sensor's last new reading is older than it should be
+   *  (a reading that stands still is not told from a robot that does). */
   Vec2 attitude_deg = Vec2{};
-  bool attitude_valid = true;
+  bool attitude_valid = false;
   /** The chassis' speed over the ground as measured (cm/s, 0 or more):
    *  for the rest at standstill, for how far the ground can have
    *  turned (the distance travelled, and how hard the base is being
@@ -687,7 +691,7 @@ struct LawState {
   Vec2 stance_lean_deg = Vec2{};
   bool stance_lean = false;
   /** Who stood last step, for support_mask's hysteresis; empty: no memory. */
-  FixedVector<bool, 8> support;
+  FixedVector<bool, kMaxLegs> support;
   /** The last allocation, for the steps that reuse its figures. */
   Real fraction = 1.0;
   Real reach_left = 1.0;

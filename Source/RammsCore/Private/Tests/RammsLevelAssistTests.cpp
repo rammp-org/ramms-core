@@ -855,6 +855,12 @@ bool FRammsLevelLegPlantMeasuresLegs::RunTest(const FString& Parameters)
 		Other.Curb->Legs[0].FourBar.CrankMotor = TEXT("wheel_fl");
 		TestFalse(TEXT("a crank the motor table lacks is refused"), Bad->Resolve(Why));
 		TestTrue(TEXT("... saying which"), Why.Contains(TEXT("wheel_fl")));
+		while (Other.Curb->Legs.Num() <= rammp::level::kMaxLegs)
+		{
+			Other.Curb->Legs.Add(FRammsCurbLeg(Other.Curb->Legs.Last()));
+		}
+		TestFalse(TEXT("more legs than levelling has room for are refused"), Bad->Resolve(Why));
+		TestTrue(TEXT("... saying so"), Why.Contains(TEXT("more than the 8")));
 	}
 	return true;
 }

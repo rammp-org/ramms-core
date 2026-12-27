@@ -45,9 +45,10 @@ using std::abs, std::atan, std::atan2, std::ceil, std::cos, std::floor, std::sin
 
 /**
  * @brief The larger of two.
- * @details b when either is not a number, so max(reading, limit) is the limit
- * when the reading is no reading. (std::max gives a.) The laws are written for
- * this.
+ * @details b when either is not a number, so max(reading, limit) is the limit when the reading is
+ * no reading. (std::max gives a.) That is a second line of defence and not the first: a compiler
+ * told that there are no such values (fast math) may take either. What comes in from a sensor is
+ * asked for with is_finite, which holds there too.
  */
 template <typename A, typename B> constexpr auto max(const A &a, const B &b) {
   using T = std::common_type_t<A, B>;
@@ -133,9 +134,9 @@ constexpr T cross(const espp::Vector2d<T> &a, const espp::Vector2d<T> &b) {
 
 /**
  * @brief The length of a vector, as sqrt(x^2 + y^2).
- * @details espp's magnitude() is std::hypot: as good, a few times slower, and
- * rounded otherwise in the last digit. The laws keep to the one rounding, so
- * that a run can be repeated.
+ * @details espp's magnitude() is this or std::hypot, by its version and type:
+ * as good, a few times slower, and rounded otherwise in the last digit. The laws
+ * keep to the one rounding, so that a run can be repeated.
  */
 template <std::floating_point T> T length(const espp::Vector2d<T> &v) {
   return sqrt(v.magnitude_squared());

@@ -757,7 +757,7 @@ Vec2 CarryLimit::tick(const CarryInputs &in, Real dt, const Tuning &law_tuning) 
     roll_engaged_ = roll_engaged_ ? needed >= min(tuning.roll_let_go_deg, tuning.roll_engage_deg)
                                   : needed >= tuning.roll_engage_deg;
     // All of the roll or none of it, by the speed the robot is going
-    // at: none from NoneCmS, all again from FullCmS down, and between
+    // at: none from three_point_none_cm_s, all again from three_point_full_cm_s down, and between
     // the two whichever it was. Never a part of it for good: a robot
     // stopped with part of its roll out swings further than one with
     // all of it carried, and turns again as the rest comes back.
@@ -915,13 +915,26 @@ bool Divergence::tick(Real error_deg, const Vec2 &attitude_deg, const Vec2 &corr
   }
   return diverged_;
 }
-Real MotionSense::tick(const Vec3 &position_cm, const Vec2 &heading, Real sample_seconds) {
+namespace MotionSenseImpl {
+/** The angle between two headings (rad, 0 or more). In float by both of their products: near 1 an
+ *  arc cosine has only half of a float's digits, and a heading that stands still would read as one
+ *  that turns. (In double there are digits enough, and the numbers stay what they were.) */
+static Real turned_rad(const Vec2 &now, const Vec2 &before) {
+  if constexpr (kSinglePrecision) {
+    return atan2(abs(cross(before, now)), dot(now, before));
+  } else {
+    return acos(clamp(dot(now, before), -1.0, 1.0));
+  }
+}
+} // namespace MotionSenseImpl
+
+Real MotionSense::tick(const Vec3d &position_cm, const Vec2 &heading, double sample_seconds) {
   moved_ = 0.0;
   backwards_ = false;
   if (!is_finite(position_cm) || !is_finite(sample_seconds)) {
     return 0.0;
   }
-  const Real since = has_ ? sample_seconds - last_seconds_ : 0.0;
+  const Real since = has_ ? static_cast<Real>(sample_seconds - last_seconds_) : 0.0;
   if (has_ && since == 0.0) {
     // The same pose again: it says nothing the last one did not.
     return 0.0;
@@ -934,18 +947,19 @@ Real MotionSense::tick(const Vec3 &position_cm, const Vec2 &heading, Real sample
     forward_cm_s_ = 0.0;
     forward_ = false;
   } else {
-    moved_ = distance(position_cm, last_position_);
+    const Vec3d way = position_cm - last_position_;
+    moved_ = static_cast<Real>(length(way));
     speed_cm_s_ = moved_ / since;
     // ... and along its own heading (the mean of the two readings'),
     // signed: which way it is going over the ground.
     const Vec2 along = heading + last_heading_;
     forward_ = !nearly_zero(heading) && !nearly_zero(last_heading_) && !nearly_zero(along);
-    forward_cm_s_ = forward_ ? dot(xy(position_cm - last_position_), unit(along)) / since : 0.0;
+    forward_cm_s_ = forward_ ? dot(cast<Real>(xy(way)), unit(along)) / since : 0.0;
     // How fast the heading turned: on a slope that swings the ground
     // from pitch into roll under a robot that has gone nowhere.
     const bool headings = !nearly_zero(heading) && !nearly_zero(last_heading_);
     yaw_rate_deg_per_sec_ =
-        headings ? rad_to_deg(acos(clamp(dot(heading, last_heading_), -1.0, 1.0))) / since : 0.0;
+        headings ? rad_to_deg(MotionSenseImpl::turned_rad(heading, last_heading_)) / since : 0.0;
   }
   last_position_ = position_cm;
   last_heading_ = heading;

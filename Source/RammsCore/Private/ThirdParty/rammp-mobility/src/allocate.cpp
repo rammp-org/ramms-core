@@ -176,7 +176,7 @@ struct Problem {
   Real min_lifted_clearance_cm = 0.0;
   /** Per point: the most its ground may rise (cm, 0 or more). Empty
    *  with no support leg: there is then no ground to keep clear of. */
-  LegValues point_cap;
+  FixedVector<Real, kMaxPoints> point_cap;
 };
 
 /** The ride shifts r one share of the plane allows, [Lo, Hi], and
@@ -203,9 +203,9 @@ Problem make_problem(std::span<const LegReach> legs, std::span<const ClearancePo
   // through the standing wheels' bottoms at their baselines. Every
   // leg's roll counts here: this is where the wheels are, not how a
   // correction reaches them.
-  FixedVector<Vec2, 8> bottom_xy;
+  FixedVector<Vec2, kMaxLegs> bottom_xy;
   LegValues bottoms;
-  FixedVector<bool, 8> stands;
+  FixedVector<bool, kMaxLegs> stands;
   for (const LegReach &leg : legs) {
     bottom_xy.push_back(leg.xy);
     bottoms.push_back(leg.base_z - leg.radius_cm);
@@ -386,7 +386,7 @@ bool stance_ground(std::span<LegReach> legs, std::span<const Real> pair_half_tra
     Vec2 xy;
     Real z;
   };
-  FixedVector<Contact, 12> contacts;
+  FixedVector<Contact, 2 * kMaxLegs> contacts;
   const auto half_track_of = [&pair_half_track_cm](int leg) {
     return has(pair_half_track_cm, leg) && is_finite(pair_half_track_cm[leg])
                ? max(0.0, pair_half_track_cm[leg])
@@ -502,9 +502,9 @@ bool fit_plane(std::span<const Vec2> xy, std::span<const Real> values, std::span
 }
 
 Vec2 measured_correction(std::span<const LegReach> legs) {
-  FixedVector<Vec2, 8> xy;
+  FixedVector<Vec2, kMaxLegs> xy;
   LegValues moved;
-  FixedVector<bool, 8> roll;
+  FixedVector<bool, kMaxLegs> roll;
   LegValues carries;
   for (const LegReach &leg : legs) {
     xy.push_back(leg.xy);
@@ -549,7 +549,7 @@ Vec2 baseline_plane_move(std::span<const LegReach> legs, std::span<const Real> p
   }
   // The plane the joints would be measured to have made had they gone
   // from the old baselines to the new: the same legs, the same weights.
-  FixedVector<LegReach, 8> moved;
+  FixedVector<LegReach, kMaxLegs> moved;
   moved.append(legs.first(count(legs)));
   for (int index = 0; index < count(moved); ++index) {
     moved[index].measured_z = legs[index].base_z;
@@ -565,10 +565,10 @@ Real baseline_turn_deg(std::span<const LegReach> legs, std::span<const Real> pre
   const Real carried = length(baseline_plane_move(legs, prev_base_z));
   // ... and through the whole support set, each leg alike: one drawn up
   // inside the support band may be the one the robot now sits on.
-  FixedVector<Vec2, 8> xy;
+  FixedVector<Vec2, kMaxLegs> xy;
   LegValues moved;
-  FixedVector<bool, 8> stands;
-  FixedVector<bool, 8> roll;
+  FixedVector<bool, kMaxLegs> stands;
+  FixedVector<bool, kMaxLegs> roll;
   for (int index = 0; index < count(legs); ++index) {
     xy.push_back(legs[index].xy);
     moved.push_back(legs[index].base_z - prev_base_z[index]);
@@ -812,7 +812,7 @@ Allocation allocate(std::span<const LegReach> legs, std::span<const ClearancePoi
 
 bool plan_adoption(std::span<const LegReach> legs, std::span<const Real> stance_z,
                    std::span<const ClearancePoint> points, const Tuning &tuning, Adoption &out) {
-  using Legs = FixedVector<LegReach, 8>;
+  using Legs = FixedVector<LegReach, kMaxLegs>;
   out = Adoption();
   const int num = count(legs);
   if (num == 0 || count(stance_z) != num) {
@@ -828,10 +828,10 @@ bool plan_adoption(std::span<const LegReach> legs, std::span<const Real> stance_
     stance[index].base_z = stance_z[index];
   }
   support_mask(stance, std::span<const bool>(), tuning);
-  FixedVector<Vec2, 8> xy;
+  FixedVector<Vec2, kMaxLegs> xy;
   LegValues carried;
-  FixedVector<bool, 8> use;
-  FixedVector<bool, 8> roll;
+  FixedVector<bool, kMaxLegs> use;
+  FixedVector<bool, kMaxLegs> roll;
   bool any_stands = false;
   for (int index = 0; index < num; ++index) {
     xy.push_back(legs[index].xy);

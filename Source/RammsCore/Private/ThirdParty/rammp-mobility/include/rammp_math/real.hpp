@@ -5,7 +5,7 @@
  * microcontroller, whose floating point unit has no double). It is one choice for a whole program.
  *
  * With double the control laws give the same answers, to the last bit, wherever they are built the
- * same way: that is what a simulation and its replay need. With float they differ from those by
+ * same way on the same C library: that is what a simulation and its replay need. With float they differ from those by
  * less than a sensor's noise (the README has the figures).
  */
 namespace rammp {

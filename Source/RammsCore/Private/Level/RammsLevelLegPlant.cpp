@@ -284,6 +284,11 @@ namespace RammsLevel
 				OutWhy = TEXT("the robot's description names no legs");
 				return false;
 			}
+			if (CurbPtr->Legs.Num() > rammp::level::kMaxLegs)
+			{
+				OutWhy = FString::Printf(TEXT("the robot has %d legs, more than the %d levelling is made for"), CurbPtr->Legs.Num(), rammp::level::kMaxLegs);
+				return false;
+			}
 			const AActor* Owner = CurbPtr->GetOwner();
 			for (int32 Index = 0; Index < CurbPtr->Legs.Num(); ++Index)
 			{

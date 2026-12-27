@@ -36,8 +36,13 @@
  *    returned (seeding from the reading where it was not yet seeded).
  */
 namespace rammp::level {
+/** The most legs a robot can be levelled on, and the most clearance points it can have: everything
+ *  here is held in place, and nothing grows. Every function that takes legs or points takes no more
+ *  than these; Law::step levels no robot that comes with more (Inputs::legs). */
+constexpr int kMaxLegs = 8;
+constexpr int kMaxPoints = 8;
 /** One value per levelled leg, in the legs' order. */
-using LegValues = FixedVector<Real, 8>;
+using LegValues = FixedVector<Real, kMaxLegs>;
 
 // ---- constants the plan fixes that are not tuning ----
 
@@ -496,8 +501,8 @@ struct CarryTuning {
   Real crest_brake_cm_s2 = 75.0;
   Real crest_share = 0.8;
   /** The three-point rule: the roll is taken out once the robot goes
-   *  NoneCmS (cm/s) or faster and carried again once it goes FullCmS or
-   *  slower; between the two it stays as it was, so that a stick held
+   *  three_point_none_cm_s or faster and carried again once it goes
+   *  three_point_full_cm_s or slower; between the two it stays as it was, so that a stick held
    *  near either does not walk the roll in and out. Where they are:
    *  measured on RAMMP Gen1 across a 6 deg fall, a hard stop with all of
    *  the roll carried swings the heading 0 to 3 deg from up to 57 cm/s

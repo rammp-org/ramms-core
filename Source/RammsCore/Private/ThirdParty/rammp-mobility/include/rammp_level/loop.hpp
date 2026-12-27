@@ -1032,7 +1032,7 @@ private:
   LegValues found_cm_;
   /** How fast each leg's FOUND is forgotten (cm per cm travelled), as of when it last bore. */
   LegValues forget_per_cm_;
-  FixedVector<bool, 8> bearing_;
+  FixedVector<bool, kMaxLegs> bearing_;
   bool bears_ = false;
 };
 
@@ -1102,7 +1102,9 @@ private:
  * What it cannot tell apart from a fault: ground that turns faster than
  * the legs can follow for a degree or more while the error is already
  * over kDivergenceErrorDeg, ending past the tilt policy on a limit that
- * is not the legs' reach. That takes a slope well past fault_tilt_deg.
+ * is not the legs' reach. That takes a slope well past fault_tilt_deg, or
+ * a robot that moves without its speed being said (Inputs::speed_cm_s 0):
+ * the ground turning under it is then followed only slowly (GroundGate).
  */
 class Divergence {
 public:
@@ -1152,11 +1154,16 @@ private:
  *    heading unknown), and moved_cm() the distance (for "was it picked up
  *    and put elsewhere").
  * Position or time that is not a number is no reading: 0, nothing changes.
+ *
+ * Both are taken in double whatever Real is, and only their differences are Reals: a float has too
+ * few digits for a clock that has run for hours, or for a place far from where the counting began,
+ * and a speed made of two such would jump from one reading to the next. (Give it the clock as it
+ * is, a count of microseconds made seconds in double, not one added up or kept in float.)
  */
 class MotionSense {
 public:
   void reset() { *this = MotionSense(); }
-  Real tick(const Vec3 &position_cm, const Vec2 &heading, Real sample_seconds);
+  Real tick(const Vec3d &position_cm, const Vec2 &heading, double sample_seconds);
 
   /** The chassis' speed over the ground (cm/s, 0 or more) and its turning
    *  rate about the vertical (deg/s, 0 or more), between the last two
@@ -1174,12 +1181,12 @@ public:
   bool ran_backwards() const { return backwards_; }
   bool has_reading() const { return has_; }
   /** The time of the last reading taken. */
-  Real get_sample_seconds() const { return last_seconds_; }
+  double get_sample_seconds() const { return last_seconds_; }
 
 private:
-  Vec3 last_position_ = Vec3{};
+  Vec3d last_position_ = Vec3d{};
   Vec2 last_heading_ = Vec2{};
-  Real last_seconds_ = 0.0;
+  double last_seconds_ = 0.0;
   bool has_ = false;
   Real speed_cm_s_ = 0.0;
   Real yaw_rate_deg_per_sec_ = 0.0;

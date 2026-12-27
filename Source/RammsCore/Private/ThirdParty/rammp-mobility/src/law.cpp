@@ -4,7 +4,7 @@ namespace rammp::level {
 // Named, not anonymous: a project may build these files as one (a unity build),
 // where their helpers may well be called the same.
 namespace LawImpl {
-using Legs = FixedVector<LegReach, 8>;
+using Legs = FixedVector<LegReach, kMaxLegs>;
 
 /** Nothing is applied any more: the correction, the integral, the ride
  *  shift and the offsets are zero, and the last allocation's figures
@@ -472,7 +472,16 @@ bool hold_carried(const Inputs &given, Real dt, const Tuning &tuning, LawState &
 }
 } // namespace LawImpl
 
-Outputs Law::step(const Inputs &given, Real in_dt, const Tuning &tuning, LawState &state) {
+Outputs Law::step(const Inputs &asked, Real in_dt, const Tuning &tuning, LawState &state) {
+  // A robot with more legs or points than there is room for is not levelled at all: levelled on
+  // some of its legs, the others would hold it crooked.
+  Inputs given = asked;
+  if (count(asked.legs) > kMaxLegs || count(asked.points) > kMaxPoints) {
+    given.legs = {};
+    given.points = {};
+    given.resume_dz = {};
+    given.enable = false;
+  }
   // ---- 0. Housekeeping ----
   const Real dt = is_finite(in_dt) ? clamp(in_dt, 0.0, kMaxStepSeconds) : 0.0;
   // ---- 0a. Carried legs held clear: from here on the legs are the legs as held ----
@@ -630,8 +639,8 @@ Outputs Law::step(const Inputs &given, Real in_dt, const Tuning &tuning, LawStat
     // its ramp is waited out, not followed. Nothing on a robot whose
     // stances stand level in its own frame: its lean is none.)
     {
-      FixedVector<Vec2, 8> xy;
-      FixedVector<bool, 8> stands;
+      FixedVector<Vec2, kMaxLegs> xy;
+      FixedVector<bool, kMaxLegs> stands;
       LegValues ground_z;
       bool moved = false;
       for (int index = 0; index < count(sensed); ++index) {
@@ -795,12 +804,12 @@ Outputs Law::step(const Inputs &given, Real in_dt, const Tuning &tuning, LawStat
   Tuning full = tuning;
   full.max_correction_deg =
       Vec2(max(0.0, tuning.max_correction_deg.x()), max(0.0, tuning.max_correction_deg.y()));
-  FixedVector<ClearancePoint, 8> points;
+  FixedVector<ClearancePoint, kMaxPoints> points;
   points.append(in.points.first(count(in.points)));
   if (legs_valid && count(legs) > 0) {
-    FixedVector<Vec2, 8> xy;
-    FixedVector<bool, 8> use;
-    FixedVector<bool, 8> roll;
+    FixedVector<Vec2, kMaxLegs> xy;
+    FixedVector<bool, kMaxLegs> use;
+    FixedVector<bool, kMaxLegs> roll;
     LegValues ground_z;
     bool any_stands = false;
     for (const LegReach &leg : legs) {
@@ -848,9 +857,9 @@ Outputs Law::step(const Inputs &given, Real in_dt, const Tuning &tuning, LawStat
   // what a carried wheel that bears has shown (Clearance).
   if ((closed || open) && legs_valid && count(legs) > 0) {
     if (state.clear.tuning.sag && count(state.sag_cm) == count(legs)) {
-      FixedVector<Vec2, 8> xy;
-      FixedVector<bool, 8> use;
-      FixedVector<bool, 8> roll;
+      FixedVector<Vec2, kMaxLegs> xy;
+      FixedVector<bool, kMaxLegs> use;
+      FixedVector<bool, kMaxLegs> roll;
       for (const LegReach &leg : legs) {
         xy.push_back(leg.xy);
         use.push_back(leg.support);
