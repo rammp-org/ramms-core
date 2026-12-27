@@ -149,7 +149,7 @@ namespace RammsCurb
 	constexpr double MinTouchdownLagSeconds = 0.02;
 
 	/** The band (cm) over the ground a wheel being set down comes through at
-	 *  TouchdownSpeed itself (Ramms.Curb.TouchdownBandCm; 0 by default): the
+	 *  TouchdownSpeed itself (Ramms.Curb.TouchdownBandCm; 1 by default): the
 	 *  leg's measured height is a frame old by the time its command goes out
 	 *  and the command runs a servo lag ahead of the wheel, so a command still
 	 *  closing on the ground at speed when the wheel meets it presses it in

@@ -3344,6 +3344,41 @@ bool FRammsCurbExecutorWalkedRoom::RunTest(const FString& Parameters)
 			TestEqual(TEXT("following: the room its walk gives, less TouchMarginCm"), Room, 12.5 - RammsCurb::TouchMarginCm, 1e-9);
 		}
 	}
+	// Its window a step and less on, and no walk yet: the room 1:1 is there all
+	// the same, not less by the margin kept for a walk.
+	for (const double Room : { 0.0, 0.1, 0.39, 0.5, 0.9, 3.3 })
+	{
+		TestEqual(FString::Printf(TEXT("standing %.2f cm short of its window: that is its room"), Room),
+			RammsCurb::WalkedRoomCm(Window - Room, Window, 1.0, Room, [](double) { return 0.0; }), Room, 1e-9);
+	}
+	// Walking forward it is there sooner than 1:1, and the 1:1 room is not its.
+	const double Forward = RammsCurb::WalkedRoomCm(-12.75, Window, 1.0, 1.99, [](double A) { return 0.39 * A; });
+	TestTrue(FString::Printf(TEXT("walking forward into its window within its 1:1 room: %.2f cm, not 1.99"), Forward), Forward <= 1.99);
+	const double Within = RammsCurb::WalkedRoomCm(-12.09, Window, 1.0, 1.99, [](double A) { return 0.39 * A; });
+	TestTrue(FString::Printf(TEXT("its window 1.50 cm on: a room of %.2f cm"), Within), Within <= 1.5 + 1e-9);
+	// Forward into its window and back out of it by the end of its 1:1 room:
+	// it goes no further than where it comes to it.
+	const double There = RammsCurb::WalkedRoomCm(-15.0, Window, 1.0, 4.9, [](double A) { return A < 3.0 ? 3.0 * FMath::Min(A, 1.0) : 3.0 * FMath::Max(0.0, 4.0 - A); });
+	TestTrue(FString::Printf(TEXT("forward into its window and back: a room of %.2f cm"), There), There <= 2.0 + 1e-9);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbExecutorHeldShort,
+	"Ramms.Curb.Executor.HeldShort",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbExecutorHeldShort::RunTest(const FString& Parameters)
+{
+	// A robot at rest a little short of where a wheel lifts, held by that
+	// wheel's braking cap: the lift begins there. (As it was found: at 144.22 cm
+	// for a lift at 144.63, until the hold timed out.)
+	using RammsCurb::IsHeldShortOfLift;
+	TestTrue(TEXT("0.41 cm short, held by that wheel's cap"), IsHeldShortOfLift(144.22, 144.63, true, 0.0));
+	TestTrue(TEXT("0.99 cm short"), IsHeldShortOfLift(143.64, 144.63, true, 0.0));
+	TestFalse(TEXT("1.5 cm short: it comes nearer, or its deadline says so"), IsHeldShortOfLift(143.13, 144.63, true, 0.0));
+	TestFalse(TEXT("held for another wheel"), IsHeldShortOfLift(144.22, 144.63, false, 0.0));
+	TestFalse(TEXT("its cap lets it go on: held by something else"), IsHeldShortOfLift(144.22, 144.63, true, 9.0));
+	TestFalse(TEXT("there already: the plan's position itself"), IsHeldShortOfLift(144.63, 144.63, true, 0.0));
 	return true;
 }
 
@@ -4071,6 +4106,228 @@ bool FRammsCurbExecutorTracedTouchdown::RunTest(const FString& Parameters)
 		Traced += L.Contains(TEXT("touched down (on the surface traced under it)")) ? 1 : 0;
 	}
 	TestTrue(FString::Printf(TEXT("wheels touched down on the surface traced under them: %d"), Traced), Traced >= 1);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbExecutorLoadTouchdown,
+	"Ramms.Curb.Executor.LoadTouchdown",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbExecutorLoadTouchdown::RunTest(const FString& Parameters)
+{
+	// The sidewalk 1 cm higher than planned and no traces to say so: a wheel set
+	// down on it stands on it 1 cm early. By default its leg's load says so
+	// (Ramms.Curb.LoadTouchN); without that, or on a robot that does not read
+	// its legs' loads, it is down only once its leg has stopped.
+	const RammsCurb::FPlannerInput In = PlanOn(PlanScenario(TEXT("Square"), true));
+	const RammsCurb::FCurbSchedule S = RammsCurb::PlanCrossing(In);
+	if (!TestTrue(TEXT("planned"), S.IsValid()))
+	{
+		return true;
+	}
+	const auto Run = [&](const FString& What, double Higher, double LoadNPerCm, int32& ByLoad, double& FirstDownAt) {
+		RammsCurb::FExecDryRunOptions Options;
+		Options.bProbes = false;
+		Options.TrueOffsetCm = FVector2D(0.0, Higher);
+		Options.LoadNPerCm = LoadNPerCm;
+		const RammsCurb::FExecDryRunResult R = ExecDisturbed(*this, What, In, S, Options);
+		TestTrue(FString::Printf(TEXT("%s: done, no fault (%s)"), *What, *R.FaultWhy), R.bDone && !R.bFaulted);
+		ByLoad = 0;
+		FirstDownAt = -1.0;
+		for (const FString& L : R.Log)
+		{
+			ByLoad += L.Contains(TEXT("touched down (its leg carrying")) ? 1 : 0;
+			if (FirstDownAt < 0.0 && L.Contains(TEXT("touched down (")))
+			{
+				FirstDownAt = FCString::Atod(*L.Mid(2));
+			}
+		}
+	};
+	int32  ByLoad = 0, ByLoadOff = 0, ByLoadUnread = 0, ByLoadFlat = 0;
+	double At = 0.0, AtOff = 0.0, AtUnread = 0.0, AtFlat = 0.0;
+	Run(TEXT("Square up, the sidewalk 1 cm high"), 1.0, 2000.0, ByLoad, At);
+	TestTrue(FString::Printf(TEXT("wheels down by their legs' loads: %d"), ByLoad), ByLoad >= 2);
+	Run(TEXT("Square up, the sidewalk 1 cm high, no loads read"), 1.0, 0.0, ByLoadUnread, AtUnread);
+	TestEqual(TEXT("no loads read: none down by it"), ByLoadUnread, 0);
+	{
+		FScopedCVarFloat Off(TEXT("Ramms.Curb.LoadTouchN"), 0.0f);
+		Run(TEXT("Square up, the sidewalk 1 cm high, LoadTouchN 0"), 1.0, 2000.0, ByLoadOff, AtOff);
+		TestEqual(TEXT("LoadTouchN 0: none down by it"), ByLoadOff, 0);
+	}
+	TestTrue(FString::Printf(TEXT("the first wheel known to be down sooner: at %.2f s, not %.2f (LoadTouchN 0) or %.2f (no loads read)"), At, AtOff, AtUnread),
+		At > 0.0 && At < AtOff - 0.05 && At < AtUnread - 0.05);
+	// Where the sidewalk is where it was planned, the surface itself says it first.
+	Run(TEXT("Square up, the sidewalk as planned"), 0.0, 2000.0, ByLoadFlat, AtFlat);
+	TestEqual(TEXT("the sidewalk as planned: none down by its load"), ByLoadFlat, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbExecutorFalseLoad,
+	"Ramms.Curb.Executor.FalseLoad",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbExecutorFalseLoad::RunTest(const FString& Parameters)
+{
+	// A load read of a wheel that is still in the air on its way down. A jolt
+	// (under LoadTouchSeconds) is not taken for the ground. One that stays is:
+	// the wheel is taken for down, the robot does not stand on it, and the dry
+	// run says so (its margin).
+	int32  Fooled = 0;
+	double Least = TNumericLimits<double>::Max(), LeastSound = TNumericLimits<double>::Max();
+	for (const TCHAR* Name : { TEXT("Square"), TEXT("Oblique30"), TEXT("ObliqueNeg30") })
+	{
+		for (const bool bUp : { true, false })
+		{
+			const RammsCurb::FPlannerInput In = PlanOn(PlanScenario(Name, bUp));
+			const RammsCurb::FCurbSchedule S = RammsCurb::PlanCrossing(In);
+			if (!TestTrue(TEXT("planned"), S.IsValid()))
+			{
+				return true;
+			}
+			const auto Run = [&](const TCHAR* What, double Seconds, int32& ByLoad) {
+				RammsCurb::FExecDryRunOptions Options;
+				Options.LoadNPerCm = 2000.0;
+				Options.FalseLoadN = 400.0;
+				Options.FalseLoadSeconds = Seconds;
+				const RammsCurb::FExecDryRunResult R = ExecDisturbed(*this, FString::Printf(TEXT("%s %s, %s"), Name, bUp ? TEXT("up") : TEXT("down"), What), In, S, Options);
+				ByLoad = 0;
+				for (const FString& L : R.Log)
+				{
+					ByLoad += L.Contains(TEXT("touched down (its leg carrying")) ? 1 : 0;
+				}
+				return R;
+			};
+			int32							   None = 0, Jolted = 0, By = 0;
+			const RammsCurb::FExecDryRunResult Sound = Run(TEXT("its loads as they are"), 0.0, None);
+			const RammsCurb::FExecDryRunResult Jolt = Run(TEXT("each wheel's load jolted on its way down"), 0.04, Jolted);
+			const RammsCurb::FExecDryRunResult False = Run(TEXT("a load read of each wheel all its way down"), 10.0, By);
+			TestEqual(TEXT("none down by its load"), None, 0);
+			TestEqual(TEXT("none by a jolt"), Jolted, 0);
+			TestTrue(FString::Printf(TEXT("done, no fault (%s)"), *Jolt.FaultWhy), Jolt.bDone && !Jolt.bFaulted);
+			TestNearlyEqual(TEXT("a jolt changes nothing"), Jolt.MinMarginCm, Sound.MinMarginCm, 1e-6);
+			AddInfo(FString::Printf(TEXT("margin %.2f cm, with a false load %.2f, %d wheels down by it"), Sound.MinMarginCm, False.MinMarginCm, By));
+			Fooled += By;
+			Least = FMath::Min(Least, False.MinMarginCm);
+			LeastSound = FMath::Min(LeastSound, Sound.MinMarginCm);
+		}
+	}
+	{
+		// What is no such load: too little of it, one that pulls, one of a robot that reads none; and one from high over the
+		// ground is believed only where the ground may be (LandingToleranceCm).
+		const RammsCurb::FPlannerInput In = PlanOn(PlanScenario(TEXT("Square"), true));
+		const RammsCurb::FCurbSchedule S = RammsCurb::PlanCrossing(In);
+		const auto					   Downs = [&](double LoadN, bool bHigh, double LoadNPerCm) {
+			RammsCurb::FExecDryRunOptions Options;
+			Options.LoadNPerCm = LoadNPerCm;
+			Options.FalseLoadN = LoadN;
+			Options.FalseLoadSeconds = 10.0;
+			Options.bFalseLoadHigh = bHigh;
+			TArray<double> Over;
+			for (const FString& L : ExecDisturbed(*this, FString::Printf(TEXT("a load of %.0f N read%s"), LoadN, bHigh ? TEXT(" all the way down") : TEXT("")), In, S, Options).Log)
+			{
+				const int32 At = L.Contains(TEXT("touched down (its leg carrying")) ? L.Find(TEXT("its bottom ")) : INDEX_NONE;
+				if (At != INDEX_NONE)
+				{
+					Over.Add(FCString::Atod(*L.Mid(At + 11)));
+				}
+			}
+			return Over;
+		};
+		TestEqual(TEXT("250 N: none down by it"), Downs(250.0, false, 2000.0).Num(), 0);
+		TestEqual(TEXT("400 N of pull: none down by it"), Downs(-400.0, false, 2000.0).Num(), 0);
+		TestEqual(TEXT("400 N, no loads read: none down by it"), Downs(400.0, false, 0.0).Num(), 0);
+		const TArray<double> High = Downs(400.0, true, 2000.0);
+		TestTrue(FString::Printf(TEXT("400 N from the start: %d wheels down by it"), High.Num()), High.Num() >= 3);
+		for (const double Over : High)
+		{
+			TestTrue(FString::Printf(TEXT("none further up than it may land: %.2f cm"), Over), Over <= In.Tuning.LandingToleranceCm + RammsCurb::TerrainToleranceCm);
+		}
+	}
+	TestTrue(FString::Printf(TEXT("a load that is not there is believed: %d wheels"), Fooled), Fooled >= 20);
+	TestTrue(FString::Printf(TEXT("and the robot does not stand on those: %.1f cm, not %.1f"), Least, LeastSound), Least < 0.0 && LeastSound > 2.0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbExecutorLoadedBias,
+	"Ramms.Curb.Executor.LoadedBias",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbExecutorLoadedBias::RunTest(const FString& Parameters)
+{
+	// The sidewalk 1 cm higher than planned and no traces to say so. The first
+	// axle down on it, carrying, says where it is (Ramms.Curb.BiasLoadedWheels):
+	// the next is set down there, and is not pressed on towards a surface 1 cm
+	// under it, which lifts the robot off its other wheels.
+	const RammsCurb::FPlannerInput In = PlanOn(PlanScenario(TEXT("Square"), true));
+	const RammsCurb::FCurbSchedule S = RammsCurb::PlanCrossing(In);
+	if (!TestTrue(TEXT("planned"), S.IsValid()))
+	{
+		return true;
+	}
+	// How high over the surface as then known each wheel was when it was down.
+	const auto Run = [&](const FString& What, double LoadNPerCm = 2000.0) {
+		RammsCurb::FExecDryRunOptions Options;
+		Options.bProbes = false;
+		Options.TrueOffsetCm = FVector2D(0.0, 1.0);
+		Options.LoadNPerCm = LoadNPerCm;
+		const RammsCurb::FExecDryRunResult R = ExecDisturbed(*this, What, In, S, Options);
+		TestTrue(FString::Printf(TEXT("%s: done, no fault (%s)"), *What, *R.FaultWhy), R.bDone && !R.bFaulted);
+		TArray<double> Over;
+		for (const FString& L : R.Log)
+		{
+			const int32 At = L.Contains(TEXT("touched down (")) ? L.Find(TEXT("its bottom ")) : INDEX_NONE;
+			if (At != INDEX_NONE)
+			{
+				Over.Add(FCString::Atod(*L.Mid(At + 11)));
+			}
+		}
+		return Over;
+	};
+	const TArray<double> Over = Run(TEXT("Square up, the sidewalk 1 cm high"));
+	const TArray<double> OverUnread = Run(TEXT("Square up, the sidewalk 1 cm high, no loads read"), 0.0);
+	FScopedCVarFloat	 Off(TEXT("Ramms.Curb.BiasLoadedWheels"), 0.0f);
+	const TArray<double> OverOff = Run(TEXT("Square up, the sidewalk 1 cm high, BiasLoadedWheels 0"));
+	if (TestTrue(TEXT("six wheels down"), Over.Num() == 6 && OverOff.Num() == 6))
+	{
+		TestTrue(FString::Printf(TEXT("the first axle finds it high: %+.2f, %+.2f cm"), Over[0], Over[1]), Over[0] > 0.7 && Over[1] > 0.5);
+		TestTrue(FString::Printf(TEXT("the second is set down on it: %+.2f, %+.2f cm"), Over[2], Over[3]), FMath::Max(Over[2], Over[3]) < 0.4);
+		TestTrue(FString::Printf(TEXT("BiasLoadedWheels 0: the second finds it high too: %+.2f, %+.2f cm"), OverOff[2], OverOff[3]),
+			FMath::Min(OverOff[2], OverOff[3]) > 0.5);
+		TestTrue(TEXT("no loads read: so it does, two wheels that may both float say nothing"),
+			OverUnread.Num() == 6 && FMath::Min(OverUnread[2], OverUnread[3]) > 0.5);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbExecutorBiasOnBump,
+	"Ramms.Curb.Executor.BiasOnBump",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbExecutorBiasOnBump::RunTest(const FString& Parameters)
+{
+	// A ridge across the sidewalk, as high as a surface may be off, and the
+	// first axle standing on it, carrying, as the next is set down beside it.
+	// The traces find the surface where it is and the wheels on something: the
+	// next are set down on the surface, and are not taken for down over it.
+	const RammsCurb::FPlannerInput In = PlanOn(PlanScenario(TEXT("Square"), true));
+	const RammsCurb::FCurbSchedule S = RammsCurb::PlanCrossing(In);
+	if (!TestTrue(TEXT("planned"), S.IsValid()))
+	{
+		return true;
+	}
+	double Least = TNumericLimits<double>::Max();
+	for (const double Past : { 42.0, 45.0, 48.0 })
+	{
+		RammsCurb::FExecDryRunOptions Options;
+		Options.LoadNPerCm = 2000.0;
+		Options.RidgeHeightCm = 1.4;
+		Options.RidgeWidthCm = 20.0;
+		Options.RidgePastEdgeCm = Past;
+		const RammsCurb::FExecDryRunResult R = ExecDisturbed(*this, FString::Printf(TEXT("Square up, a ridge %.0f cm past the edge"), Past), In, S, Options);
+		TestTrue(FString::Printf(TEXT("done, no fault (%s)"), *R.FaultWhy), R.bDone && !R.bFaulted);
+		Least = FMath::Min(Least, R.MinMarginCm);
+	}
+	TestTrue(FString::Printf(TEXT("it stands on its wheels all the way: %.2f cm"), Least), Least > 2.0);
 	return true;
 }
 

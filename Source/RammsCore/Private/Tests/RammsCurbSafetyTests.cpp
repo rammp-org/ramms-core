@@ -111,6 +111,42 @@ bool FRammsCurbSafetyAttitudeError::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbSafetyOnBump,
+	"Ramms.Curb.Safety.OnBump",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbSafetyOnBump::RunTest(const FString& Parameters)
+{
+	using RammsCurb::FTerrainProbe;
+	// Two wheels on the far surface, 4 deg of slope along the edge, each traced under it and 10, 20 and 30 cm ahead: the ground there so
+	// far (cm) over the surface as it was detected.
+	const FRammsCurbTerrain T = SafetyTerrain(12.0, 300.0, FVector2D::ZeroVector, FVector2D(0.0, -FMath::Tan(FMath::DegreesToRadians(4.0))));
+	const auto				On = [&](const TArray<double>& Off, int32 Plane = 1, int32 Hit = 8) {
+		 TArray<FTerrainProbe> P;
+		 for (int32 k = 0; k < Off.Num(); ++k)
+		 {
+			 const FVector2D XY(130.0 + 10.0 * (k % 4), k < 4 ? -25.0 : 25.0);
+			 FTerrainProbe	 One = Probe(k / 4, XY.X, XY.Y, T.Far.HeightAt(XY) + Off[k]);
+			 One.AheadCm = 10.0 * (k % 4);
+			 One.bHit = k < Hit;
+			 P.Add(One);
+		 }
+		 const RammsCurb::FTerrainCheck C = RammsCurb::CheckTerrain(T, P, FVector2D::ZeroVector);
+		 return FVector2D(RammsCurb::IsOnBump(0, Plane, T, P, C), RammsCurb::IsOnBump(1, Plane, T, P, C));
+	};
+	TestEqual(TEXT("on the surface: neither"), On({ 0, 0, 0, 0, 0, 0, 0, 0 }), FVector2D(0, 0));
+	TestEqual(TEXT("the first on something 0.6 cm high: it"), On({ 0.6, 0, 0, 0, 0, 0, 0, 0 }), FVector2D(1, 0));
+	TestEqual(TEXT("both, across a ridge"), On({ 1.4, 1.4, 0, 0, 1.4, 0, 0, 0 }), FVector2D(1, 1));
+	TestEqual(TEXT("0.4 cm: no more than traces are off by"), On({ 0.4, 0, 0, 0, 0, 0, 0, 0 }), FVector2D(0, 0));
+	TestEqual(TEXT("something ahead of it, not under it"), On({ 0, 1.4, 1.4, 0, 0, 0, 0, 0 }), FVector2D(0, 0));
+	TestEqual(TEXT("in a hollow"), On({ -1.4, 0, 0, 0, 0, 0, 0, 0 }), FVector2D(0, 0));
+	TestEqual(TEXT("the whole surface 1 cm higher than detected: that is the surface"), On({ 1, 1, 1, 1, 1, 1, 1, 1 }), FVector2D(0, 0));
+	TestEqual(TEXT("and on something on that"), On({ 1.7, 1, 1, 1, 1, 1, 1, 1 }), FVector2D(1, 0));
+	TestEqual(TEXT("three traces say too little"), On({ 1.4, 0, 0 }), FVector2D(0, 0));
+	TestEqual(TEXT("traces of the far surface say nothing of the near one"), On({ 1.4, 0, 0, 0, 0, 0, 0, 0 }, 0), FVector2D(0, 0));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbSafetyCheckTerrain,
 	"Ramms.Curb.Safety.CheckTerrain",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
