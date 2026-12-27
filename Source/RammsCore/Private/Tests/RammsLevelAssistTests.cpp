@@ -31,7 +31,6 @@
 #include "Level/RammsLevelControls.h"
 #include "Level/RammsLevelLaw.h"
 #include "Level/RammsLevelPlant.h"
-#include "Level/RammsLevelTypes.h"
 #include "Ramms4BarKinematics.h"
 #include "RammsCurbNegotiationController.h"
 #include "RammsDifferentialDriveController.h"
@@ -541,29 +540,29 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsLevelControlsTuningMirrors,
 bool FRammsLevelControlsTuningMirrors::RunTest(const FString& Parameters)
 {
 	using namespace RammsLevel;
-	// Every number of the tuning but the two attitudes (below), once, for both checks.
+	// Every number of the tuning but the two attitudes (below), once, for both checks: its name here and in the law.
 	// clang-format off
 	#define RAMMS_LEVEL_NUMBERS(X) \
-		X(FeedForwardGain) X(ProportionalGain) X(IntegralGain) X(IntegralMaxDeg) \
-		X(DeadbandDeg) X(AttitudeFilterSeconds) X(TerrainFilterSeconds) X(MaxCorrectionRateDegPerSec) \
-		X(LegRateFraction) X(MaxTiltDeg) X(TiltRateDegPerSec) X(TiltAccelDegPerSec2) \
-		X(LegRangeMarginCm) X(SoftZoneCm) X(SupportBandInCm) X(SupportBandOutCm) \
-		X(MinLiftedClearanceCm) X(MinBellyClearanceCm) X(RideHeightUpCm) X(RideHeightDownCm) \
-		X(RideHeightRateCmPerSec) X(MinSpeedScale) X(SpeedCapErrorDeg) X(SpeedCapErrorFullDeg) \
-		X(SpeedScaleRisePerSec) X(SettleErrorDeg) X(SettleSeconds) X(WakeErrorDeg) \
-		X(FaultTiltDeg) X(FaultSeconds) X(MeasurementLossSeconds) X(SeatTrimMaxDeg) \
-		X(SeatTrimRateDegPerSec) X(SeatFilterSeconds)
+		X(FeedForwardGain, feed_forward_gain) X(ProportionalGain, proportional_gain) X(IntegralGain, integral_gain) X(IntegralMaxDeg, integral_max_deg) \
+		X(DeadbandDeg, deadband_deg) X(AttitudeFilterSeconds, attitude_filter_seconds) X(TerrainFilterSeconds, terrain_filter_seconds) X(MaxCorrectionRateDegPerSec, max_correction_rate_deg_per_sec) \
+		X(LegRateFraction, leg_rate_fraction) X(MaxTiltDeg, max_tilt_deg) X(TiltRateDegPerSec, tilt_rate_deg_per_sec) X(TiltAccelDegPerSec2, tilt_accel_deg_per_sec2) \
+		X(LegRangeMarginCm, leg_range_margin_cm) X(SoftZoneCm, soft_zone_cm) X(SupportBandInCm, support_band_in_cm) X(SupportBandOutCm, support_band_out_cm) \
+		X(MinLiftedClearanceCm, min_lifted_clearance_cm) X(MinBellyClearanceCm, min_belly_clearance_cm) X(RideHeightUpCm, ride_height_up_cm) X(RideHeightDownCm, ride_height_down_cm) \
+		X(RideHeightRateCmPerSec, ride_height_rate_cm_per_sec) X(MinSpeedScale, min_speed_scale) X(SpeedCapErrorDeg, speed_cap_error_deg) X(SpeedCapErrorFullDeg, speed_cap_error_full_deg) \
+		X(SpeedScaleRisePerSec, speed_scale_rise_per_sec) X(SettleErrorDeg, settle_error_deg) X(SettleSeconds, settle_seconds) X(WakeErrorDeg, wake_error_deg) \
+		X(FaultTiltDeg, fault_tilt_deg) X(FaultSeconds, fault_seconds) X(MeasurementLossSeconds, measurement_loss_seconds) X(SeatTrimMaxDeg, seat_trim_max_deg) \
+		X(SeatTrimRateDegPerSec, seat_trim_rate_deg_per_sec) X(SeatFilterSeconds, seat_filter_seconds)
 	// clang-format on
 
 	// The defaults: the reflected tuning's are the law's own.
 	const FTuning Plain;
 	const FTuning Made = MakeTuning(FRammsLevelTuning(), FVector2D::ZeroVector);
-	#define RAMMS_LEVEL_SAME(Member) TestEqual(TEXT("default " #Member), static_cast<double>(Made.Member), static_cast<double>(Plain.Member), 1.0e-6);
+	#define RAMMS_LEVEL_SAME(Member, InLaw) TestEqual(TEXT("default " #Member), static_cast<double>(Made.InLaw), static_cast<double>(Plain.InLaw), 1.0e-6);
 	RAMMS_LEVEL_NUMBERS(RAMMS_LEVEL_SAME)
 	#undef RAMMS_LEVEL_SAME
-	TestTrue(TEXT("default LevelReferenceDeg"), Made.LevelReferenceDeg.Equals(Plain.LevelReferenceDeg, 1.0e-9));
-	TestTrue(TEXT("default MaxCorrectionDeg"), Made.MaxCorrectionDeg.Equals(Plain.MaxCorrectionDeg, 1.0e-9));
-	TestEqual(TEXT("default bSeatCoversTransients"), Made.bSeatCoversTransients, Plain.bSeatCoversTransients);
+	TestTrue(TEXT("default LevelReferenceDeg"), RammsLevel::FromLaw(Made.level_reference_deg).Equals(RammsLevel::FromLaw(Plain.level_reference_deg), 1.0e-9));
+	TestTrue(TEXT("default MaxCorrectionDeg"), RammsLevel::FromLaw(Made.max_correction_deg).Equals(RammsLevel::FromLaw(Plain.max_correction_deg), 1.0e-9));
+	TestEqual(TEXT("default bSeatCoversTransients"), Made.seat_covers_transients, Plain.seat_covers_transients);
 	// The plain copy has no member this list does not name: a member added to it must be added here and to the copy.
 	TestEqual(TEXT("the plain tuning's size (a member added: list it above and in MakeTuning)"), static_cast<int32>(sizeof(FTuning)), 39 * 8);
 
@@ -571,28 +570,28 @@ bool FRammsLevelControlsTuningMirrors::RunTest(const FString& Parameters)
 	// A member the copy leaves out arrives as its default, and two crossed over arrive as each other.
 	FRammsLevelTuning Odd;
 	float			  Next = 100.0f;
-	#define RAMMS_LEVEL_SET(Member) Odd.Member = (Next += 0.125f);
+	#define RAMMS_LEVEL_SET(Member, InLaw) Odd.Member = (Next += 0.125f);
 	RAMMS_LEVEL_NUMBERS(RAMMS_LEVEL_SET)
 	#undef RAMMS_LEVEL_SET
 	Odd.LevelReferenceDeg = FVector2D(200.125, 200.25);
 	Odd.MaxCorrectionDeg = FVector2D(200.375, 200.5);
-	Odd.bSeatCoversTransients = !Plain.bSeatCoversTransients;
+	Odd.bSeatCoversTransients = !Plain.seat_covers_transients;
 	const FTuning Copied = MakeTuning(Odd, FVector2D::ZeroVector);
-	#define RAMMS_LEVEL_COPIED(Member) TestEqual(TEXT("copied " #Member), static_cast<double>(Copied.Member), static_cast<double>(Odd.Member));
+	#define RAMMS_LEVEL_COPIED(Member, InLaw) TestEqual(TEXT("copied " #Member), static_cast<double>(Copied.InLaw), static_cast<double>(Odd.Member));
 	RAMMS_LEVEL_NUMBERS(RAMMS_LEVEL_COPIED)
 	#undef RAMMS_LEVEL_COPIED
 	#undef RAMMS_LEVEL_NUMBERS
-	TestTrue(TEXT("copied LevelReferenceDeg"), Copied.LevelReferenceDeg == Odd.LevelReferenceDeg);
-	TestTrue(TEXT("copied MaxCorrectionDeg"), Copied.MaxCorrectionDeg == Odd.MaxCorrectionDeg);
-	TestEqual(TEXT("copied bSeatCoversTransients"), Copied.bSeatCoversTransients, Odd.bSeatCoversTransients);
+	TestTrue(TEXT("copied LevelReferenceDeg"), FromLaw(Copied.level_reference_deg) == Odd.LevelReferenceDeg);
+	TestTrue(TEXT("copied MaxCorrectionDeg"), FromLaw(Copied.max_correction_deg) == Odd.MaxCorrectionDeg);
+	TestEqual(TEXT("copied bSeatCoversTransients"), Copied.seat_covers_transients, Odd.bSeatCoversTransients);
 
 	// The preference is added to the reference, each axis within its own bound, either way.
 	FRammsLevelTuning Tuning;
 	Tuning.LevelReferenceDeg = FVector2D(1.0, -0.5);
 	Tuning.MaxPreferenceDeg = FVector2D(8.0, 5.0);
-	TestTrue(TEXT("a preference is added to the reference"), MakeTuning(Tuning, FVector2D(2.0, -1.5)).LevelReferenceDeg.Equals(FVector2D(3.0, -2.0), 1.0e-9));
-	TestTrue(TEXT("past its bounds it stops at them"), MakeTuning(Tuning, FVector2D(20.0, -20.0)).LevelReferenceDeg.Equals(FVector2D(9.0, -5.5), 1.0e-9));
-	TestTrue(TEXT("one that is no number counts as none"), MakeTuning(Tuning, FVector2D(NAN, 1.0)).LevelReferenceDeg.Equals(FVector2D(1.0, 0.5), 1.0e-9));
+	TestTrue(TEXT("a preference is added to the reference"), FromLaw(MakeTuning(Tuning, FVector2D(2.0, -1.5)).level_reference_deg).Equals(FVector2D(3.0, -2.0), 1.0e-9));
+	TestTrue(TEXT("past its bounds it stops at them"), FromLaw(MakeTuning(Tuning, FVector2D(20.0, -20.0)).level_reference_deg).Equals(FVector2D(9.0, -5.5), 1.0e-9));
+	TestTrue(TEXT("one that is no number counts as none"), FromLaw(MakeTuning(Tuning, FVector2D(NAN, 1.0)).level_reference_deg).Equals(FVector2D(1.0, 0.5), 1.0e-9));
 	return true;
 }
 
@@ -610,24 +609,24 @@ bool FRammsLevelControlsStatusWords::RunTest(const FString& Parameters)
 		FStatusFacts Facts;
 		Facts.Status = Status;
 		Facts.OffReferenceDeg = OffDeg;
-		Facts.bOn = Status != EStatus::Off;
+		Facts.bOn = Status != EStatus::OFF;
 		return StatusLine(Facts, OutSeverity);
 	};
 	ESeverity Severity = ESeverity::Fault;
-	TestEqual(TEXT("off"), Line(EStatus::Off, Severity), FString(TEXT("Off")));
+	TestEqual(TEXT("off"), Line(EStatus::OFF, Severity), FString(TEXT("Off")));
 	TestTrue(TEXT("off is information"), Severity == ESeverity::Info);
-	for (const EStatus Status : { EStatus::Levelling, EStatus::Settled, EStatus::Holding, EStatus::Releasing, EStatus::Yielded, EStatus::Waiting })
+	for (const EStatus Status : { EStatus::LEVELLING, EStatus::SETTLED, EStatus::HOLDING, EStatus::RELEASING, EStatus::YIELDED, EStatus::WAITING })
 	{
 		const FString Words = Line(Status, Severity);
 		TestTrue(*FString::Printf(TEXT("status %d has words of its own"), static_cast<int32>(Status)), !Words.IsEmpty() && Words != TEXT("Off"));
 		TestTrue(*FString::Printf(TEXT("status %d is information"), static_cast<int32>(Status)), Severity == ESeverity::Info);
 	}
-	TestTrue(TEXT("at reach asks for attention"), !Line(EStatus::AtReach, Severity).IsEmpty() && Severity == ESeverity::Attention);
+	TestTrue(TEXT("at reach asks for attention"), !Line(EStatus::AT_REACH, Severity).IsEmpty() && Severity == ESeverity::Attention);
 	{
 		// Waiting says what for: a mode it does not level in first, then a stance still being taken, else the tilt.
 		FStatusFacts Facts;
 		Facts.bOn = true;
-		Facts.Status = EStatus::Waiting;
+		Facts.Status = EStatus::WAITING;
 		TestEqual(TEXT("waiting for the tilt"), StatusLine(Facts, Severity), FString(TEXT("Waiting: the tilt cannot be read yet")));
 		Facts.bStanceChanging = true;
 		TestEqual(TEXT("waiting for the drive mode's stance"), StatusLine(Facts, Severity), FString(TEXT("Waiting: the drive mode is taking its stance")));
@@ -639,11 +638,11 @@ bool FRammsLevelControlsStatusWords::RunTest(const FString& Parameters)
 		// words; and at reach says how far off level the base is held once
 		// that is a degree.
 		TSet<FString> Words;
-		for (const EReachLimit Limit : { EReachLimit::LegTravel, EReachLimit::LiftedClearance, EReachLimit::Underside, EReachLimit::AxisLimit })
+		for (const EReachLimit Limit : { EReachLimit::LEG_TRAVEL, EReachLimit::LIFTED_CLEARANCE, EReachLimit::UNDERSIDE, EReachLimit::AXIS_LIMIT })
 		{
 			FStatusFacts Facts;
 			Facts.bOn = true;
-			Facts.Status = EStatus::AtReach;
+			Facts.Status = EStatus::AT_REACH;
 			Facts.ReachLimit = Limit;
 			Facts.OffReferenceDeg = 0.4;
 			const FString Near = StatusLine(Facts, Severity);
@@ -654,23 +653,23 @@ bool FRammsLevelControlsStatusWords::RunTest(const FString& Parameters)
 			Facts.OffReferenceDeg = 1.8;
 			TestEqual(*FString::Printf(TEXT("at reach, limit %d: and how far off the base is held"), static_cast<int32>(Limit)), StatusLine(Facts, Severity),
 				FString::Printf(TEXT("At the end of levelling reach, 2 deg off: %s"), *Why));
-			Facts.Status = EStatus::PastReach;
+			Facts.Status = EStatus::PAST_REACH;
 			Facts.OffReferenceDeg = 7.4;
 			TestEqual(*FString::Printf(TEXT("past reach, limit %d"), static_cast<int32>(Limit)), StatusLine(Facts, Severity), FString::Printf(TEXT("Slope past levelling reach: 7 deg (%s)"), *Why));
 		}
 		TestEqual(TEXT("each kind of limit in words of its own"), Words.Num(), 4);
-		TestEqual(TEXT("the words for a raised wheel"), FString(ReachLimitWords(EReachLimit::LiftedClearance)), FString(TEXT("a raised wheel would come too near the ground")));
-		TestEqual(TEXT("no limit: no words"), FString(ReachLimitWords(EReachLimit::None)), FString());
-		TestEqual(TEXT("at reach with no limit named"), Line(EStatus::AtReach, Severity, 0.2), FString(TEXT("At the end of levelling reach")));
+		TestEqual(TEXT("the words for a raised wheel"), FString(ReachLimitWords(EReachLimit::LIFTED_CLEARANCE)), FString(TEXT("a raised wheel would come too near the ground")));
+		TestEqual(TEXT("no limit: no words"), FString(ReachLimitWords(EReachLimit::NONE)), FString());
+		TestEqual(TEXT("at reach with no limit named"), Line(EStatus::AT_REACH, Severity, 0.2), FString(TEXT("At the end of levelling reach")));
 	}
 	{
 		// A raised wheel on the ground is said before anything about the reach, while levelling; and not otherwise.
-		for (const EStatus Status : { EStatus::Levelling, EStatus::Settled, EStatus::AtReach, EStatus::PastReach })
+		for (const EStatus Status : { EStatus::LEVELLING, EStatus::SETTLED, EStatus::AT_REACH, EStatus::PAST_REACH })
 		{
 			FStatusFacts Facts;
 			Facts.bOn = true;
 			Facts.Status = Status;
-			Facts.ReachLimit = EReachLimit::LiftedClearance;
+			Facts.ReachLimit = EReachLimit::LIFTED_CLEARANCE;
 			Facts.OffReferenceDeg = 6.0;
 			Facts.bWheelDown = true;
 			TestEqual(*FString::Printf(TEXT("status %d with a raised wheel on the ground"), static_cast<int32>(Status)), StatusLine(Facts, Severity),
@@ -679,16 +678,16 @@ bool FRammsLevelControlsStatusWords::RunTest(const FString& Parameters)
 		}
 		FStatusFacts StandingBy;
 		StandingBy.bOn = true;
-		StandingBy.Status = EStatus::Yielded;
+		StandingBy.Status = EStatus::YIELDED;
 		StandingBy.bWheelDown = true;
 		TestEqual(TEXT("standing by for a crossing: its wheels are the crossing's"), StatusLine(StandingBy, Severity), FString(TEXT("Standing by: a curb crossing has the legs")));
 	}
-	TestEqual(TEXT("past reach names the tilt"), Line(EStatus::PastReach, Severity, 7.4), FString(TEXT("Slope past levelling reach: 7 deg")));
+	TestEqual(TEXT("past reach names the tilt"), Line(EStatus::PAST_REACH, Severity, 7.4), FString(TEXT("Slope past levelling reach: 7 deg")));
 	TestTrue(TEXT("... and asks for attention"), Severity == ESeverity::Attention);
-	TestTrue(TEXT("a tilt past the fault line names it"), Line(EStatus::TiltFault, Severity, 13.2).Contains(TEXT("13 deg")));
+	TestTrue(TEXT("a tilt past the fault line names it"), Line(EStatus::TILT_FAULT, Severity, 13.2).Contains(TEXT("13 deg")));
 	TestTrue(TEXT("... as a fault"), Severity == ESeverity::Fault);
-	TestTrue(TEXT("the attitude lost asks for attention"), !Line(EStatus::AttitudeLost, Severity).IsEmpty() && Severity == ESeverity::Attention);
-	TestTrue(TEXT("a divergence says how to try again"), Line(EStatus::Diverged, Severity).Contains(TEXT("off and on")));
+	TestTrue(TEXT("the attitude lost asks for attention"), !Line(EStatus::ATTITUDE_LOST, Severity).IsEmpty() && Severity == ESeverity::Attention);
+	TestTrue(TEXT("a divergence says how to try again"), Line(EStatus::DIVERGED, Severity).Contains(TEXT("off and on")));
 	TestTrue(TEXT("... as a fault"), Severity == ESeverity::Fault);
 	// A robot that cannot be levelled says why, whatever the law's status.
 	FStatusFacts Cannot;
@@ -739,30 +738,30 @@ bool FRammsLevelLegPlantMeasuresLegs::RunTest(const FString& Parameters)
 	{
 		const RammsLevel::FLegReach& Leg = Legs[Index];
 		const FString				 Case = FString::Printf(TEXT("leg %d"), Index);
-		TestTrue(*(Case + TEXT(": where its wheel is")), Leg.XY.Equals(Places[Index], 0.05));
-		TestEqual(*(Case + TEXT(": its baseline height is the stance's")), Leg.BaseZ, StanceZ, 0.02);
-		TestEqual(*(Case + TEXT(": its joints are at their commands")), Leg.MeasuredZ, Leg.BaseZ, 0.02);
-		TestEqual(*(Case + TEXT(": its wheel's radius")), Leg.RadiusCm, 9.0, 1.0e-6);
-		TestTrue(*(Case + TEXT(": it can extend and retract from the stance")), Leg.MinZ < StanceZ - 3.0 && Leg.MaxZ > StanceZ + 3.0);
-		TestEqual(*(Case + TEXT(": it moves at the curb's leg speed, no motor's row limiting it")), Leg.MaxRateCmS, 12.0, 1.0e-6);
-		TestTrue(*(Case + TEXT(": roll reaches it")), Leg.bRoll);
+		TestTrue(*(Case + TEXT(": where its wheel is")), RammsLevel::FromLaw(Leg.xy).Equals(Places[Index], 0.05));
+		TestEqual(*(Case + TEXT(": its baseline height is the stance's")), Leg.base_z, StanceZ, 0.02);
+		TestEqual(*(Case + TEXT(": its joints are at their commands")), Leg.measured_z, Leg.base_z, 0.02);
+		TestEqual(*(Case + TEXT(": its wheel's radius")), Leg.radius_cm, 9.0, 1.0e-6);
+		TestTrue(*(Case + TEXT(": it can extend and retract from the stance")), Leg.min_z < StanceZ - 3.0 && Leg.max_z > StanceZ + 3.0);
+		TestEqual(*(Case + TEXT(": it moves at the curb's leg speed, no motor's row limiting it")), Leg.max_rate_cm_s, 12.0, 1.0e-6);
+		TestTrue(*(Case + TEXT(": roll reaches it")), Leg.roll);
 	}
-	AddInfo(FString::Printf(TEXT("travel: corner legs %.2f..%.2f cm, centre legs %.2f..%.2f cm"), Legs[0].MinZ, Legs[0].MaxZ, Legs[2].MinZ, Legs[2].MaxZ));
+	AddInfo(FString::Printf(TEXT("travel: corner legs %.2f..%.2f cm, centre legs %.2f..%.2f cm"), Legs[0].min_z, Legs[0].max_z, Legs[2].min_z, Legs[2].max_z));
 	// A 4-bar's travel is its crank range's, a 5-bar's what its linkage reaches where it stands.
 	const FVector2D CornerRange = URamms4BarKinematics::GetHeightRange(CornerLeg(CrankFL, 20.0));
-	TestEqual(TEXT("a corner leg's lowest reach"), Legs[0].MinZ, CornerRange.X, 1.0e-6);
-	TestEqual(TEXT("a corner leg's highest reach"), Legs[0].MaxZ, CornerRange.Y, 1.0e-6);
+	TestEqual(TEXT("a corner leg's lowest reach"), Legs[0].min_z, CornerRange.X, 1.0e-6);
+	TestEqual(TEXT("a corner leg's highest reach"), Legs[0].max_z, CornerRange.Y, 1.0e-6);
 	bool bReach = false;
-	R.Left->SolveTarget(FVector2D(CentreX, Legs[2].MinZ), bReach);
+	R.Left->SolveTarget(FVector2D(CentreX, Legs[2].min_z), bReach);
 	TestTrue(TEXT("a centre leg's lowest reach is reachable"), bReach);
-	R.Left->SolveTarget(FVector2D(CentreX, Legs[2].MinZ - 0.5), bReach);
+	R.Left->SolveTarget(FVector2D(CentreX, Legs[2].min_z - 0.5), bReach);
 	TestFalse(TEXT("... and half a centimetre past it is not"), bReach);
 
 	// What the ground bears on each leg's wheel: not known on a backend that cannot say what the robot stands on, and
 	// each leg's own wheel motor's where it can.
 	for (int32 Index = 0; Index < 6; ++Index)
 	{
-		TestTrue(*FString::Printf(TEXT("leg %d: no load known on a backend with no contact to read"), Index), Legs[Index].LoadN < 0.0);
+		TestTrue(*FString::Printf(TEXT("leg %d: no load known on a backend with no contact to read"), Index), Legs[Index].load_n < 0.0);
 	}
 	{
 		TMap<FName, float> Loads;
@@ -775,7 +774,7 @@ bool FRammsLevelLegPlantMeasuresLegs::RunTest(const FString& Parameters)
 		const double Expected[6] = { 0.0, 140.0, 610.0, 590.0, 330.0, 0.0 };
 		for (int32 Index = 0; Index < 6 && Index < Legs.Num(); ++Index)
 		{
-			TestEqual(*FString::Printf(TEXT("leg %d: the load its own wheel bears"), Index), Legs[Index].LoadN, Expected[Index], 1.0e-6);
+			TestEqual(*FString::Printf(TEXT("leg %d: the load its own wheel bears"), Index), Legs[Index].load_n, Expected[Index], 1.0e-6);
 		}
 		// What the GROUND carries of it: a wheel pressed against a kerb's face bears on no ground; one on a ramp, the
 		// upward part of its force.
@@ -785,14 +784,14 @@ bool FRammsLevelLegPlantMeasuresLegs::RunTest(const FString& Parameters)
 		TestTrue(TEXT("measured with the surfaces known"), Plant->MeasureLegs(Legs));
 		if (Legs.Num() >= 4)
 		{
-			TestEqual(TEXT("leg 2: against a kerb's face, no ground load"), Legs[2].LoadN, 0.0, 1.0e-6);
-			TestEqual(TEXT("leg 3: on a 12 deg ramp, the upward part"), Legs[3].LoadN, 590.0 * FMath::Cos(Ramp), 1.0e-3);
-			TestEqual(TEXT("leg 1: no surface said, all of it"), Legs[1].LoadN, 140.0, 1.0e-6);
+			TestEqual(TEXT("leg 2: against a kerb's face, no ground load"), Legs[2].load_n, 0.0, 1.0e-6);
+			TestEqual(TEXT("leg 3: on a 12 deg ramp, the upward part"), Legs[3].load_n, 590.0 * FMath::Cos(Ramp), 1.0e-3);
+			TestEqual(TEXT("leg 1: no surface said, all of it"), Legs[1].load_n, 140.0, 1.0e-6);
 		}
 		R.Log->WheelNormal.Reset();
 		R.Log->WheelLoadN.Reset();
 		TestTrue(TEXT("measured again"), Plant->MeasureLegs(Legs));
-		TestTrue(TEXT("... and not known again once the backend cannot say"), Legs[1].LoadN < 0.0);
+		TestTrue(TEXT("... and not known again once the backend cannot say"), Legs[1].load_n < 0.0);
 	}
 
 	// A joint short of its command: the measured height moves, the baseline height does not.
@@ -800,23 +799,23 @@ bool FRammsLevelLegPlantMeasuresLegs::RunTest(const FString& Parameters)
 	bool		 bValid = false;
 	const double Sagged = URamms4BarKinematics::ComputeWheelCenter(CornerLeg(CrankFL, 20.0), 0.1f, bValid).Y;
 	TestTrue(TEXT("measured again"), Plant->MeasureLegs(Legs));
-	TestEqual(TEXT("the measured height follows the joint"), Legs[0].MeasuredZ, Sagged, 1.0e-4);
-	TestEqual(TEXT("the baseline height stays the command's"), Legs[0].BaseZ, StanceZ, 0.02);
+	TestEqual(TEXT("the measured height follows the joint"), Legs[0].measured_z, Sagged, 1.0e-4);
+	TestEqual(TEXT("the baseline height stays the command's"), Legs[0].base_z, StanceZ, 0.02);
 	TestTrue(TEXT("(the joint really is somewhere else)"), FMath::Abs(Sagged - StanceZ) > 1.0);
 	R.Log->Joints.Remove(CrankFL);
 
 	// The belly plate's corners, each asking the tuning's clearance.
 	RammsLevel::FTuning Tuning;
-	Tuning.MinBellyClearanceCm = 3.5;
+	Tuning.min_belly_clearance_cm = 3.5;
 	RammsLevel::FPlantPoints Points;
 	Plant->ClearancePoints(Tuning, Points);
 	if (TestEqual(TEXT("four belly points"), Points.Num(), 4))
 	{
 		for (const RammsLevel::FClearancePoint& Point : Points)
 		{
-			TestTrue(TEXT("a corner of the belly plate"), FMath::IsNearlyEqual(FMath::Abs(Point.XY.X), 40.0) && FMath::IsNearlyEqual(FMath::Abs(Point.XY.Y), 20.0));
-			TestEqual(TEXT("its underside"), Point.UndersideZ, -2.0, 1.0e-6);
-			TestEqual(TEXT("the clearance asked"), Point.MinCm, 3.5, 1.0e-9);
+			TestTrue(TEXT("a corner of the belly plate"), FMath::IsNearlyEqual(FMath::Abs(Point.xy.x()), 40.0) && FMath::IsNearlyEqual(FMath::Abs(Point.xy.y()), 20.0));
+			TestEqual(TEXT("its underside"), Point.underside_z, -2.0, 1.0e-6);
+			TestEqual(TEXT("the clearance asked"), Point.min_cm, 3.5, 1.0e-9);
 		}
 	}
 
@@ -839,8 +838,8 @@ bool FRammsLevelLegPlantMeasuresLegs::RunTest(const FString& Parameters)
 			{
 				bool		 bA = false, bB = false;
 				const double PerRad = (URamms4BarKinematics::ComputeWheelCenter(Leg.FourBar, 0.01f, bB).Y - URamms4BarKinematics::ComputeWheelCenter(Leg.FourBar, -0.01f, bA).Y) / 0.02;
-				TestEqual(TEXT("its leg's rate is the crank's times the wheel's rise per radian"), SlowLegs[0].MaxRateCmS, 0.2 * FMath::Abs(PerRad), 0.01);
-				TestTrue(TEXT("... which is under the curb's leg speed"), SlowLegs[0].MaxRateCmS < 12.0 && SlowLegs[0].MaxRateCmS > 1.0);
+				TestEqual(TEXT("its leg's rate is the crank's times the wheel's rise per radian"), SlowLegs[0].max_rate_cm_s, 0.2 * FMath::Abs(PerRad), 0.01);
+				TestTrue(TEXT("... which is under the curb's leg speed"), SlowLegs[0].max_rate_cm_s < 12.0 && SlowLegs[0].max_rate_cm_s > 1.0);
 			}
 		}
 	}
@@ -856,6 +855,12 @@ bool FRammsLevelLegPlantMeasuresLegs::RunTest(const FString& Parameters)
 		Other.Curb->Legs[0].FourBar.CrankMotor = TEXT("wheel_fl");
 		TestFalse(TEXT("a crank the motor table lacks is refused"), Bad->Resolve(Why));
 		TestTrue(TEXT("... saying which"), Why.Contains(TEXT("wheel_fl")));
+		while (Other.Curb->Legs.Num() <= rammp::level::kMaxLegs)
+		{
+			Other.Curb->Legs.Add(FRammsCurbLeg(Other.Curb->Legs.Last()));
+		}
+		TestFalse(TEXT("more legs than levelling has room for are refused"), Bad->Resolve(Why));
+		TestTrue(TEXT("... saying so"), Why.Contains(TEXT("more than the 8")));
 	}
 	return true;
 }
@@ -937,7 +942,7 @@ bool FRammsLevelLegPlantFiveBarOffsetLeavesLastTarget::RunTest(const FString& Pa
 	// ... so a height commanded through the controller moves the baseline, and the offset rides on top of it.
 	TestTrue(TEXT("a height commanded through the linkage"), R.Left->SetEndpointHeight(static_cast<float>(StanceZ - 1.0)));
 	TestTrue(TEXT("measured again"), Plant->MeasureLegs(Legs));
-	TestEqual(TEXT("its baseline height moved by as much"), Legs[2].BaseZ, StanceZ - 1.0, 0.02);
+	TestEqual(TEXT("its baseline height moved by as much"), Legs[2].base_z, StanceZ - 1.0, 0.02);
 	Plant->ApplyOffsets(Dz);
 	R.Tick();
 	TestEqual(TEXT("... and the leg is told that height plus the same offset"), R.LegZ(2, true), StanceZ - 1.0 + Dz[2], 0.02);
@@ -946,7 +951,7 @@ bool FRammsLevelLegPlantFiveBarOffsetLeavesLastTarget::RunTest(const FString& Pa
 	const double Far[6] = { 60.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
 	Plant->ApplyOffsets(Far);
 	R.Tick();
-	TestEqual(TEXT("a height past the travel stops at the travel's end"), R.LegZ(0, true), Legs[0].MaxZ, 0.02);
+	TestEqual(TEXT("a height past the travel stops at the travel's end"), R.LegZ(0, true), Legs[0].max_z, 0.02);
 
 	Plant->ZeroOffsets();
 	for (const FName& Id : Ids)
@@ -1086,8 +1091,8 @@ bool FRammsLevelAssistClaimsLevelsAndReleases::RunTest(const FString& Parameters
 
 	// Off: nothing is claimed, so a baseline write is told at once, as it always was.
 	R.Frames(3);
-	TestTrue(TEXT("off to begin with"), !R.Level->IsAssistEnabled() && R.State() == EState::Off && R.Status() == TEXT("Off"));
-	TestEqual(TEXT("off: level.tilt reads the slope the base stands on"), static_cast<double>(R.Control(RammsLevel::TiltControlId())), RammsLevel::Inclination(R.GroundDeg), 0.01);
+	TestTrue(TEXT("off to begin with"), !R.Level->IsAssistEnabled() && R.State() == EState::OFF && R.Status() == TEXT("Off"));
+	TestEqual(TEXT("off: level.tilt reads the slope the base stands on"), static_cast<double>(R.Control(RammsLevel::TiltControlId())), rammp::level::inclination(RammsLevel::ToLaw(R.GroundDeg)), 0.01);
 	TestTrue(TEXT("off: no tick order is asked of anything"), R.Level->PrimaryComponentTick.GetPrerequisites().IsEmpty() && !FLevelRig::TicksAfter(R.Base, R.Level));
 	int32 Before = R.Log->CountFor(CrankFL);
 	R.Base->SetMotorCommand(CrankFL, 0.0f);
@@ -1098,7 +1103,7 @@ bool FRammsLevelAssistClaimsLevelsAndReleases::RunTest(const FString& Parameters
 	IRammsControlContributor* Controls = R.Level;
 	TestTrue(TEXT("switched on through its control"), Controls->ApplyControl(RammsLevel::AssistControlId(), 1.0f));
 	R.Frame(Dt);
-	TestTrue(TEXT("on: levelling"), R.State() == EState::Active && R.Level->IsLevelling());
+	TestTrue(TEXT("on: levelling"), R.State() == EState::ACTIVE && R.Level->IsLevelling());
 	Before = R.Log->CountFor(CrankFL);
 	R.Base->SetMotorCommand(CrankFL, 0.0f);
 	TestEqual(TEXT("on: a leg's command waits for the base's tick (claimed)"), R.Log->CountFor(CrankFL), Before);
@@ -1128,7 +1133,7 @@ bool FRammsLevelAssistClaimsLevelsAndReleases::RunTest(const FString& Parameters
 	TestTrue(TEXT("nose up: the front legs retracted, the rear extended"), R.LegDz(0) + R.LegDz(1) > 4.0 && R.LegDz(4) + R.LegDz(5) < -4.0);
 	TestTrue(TEXT("+Y side up: the +Y legs retracted more than the -Y ones"), R.LegDz(1) - R.LegDz(0) > 1.0 && R.LegDz(3) - R.LegDz(2) > 1.0);
 	TestEqual(TEXT("the ride height is kept: the legs' offsets sum to nothing"), R.LegDz(0) + R.LegDz(1) + R.LegDz(2) + R.LegDz(3) + R.LegDz(4) + R.LegDz(5), 0.0, 0.3);
-	TestEqual(TEXT("level.tilt reads the base's tilt"), static_cast<double>(R.Control(RammsLevel::TiltControlId())), RammsLevel::Inclination(Attitude), 0.05);
+	TestEqual(TEXT("level.tilt reads the base's tilt"), static_cast<double>(R.Control(RammsLevel::TiltControlId())), rammp::level::inclination(RammsLevel::ToLaw(Attitude)), 0.05);
 	{
 		// level.reach: the least share of its planned travel (to the margin and the soft zone) any leg has left, from
 		// the made-up legs' own travel and how far each has been moved. (No leg is carried off the ground and the
@@ -1143,7 +1148,7 @@ bool FRammsLevelAssistClaimsLevelsAndReleases::RunTest(const FString& Parameters
 			for (int32 Index = 0; Index < 6; ++Index)
 			{
 				const double Dz = R.LegDz(Index);
-				const double Limit = Dz > 0.0 ? Legs[Index].MaxZ - Margin - Legs[Index].BaseZ : Legs[Index].MinZ + Margin - Legs[Index].BaseZ;
+				const double Limit = Dz > 0.0 ? Legs[Index].max_z - Margin - Legs[Index].base_z : Legs[Index].min_z + Margin - Legs[Index].base_z;
 				Expected = FMath::Min(Expected, 1.0 - Dz / Limit);
 			}
 		}
@@ -1183,7 +1188,7 @@ bool FRammsLevelAssistClaimsLevelsAndReleases::RunTest(const FString& Parameters
 	TestTrue(TEXT("the wanted attitude went to the preference"), R.Level->GetTargetAttitudeDeg().Equals(FVector2D(3.0, -1.5), 0.05));
 	TestTrue(TEXT("... within the tilt policy"), MaxRate > 1.0 && MaxRate <= 3.0 + 0.05);
 	TestTrue(TEXT("the base is held at the preference"), (Preferred - FVector2D(3.0, -1.5)).Size() <= 0.05);
-	TestEqual(TEXT("level.tilt reads the tilt it is held at (the preference's, not 0)"), static_cast<double>(R.Control(RammsLevel::TiltControlId())), RammsLevel::Inclination(FVector2D(3.0, -1.5)), 0.05);
+	TestEqual(TEXT("level.tilt reads the tilt it is held at (the preference's, not 0)"), static_cast<double>(R.Control(RammsLevel::TiltControlId())), rammp::level::inclination(RammsLevel::ToLaw(FVector2D(3.0, -1.5))), 0.05);
 	TestTrue(TEXT("a preference past its bound is taken"), Controls->ApplyControl(RammsLevel::PreferenceRollControlId(), 40.0f));
 	TestEqual(TEXT("... as the bound"), R.Control(RammsLevel::PreferenceRollControlId()), 5.0f);
 	TestTrue(TEXT("back to none"), Controls->ApplyControl(RammsLevel::PreferenceRollControlId(), 0.0f) && Controls->ApplyControl(RammsLevel::PreferencePitchControlId(), 0.0f));
@@ -1212,10 +1217,10 @@ bool FRammsLevelAssistClaimsLevelsAndReleases::RunTest(const FString& Parameters
 	// motors told exactly their baselines, and the layer given up.
 	TestTrue(TEXT("switched off by the button on the switch"), Controls->TriggerControl(RammsLevel::AssistControlId()) && !R.Level->IsAssistEnabled());
 	R.Frame(Dt);
-	TestTrue(TEXT("releasing, not dropped"), R.State() == EState::Releasing && R.Level->IsLevelling());
+	TestTrue(TEXT("releasing, not dropped"), R.State() == EState::RELEASING && R.Level->IsLevelling());
 	TestTrue(TEXT("... the offsets still on"), FMath::Abs(R.LegDz(0)) > 1.0);
 	R.Frames(240);
-	TestTrue(TEXT("off"), R.State() == EState::Off && !R.Level->IsLevelling());
+	TestTrue(TEXT("off"), R.State() == EState::OFF && !R.Level->IsLevelling());
 	for (const FName& Id : FLevelRig::LegMotors())
 	{
 		TestTrue(*FString::Printf(TEXT("%s: no offset left"), *Id.ToString()), R.Base->GetMotorCommandOffset(Id) == 0.0f);
@@ -1250,7 +1255,7 @@ bool FRammsLevelAssistFoldOnYield::RunTest(const FString& Parameters)
 	R.PoseChassis(R.GroundDeg);
 	R.Level->SetAssistEnabled(true);
 	R.Frames(150);
-	if (!TestTrue(TEXT("levelled on the slope, offsets on"), R.State() == EState::Active && FMath::Abs(R.LegDz(0)) > 1.0))
+	if (!TestTrue(TEXT("levelled on the slope, offsets on"), R.State() == EState::ACTIVE && FMath::Abs(R.LegDz(0)) > 1.0))
 	{
 		return false;
 	}
@@ -1273,7 +1278,7 @@ bool FRammsLevelAssistFoldOnYield::RunTest(const FString& Parameters)
 		TestTrue(*FString::Printf(TEXT("%s: the command the taker reads is what the motor is told"), *Id.ToString()), SameBits(R.Baseline(Id), Told[Id]));
 		TestTrue(*FString::Printf(TEXT("%s: no offset left"), *Id.ToString()), R.Base->GetMotorCommandOffset(Id) == 0.0f);
 	}
-	TestTrue(TEXT("standing by"), R.State() == EState::Yielded && !R.Level->IsLevelling());
+	TestTrue(TEXT("standing by"), R.State() == EState::YIELDED && !R.Level->IsLevelling());
 	TestEqual(TEXT("no seat trim is folded (the seat's tilt is not levelled yet)"), R.Level->GetFoldedSeatTrimDeg(), 0.0f);
 
 	// Refused before it began (nothing written): everything exactly as it was, and levelling goes on with no step.
@@ -1284,7 +1289,7 @@ bool FRammsLevelAssistFoldOnYield::RunTest(const FString& Parameters)
 		TestTrue(*FString::Printf(TEXT("%s: its baseline back, to the bit"), *Id.ToString()), SameBits(R.Baseline(Id), Baselines[Id]));
 		TestTrue(*FString::Printf(TEXT("%s: told the same, to the bit"), *Id.ToString()), SameBits(R.Effective(Id), Told[Id]));
 	}
-	TestTrue(TEXT("levelling again, as before"), R.State() == EState::Active && R.Level->IsLevelling());
+	TestTrue(TEXT("levelling again, as before"), R.State() == EState::ACTIVE && R.Level->IsLevelling());
 	TestTrue(TEXT("the wanted attitude as it was"), R.Level->GetTargetAttitudeDeg().Equals(WantedBefore, 1.0e-9));
 	R.Frame();
 	double Step = 0.0;
@@ -1303,7 +1308,7 @@ bool FRammsLevelAssistFoldOnYield::RunTest(const FString& Parameters)
 	const float TakersCommand = R.Baseline(CrankFL) + 0.05f;
 	R.Base->SetMotorCommand(CrankFL, TakersCommand);
 	R.Frames(20);
-	TestTrue(TEXT("standing by while the taker's mode has the robot"), R.State() == EState::Yielded);
+	TestTrue(TEXT("standing by while the taker's mode has the robot"), R.State() == EState::YIELDED);
 	TestEqual(TEXT("... and saying so"), R.Status(), FString(TEXT("Standing by: a curb crossing has the legs")));
 	for (const FName& Id : Ids)
 	{
@@ -1313,12 +1318,12 @@ bool FRammsLevelAssistFoldOnYield::RunTest(const FString& Parameters)
 	// It tries again from where it stopped and is refused: the legs are still its own.
 	R.Level->YieldTo(R.Curb);
 	R.Level->ResumeFrom(R.Curb, nullptr);
-	TestTrue(TEXT("a refused second try gives nothing back"), R.State() == EState::Yielded && SameBits(R.Baseline(CrankFL), TakersCommand));
+	TestTrue(TEXT("a refused second try gives nothing back"), R.State() == EState::YIELDED && SameBits(R.Baseline(CrankFL), TakersCommand));
 	// Its mode lets go with no hand-back: levelling starts again from the pose as it was left, with no step.
 	CurbMode->SetDriveModeActive(false);
 	Before = R.Log->Pushes.Num();
 	R.Level->TickComponent(1.0f / 30.0f, LEVELTICK_All, nullptr);
-	TestTrue(TEXT("levelling again once the taker's mode is gone"), R.State() == EState::Active);
+	TestTrue(TEXT("levelling again once the taker's mode is gone"), R.State() == EState::ACTIVE);
 	for (const FName& Id : Ids)
 	{
 		TestTrue(*FString::Printf(TEXT("%s: it starts with no offset"), *Id.ToString()), R.Base->GetMotorCommandOffset(Id) == 0.0f);
@@ -1356,7 +1361,7 @@ bool FRammsLevelAssistFoldOnYield::RunTest(const FString& Parameters)
 		{
 			TestTrue(*FString::Printf(TEXT("%s: handed back after writing: told the same, to the bit"), *Id.ToString()), SameBits(Fresh.Effective(Id), ToldNow[Id]));
 		}
-		TestTrue(TEXT("... levelling from there"), Fresh.State() == EState::Active);
+		TestTrue(TEXT("... levelling from there"), Fresh.State() == EState::ACTIVE);
 		AddInfo(FString::Printf(TEXT("hand-back with no stance after one crank was written: the legs carried (%.2f, %.2f) deg before, (%.2f, %.2f) after"), Carried.X, Carried.Y,
 			Fresh.CorrectionDeg().X, Fresh.CorrectionDeg().Y));
 		// (The one crank it moved is no plane: what the legs carried comes back, and the rest stays a command.)
@@ -1385,7 +1390,7 @@ bool FRammsLevelAssistBackstop::RunTest(const FString& Parameters)
 	R.PoseChassis(R.GroundDeg);
 	R.Level->SetAssistEnabled(true);
 	R.Frames(150);
-	if (!TestTrue(TEXT("levelled on the slope, offsets on"), R.State() == EState::Active && FMath::Abs(R.LegDz(0)) > 1.0))
+	if (!TestTrue(TEXT("levelled on the slope, offsets on"), R.State() == EState::ACTIVE && FMath::Abs(R.LegDz(0)) > 1.0))
 	{
 		return false;
 	}
@@ -1400,7 +1405,7 @@ bool FRammsLevelAssistBackstop::RunTest(const FString& Parameters)
 	CurbMode->SetDriveModeActive(true);
 	R.Base->SetMotorCommand(CrankRL, 0.25f);
 	R.Level->TickComponent(1.0f / 30.0f, LEVELTICK_All, nullptr);
-	TestTrue(TEXT("standing by at once"), R.State() == EState::Yielded && !R.Level->IsLevelling());
+	TestTrue(TEXT("standing by at once"), R.State() == EState::YIELDED && !R.Level->IsLevelling());
 	for (const FName& Id : Ids)
 	{
 		TestTrue(*FString::Printf(TEXT("%s: no offset left"), *Id.ToString()), R.Base->GetMotorCommandOffset(Id) == 0.0f);
@@ -1458,13 +1463,13 @@ bool FRammsLevelAssistRefusesAndWaits::RunTest(const FString& Parameters)
 		R.PoseChassis(R.GroundDeg);
 		R.Level->SetAssistEnabled(true);
 		R.Frames(30);
-		TestTrue(TEXT("on, and waiting for its mode"), R.Level->IsAssistEnabled() && R.State() == EState::Suspended && !R.Level->IsLevelling());
+		TestTrue(TEXT("on, and waiting for its mode"), R.Level->IsAssistEnabled() && R.State() == EState::SUSPENDED && !R.Level->IsLevelling());
 		TestEqual(TEXT("... saying so"), R.Status(), FString(TEXT("Waiting: not levelling in this drive mode")));
 		TestEqual(TEXT("no leg was moved"), R.LegDz(0), 0.0, 1.0e-9);
 		// Any mode will do once none is named.
 		R.Level->EnabledModeIds.Reset();
 		R.Frames(5);
-		TestTrue(TEXT("levelling once its mode has the robot"), R.State() == EState::Active);
+		TestTrue(TEXT("levelling once its mode has the robot"), R.State() == EState::ACTIVE);
 		// The controls it offers, in the Drive group.
 		FRammsControlSurface Surface;
 		static_cast<const IRammsControlContributor*>(R.Level)->DescribeControls(Surface);
@@ -1680,7 +1685,7 @@ bool FRammsLevelAssistSlowsTheDrive::RunTest(const FString& Parameters)
 	TestEqual(TEXT("off: the drive at full speed"), Drive->GetDriveSpeedScale(), 1.0f);
 	R.Level->SetAssistEnabled(true);
 	R.Frames(150, Dt);
-	TestTrue(TEXT("levelling, level"), R.State() == EState::Active && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.3);
+	TestTrue(TEXT("levelling, level"), R.State() == EState::ACTIVE && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.3);
 	TestEqual(TEXT("level, nothing turning: the drive at full speed"), Drive->GetDriveSpeedScale(), 1.0f);
 
 	// The ground steps by more than the legs can follow in a frame: the scale comes down, and the drive has it on
@@ -1706,12 +1711,12 @@ bool FRammsLevelAssistSlowsTheDrive::RunTest(const FString& Parameters)
 	TestEqual(TEXT("yielded: the drive is let go at once"), Drive->GetDriveSpeedScale(), 1.0f);
 	CurbMode->SetDriveModeActive(true);
 	R.Frames(4, Dt);
-	TestTrue(TEXT("(the crossing has the legs)"), R.State() == EState::Yielded);
+	TestTrue(TEXT("(the crossing has the legs)"), R.State() == EState::YIELDED);
 	TestEqual(TEXT("during the crossing: nothing asked of the drive"), Drive->GetDriveSpeedScale(), 1.0f);
 	CurbMode->SetDriveModeActive(false);
 	R.Level->ResumeFrom(R.Curb, nullptr);
 	R.Frames(150, Dt);
-	TestTrue(TEXT("handed back: levelling again"), R.State() == EState::Active);
+	TestTrue(TEXT("handed back: levelling again"), R.State() == EState::ACTIVE);
 
 	// A mode that is not driving is asked nothing; and when levelling stops, what was asked is taken back.
 	DriveMode->SetDriveModeActive(false);
@@ -1725,9 +1730,9 @@ bool FRammsLevelAssistSlowsTheDrive::RunTest(const FString& Parameters)
 	TestTrue(TEXT("driving again: asked"), Drive->GetDriveSpeedScale() < 1.0f);
 	R.Level->SetAssistEnabled(false);
 	R.Frame(Dt);
-	TestTrue(TEXT("switched off: still asked while the base is given back"), R.State() == EState::Releasing && Drive->GetDriveSpeedScale() < 1.0f);
+	TestTrue(TEXT("switched off: still asked while the base is given back"), R.State() == EState::RELEASING && Drive->GetDriveSpeedScale() < 1.0f);
 	R.Frames(300, Dt);
-	TestTrue(TEXT("off"), R.State() == EState::Off);
+	TestTrue(TEXT("off"), R.State() == EState::OFF);
 	TestEqual(TEXT("off: the drive at full speed"), Drive->GetDriveSpeedScale(), 1.0f);
 
 	// A mode it is told never to level in is not asked to go slower either, though it is the one driving: such a
@@ -1740,10 +1745,10 @@ bool FRammsLevelAssistSlowsTheDrive::RunTest(const FString& Parameters)
 	R.GroundDeg += FVector2D(2.5, 0.0);
 	R.PoseChassis(R.GroundDeg - R.CorrectionDeg());
 	R.Frames(3, Dt);
-	TestTrue(TEXT("(levelling, the drive asked to go slower again)"), R.State() == EState::Active && Drive->GetDriveSpeedScale() < 1.0f);
+	TestTrue(TEXT("(levelling, the drive asked to go slower again)"), R.State() == EState::ACTIVE && Drive->GetDriveSpeedScale() < 1.0f);
 	R.Level->DisabledModeIds.Add(DriveMode->GetDriveModeId());
 	R.Frame(Dt);
-	TestTrue(TEXT("(a mode it never levels in drives: the base is being given back)"), R.State() == EState::Releasing && R.Control(RammsLevel::SpeedScaleControlId()) < 1.0f);
+	TestTrue(TEXT("(a mode it never levels in drives: the base is being given back)"), R.State() == EState::RELEASING && R.Control(RammsLevel::SpeedScaleControlId()) < 1.0f);
 	TestEqual(TEXT("... and that mode is not asked to go slower"), Drive->GetDriveSpeedScale(), 1.0f);
 	return true;
 }
@@ -1797,7 +1802,7 @@ bool FRammsLevelAssistTickOrder::RunTest(const FString& Parameters)
 	// On: after the baseline writers that tick before physics, the base after it.
 	R.Level->SetAssistEnabled(true);
 	R.Frame();
-	TestTrue(TEXT("levelling"), R.State() == EState::Active);
+	TestTrue(TEXT("levelling"), R.State() == EState::ACTIVE);
 	Ordered(TEXT("on"));
 	TestTrue(TEXT("on: after the other drive mode"), FLevelRig::TicksAfter(R.Level, Holonomic));
 	R.Frames(60);
@@ -1808,7 +1813,7 @@ bool FRammsLevelAssistTickOrder::RunTest(const FString& Parameters)
 	static_cast<IRammsDriveMode*>(R.Curb)->SetDriveModeActive(true);
 	R.Level->TickComponent(1.0f / 30.0f, LEVELTICK_All, nullptr);
 	R.Tick();
-	TestTrue(TEXT("standing by"), R.State() == EState::Yielded);
+	TestTrue(TEXT("standing by"), R.State() == EState::YIELDED);
 	Ordered(TEXT("standing by"));
 	static_cast<IRammsDriveMode*>(R.Curb)->SetDriveModeActive(false);
 	R.Level->TickComponent(1.0f / 30.0f, LEVELTICK_All, nullptr);
@@ -1817,7 +1822,7 @@ bool FRammsLevelAssistTickOrder::RunTest(const FString& Parameters)
 	// Off again: once the layer is given up, no order is left behind.
 	R.Level->SetAssistEnabled(false);
 	R.Frames(300);
-	TestTrue(TEXT("off"), R.State() == EState::Off);
+	TestTrue(TEXT("off"), R.State() == EState::OFF);
 	NoOrder(TEXT("off again"));
 
 	// A drive mode whose tick group was saved later (a Blueprint's component template keeps its own): not waited
@@ -1862,7 +1867,7 @@ bool FRammsLevelAssistRefusedYieldMidRelease::RunTest(const FString& Parameters)
 		R.Level->SetAssistEnabled(false);
 		R.Frames(8);
 		const FVector2D Correction = R.CorrectionDeg();
-		if (!TestTrue(TEXT("switched off on the slope: on its way out, most of the correction still on"), R.State() == EState::Releasing && Correction.Size() > 2.5))
+		if (!TestTrue(TEXT("switched off on the slope: on its way out, most of the correction still on"), R.State() == EState::RELEASING && Correction.Size() > 2.5))
 		{
 			return false;
 		}
@@ -1876,7 +1881,7 @@ bool FRammsLevelAssistRefusedYieldMidRelease::RunTest(const FString& Parameters)
 		const int32 Before = R.Log->Pushes.Num();
 		R.Level->YieldTo(R.Curb);
 		TestEqual(TEXT("the yield told the motors nothing"), R.Log->Pushes.Num(), Before);
-		TestTrue(TEXT("off for the taker"), R.State() == EState::Off && !R.Level->IsLevelling());
+		TestTrue(TEXT("off for the taker"), R.State() == EState::OFF && !R.Level->IsLevelling());
 		for (const FName& Id : Ids)
 		{
 			TestTrue(*FString::Printf(TEXT("%s: the command the taker reads is what the motor is told"), *Id.ToString()), SameBits(R.Baseline(Id), Told[Id]));
@@ -1894,7 +1899,7 @@ bool FRammsLevelAssistRefusedYieldMidRelease::RunTest(const FString& Parameters)
 				TestTrue(*FString::Printf(TEXT("%s: its baseline back at the stance, to the bit"), *Id.ToString()), SameBits(R.Baseline(Id), Stance[Id]));
 				TestTrue(*FString::Printf(TEXT("%s: told the same, to the bit"), *Id.ToString()), SameBits(R.Effective(Id), Told[Id]));
 			}
-			TestTrue(TEXT("on its way out again, as before"), R.State() == EState::Releasing && R.Level->IsLevelling());
+			TestTrue(TEXT("on its way out again, as before"), R.State() == EState::RELEASING && R.Level->IsLevelling());
 			FVector2D Last = R.CorrectionDeg();
 			double	  MostStepDeg = 0.0;
 			for (int32 Index = 0; Index < 6; ++Index)
@@ -1907,7 +1912,7 @@ bool FRammsLevelAssistRefusedYieldMidRelease::RunTest(const FString& Parameters)
 			TestTrue(TEXT("the frames after: the base goes on at the tilt policy's rate, no step"), MostStepDeg <= 3.0 * Dt + 0.02);
 			TestTrue(TEXT("... towards the stance"), R.CorrectionDeg().Size() < Correction.Size());
 			R.Frames(240);
-			TestTrue(TEXT("off"), R.State() == EState::Off && !R.Level->IsLevelling());
+			TestTrue(TEXT("off"), R.State() == EState::OFF && !R.Level->IsLevelling());
 			for (const FName& Id : Ids)
 			{
 				TestTrue(*FString::Printf(TEXT("%s: no offset left"), *Id.ToString()), R.Base->GetMotorCommandOffset(Id) == 0.0f);
@@ -1925,7 +1930,7 @@ bool FRammsLevelAssistRefusedYieldMidRelease::RunTest(const FString& Parameters)
 			R.Base->SetMotorCommand(CrankFL, TakersCommand);
 			R.Level->TickComponent(Dt, LEVELTICK_All, nullptr);
 			R.Tick();
-			TestTrue(TEXT("still off"), R.State() == EState::Off && !R.Level->IsLevelling());
+			TestTrue(TEXT("still off"), R.State() == EState::OFF && !R.Level->IsLevelling());
 			TestTrue(TEXT("the taker's command is what its motor is told"), SameBits(R.Log->LastFor(CrankFL), TakersCommand));
 			TestTrue(TEXT("a motor it has not written keeps the folded command"), SameBits(R.Baseline(CrankRR), Told[CrankRR]) && SameBits(R.Effective(CrankRR), Told[CrankRR]));
 			const int32 Count = R.Log->CountFor(CrankRL);
@@ -1964,7 +1969,7 @@ bool FRammsLevelAssistTakerGrace::RunTest(const FString& Parameters)
 		R.PoseChassis(R.GroundDeg);
 		R.Level->SetAssistEnabled(true);
 		R.Frames(150);
-		if (!TestTrue(TEXT("levelled on the slope, offsets on"), R.State() == EState::Active && FMath::Abs(R.LegDz(0)) > 1.0))
+		if (!TestTrue(TEXT("levelled on the slope, offsets on"), R.State() == EState::ACTIVE && FMath::Abs(R.LegDz(0)) > 1.0))
 		{
 			return false;
 		}
@@ -1990,22 +1995,22 @@ bool FRammsLevelAssistTakerGrace::RunTest(const FString& Parameters)
 		// It yields; its drive mode is not the active one yet. It has the level assist's next tick to become so.
 		R.Level->YieldTo(R.Curb);
 		TickOnly();
-		TestTrue(TEXT("the first tick after a yield: still standing by, though the taker's mode is not active yet"), R.State() == EState::Yielded);
+		TestTrue(TEXT("the first tick after a yield: still standing by, though the taker's mode is not active yet"), R.State() == EState::YIELDED);
 		Unmoved(TEXT("the first tick"));
 		// It never did: on the second tick levelling starts again, cold, from the commands as the fold left them.
 		TickOnly();
-		TestTrue(TEXT("the second tick, the taker's mode never active: levelling again"), R.State() == EState::Active);
+		TestTrue(TEXT("the second tick, the taker's mode never active: levelling again"), R.State() == EState::ACTIVE);
 		Unmoved(TEXT("the second tick"));
 
 		// It yields again and its mode is active by the second tick: standing by for as long as it is.
 		R.Level->YieldTo(R.Curb);
 		TickOnly();
-		TestTrue(TEXT("yielded again"), R.State() == EState::Yielded);
+		TestTrue(TEXT("yielded again"), R.State() == EState::YIELDED);
 		CurbMode->SetDriveModeActive(true);
 		for (int32 Index = 0; Index < 5; ++Index)
 		{
 			TickOnly();
-			TestTrue(TEXT("standing by while the taker's mode has the robot"), R.State() == EState::Yielded);
+			TestTrue(TEXT("standing by while the taker's mode has the robot"), R.State() == EState::YIELDED);
 		}
 		Unmoved(TEXT("standing by"));
 	}
@@ -2026,7 +2031,7 @@ bool FRammsLevelAssistTakerGrace::RunTest(const FString& Parameters)
 		R.Level->SetAssistEnabled(true);
 		R.Frames(150);
 		const FVector2D Correction = R.CorrectionDeg();
-		if (!TestTrue(TEXT("levelled on the slope"), R.State() == EState::Active && Correction.Size() > 3.0))
+		if (!TestTrue(TEXT("levelled on the slope"), R.State() == EState::ACTIVE && Correction.Size() > 3.0))
 		{
 			return false;
 		}
@@ -2037,7 +2042,7 @@ bool FRammsLevelAssistTakerGrace::RunTest(const FString& Parameters)
 		FVector2D Last = Correction;
 		double	  MostStepDeg = 0.0;
 		R.Frame(Dt);
-		TestTrue(TEXT("walking back to the stance, not dropped and not folded"), R.State() == EState::Releasing && R.Level->IsLevelling());
+		TestTrue(TEXT("walking back to the stance, not dropped and not folded"), R.State() == EState::RELEASING && R.Level->IsLevelling());
 		TestEqual(TEXT("... saying why"), R.Status(), FString(TEXT("Returning to the drive stance: not levelling in this drive mode")));
 		for (int32 Index = 0; Index < 240; ++Index)
 		{
@@ -2047,7 +2052,7 @@ bool FRammsLevelAssistTakerGrace::RunTest(const FString& Parameters)
 		}
 		AddInfo(FString::Printf(TEXT("a mode it does not level in: the legs' plane moved at most %.3f deg in a frame on the way back"), MostStepDeg));
 		TestTrue(TEXT("the way back is within the tilt policy's rate"), MostStepDeg > 0.01 && MostStepDeg <= 3.0 * Dt + 0.02);
-		TestTrue(TEXT("then waiting, on the stance"), R.State() == EState::Suspended && !R.Level->IsLevelling() && R.CorrectionDeg().Size() <= 1.0e-6);
+		TestTrue(TEXT("then waiting, on the stance"), R.State() == EState::SUSPENDED && !R.Level->IsLevelling() && R.CorrectionDeg().Size() <= 1.0e-6);
 		TestEqual(TEXT("... saying why"), R.Status(), FString(TEXT("Waiting: not levelling in this drive mode")));
 		for (const FName& Id : Ids)
 		{
@@ -2056,7 +2061,7 @@ bool FRammsLevelAssistTakerGrace::RunTest(const FString& Parameters)
 		// That mode stood down: levelling again.
 		HolonomicMode->SetDriveModeActive(false);
 		R.Frames(150);
-		TestTrue(TEXT("levelling again once that mode is gone"), R.State() == EState::Active && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.05);
+		TestTrue(TEXT("levelling again once that mode is gone"), R.State() == EState::ACTIVE && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.05);
 	}
 	return true;
 }
@@ -2081,7 +2086,7 @@ bool FRammsLevelAssistLostOffset::RunTest(const FString& Parameters)
 	R.Level->SetAssistEnabled(true);
 	R.Frames(240);
 	const double DzBefore = R.LegDz(2);
-	if (!TestTrue(TEXT("level and at rest on the slope, the left centre leg's offset on"), R.State() == EState::Active && R.Status() == TEXT("Level, at rest") && FMath::Abs(DzBefore) > 0.5))
+	if (!TestTrue(TEXT("level and at rest on the slope, the left centre leg's offset on"), R.State() == EState::ACTIVE && R.Status() == TEXT("Level, at rest") && FMath::Abs(DzBefore) > 0.5))
 	{
 		return false;
 	}
@@ -2116,7 +2121,7 @@ bool FRammsLevelAssistLostOffset::RunTest(const FString& Parameters)
 		}
 		TestEqual(*FString::Printf(TEXT("%s: told once"), *Hip.ToString()), ToldTimes, 1);
 	}
-	TestTrue(TEXT("still levelling"), R.State() == EState::Active);
+	TestTrue(TEXT("still levelling"), R.State() == EState::ACTIVE);
 	// ... and at rest again: nothing more is written for it.
 	R.Frames(60);
 	Before = R.LegPushes();
@@ -2169,7 +2174,7 @@ bool FRammsLevelAssistOtherRefusals::RunTest(const FString& Parameters)
 		IRammsControlContributor* Controls = R.Level;
 		TestTrue(TEXT("the switch is taken (the robot can be described)"), Controls->ApplyControl(RammsLevel::AssistControlId(), 1.0f));
 		R.Frames(3);
-		TestTrue(TEXT("refused: the switch is off again, nothing levelled"), !R.Level->IsAssistEnabled() && R.State() == EState::Off && !R.Level->IsLevelling());
+		TestTrue(TEXT("refused: the switch is off again, nothing levelled"), !R.Level->IsAssistEnabled() && R.State() == EState::OFF && !R.Level->IsLevelling());
 		TestEqual(TEXT("the status says why"), R.Status(), FString(TEXT("Level: the leg motors' offsets cannot be taken (another controller holds them)")));
 		TestEqual(TEXT("... as a fault"), R.Control(RammsLevel::StatusControlId()), static_cast<float>(ERammsControlTextSeverity::Fault));
 		TestTrue(TEXT("the other holder still has the layer"), R.Base->SetMotorCommandOffset(CrankFL, 0.0f, R.Other()));
@@ -2181,7 +2186,7 @@ bool FRammsLevelAssistOtherRefusals::RunTest(const FString& Parameters)
 		R.Base->ReleaseCommandOffsetLayer(R.Other());
 		TestTrue(TEXT("asked again once the layer is free: taken"), Controls->ApplyControl(RammsLevel::AssistControlId(), 1.0f) && R.Level->IsAssistEnabled());
 		R.Frames(150);
-		TestTrue(TEXT("... and it levels"), R.State() == EState::Active && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.05);
+		TestTrue(TEXT("... and it levels"), R.State() == EState::ACTIVE && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.05);
 	}
 	{
 		// Set to start on: claimed on its first tick, with offsets of exactly zero.
@@ -2194,7 +2199,7 @@ bool FRammsLevelAssistOtherRefusals::RunTest(const FString& Parameters)
 		R.PoseChassis(R.GroundDeg);
 		TestTrue(TEXT("on before its first tick"), R.Level->IsAssistEnabled());
 		R.Frame();
-		TestTrue(TEXT("levelling from its first tick"), R.State() == EState::Active && R.Level->IsLevelling());
+		TestTrue(TEXT("levelling from its first tick"), R.State() == EState::ACTIVE && R.Level->IsLevelling());
 		for (const FName& Id : FLevelRig::LegMotors())
 		{
 			TestTrue(*FString::Printf(TEXT("%s: the first frame's offset is exactly zero"), *Id.ToString()), R.Base->GetMotorCommandOffset(Id) == 0.0f);
@@ -2243,7 +2248,7 @@ bool FRammsLevelAssistPastReachAgainstPreference::RunTest(const FString& Paramet
 	AddInfo(FString::Printf(TEXT("6 deg ground, -3 deg preferred, 2 deg of correction allowed: attitude (%.2f, %.2f), status '%s', level.tilt %.2f, level.reach %.2f"), Attitude.X,
 		Attitude.Y, *R.Status(), R.Control(RammsLevel::TiltControlId()), R.Control(RammsLevel::ReachControlId())));
 	TestTrue(TEXT("the legs gave what they may"), Attitude.Equals(FVector2D(4.0, 0.0), 0.05));
-	TestTrue(TEXT("(off the horizontal the base is inside the tilt policy)"), RammsLevel::Inclination(Attitude) < R.Level->Tuning.MaxTiltDeg - 0.5);
+	TestTrue(TEXT("(off the horizontal the base is inside the tilt policy)"), rammp::level::inclination(RammsLevel::ToLaw(Attitude)) < R.Level->Tuning.MaxTiltDeg - 0.5);
 	TestEqual(TEXT("the status names how far the base is off what the rider asked, not off the horizontal, and what stops the legs"), R.Status(),
 		FString(TEXT("Slope past levelling reach: 7 deg (the most correction allowed)")));
 	TestEqual(TEXT("level.reach reads none left"), static_cast<double>(R.Control(RammsLevel::ReachControlId())), 0.0, 0.01);
@@ -2350,7 +2355,7 @@ bool FRammsLevelAssistHandBackAdopts::RunTest(const FString& Parameters)
 			FrameOnPose(R);
 		}
 		const FVector2D Levelled = R.CorrectionDeg();
-		if (!TestTrue(TEXT("levelled on the slope"), R.State() == EState::Active && (R.GroundDeg - Levelled).Size() <= 0.1))
+		if (!TestTrue(TEXT("levelled on the slope"), R.State() == EState::ACTIVE && (R.GroundDeg - Levelled).Size() <= 0.1))
 		{
 			return false;
 		}
@@ -2364,7 +2369,7 @@ bool FRammsLevelAssistHandBackAdopts::RunTest(const FString& Parameters)
 		{
 			FrameOnPose(R);
 		}
-		TestTrue(TEXT("standing by, the base level in the taker's pose"), R.State() == EState::Yielded && (R.GroundDeg - PoseDeg(R)).Size() <= 0.1 && R.CorrectionDeg().Size() <= 1.0e-6);
+		TestTrue(TEXT("standing by, the base level in the taker's pose"), R.State() == EState::YIELDED && (R.GroundDeg - PoseDeg(R)).Size() <= 0.1 && R.CorrectionDeg().Size() <= 1.0e-6);
 		TMap<FName, float> Told;
 		for (const FName& Id : Ids)
 		{
@@ -2379,7 +2384,7 @@ bool FRammsLevelAssistHandBackAdopts::RunTest(const FString& Parameters)
 		{
 			TestTrue(*FString::Printf(TEXT("%s: told the same, to the bit"), *Id.ToString()), SameBits(R.Effective(Id), Told[Id]));
 		}
-		TestTrue(TEXT("levelling again at once"), R.State() == EState::Active && R.Level->IsLevelling());
+		TestTrue(TEXT("levelling again at once"), R.State() == EState::ACTIVE && R.Level->IsLevelling());
 		const FVector2D Adopted = R.CorrectionDeg();
 		AddInfo(FString::Printf(TEXT("hand-back on (-3, 2) deg: the offsets carry (%.3f, %.3f) deg; the baselines are the stance within %.3f cm, %.2f cm up"), Adopted.X, Adopted.Y, BaselineSpreadCm(R),
 			R.LegZ(4, false) - StanceZ));
@@ -2466,7 +2471,7 @@ bool FRammsLevelAssistHandBackAdopts::RunTest(const FString& Parameters)
 		{
 			TestTrue(*FString::Printf(TEXT("%s: off: its command as the taker left it, to the bit, and no offset"), *Id.ToString()), SameBits(R.Baseline(Id), Was[Id]) && R.Base->GetMotorCommandOffset(Id) == 0.0f);
 		}
-		TestTrue(TEXT("off: still off"), R.State() == EState::Off && !R.Level->IsLevelling());
+		TestTrue(TEXT("off: still off"), R.State() == EState::OFF && !R.Level->IsLevelling());
 		const int32 Count = R.Log->CountFor(CrankFL);
 		R.Base->SetMotorCommand(CrankFL, 0.0f);
 		TestEqual(TEXT("off: a leg's command is still told at once (nothing was claimed)"), R.Log->CountFor(CrankFL), Count + 1);
@@ -2494,13 +2499,13 @@ bool FRammsLevelAssistHandBackAdopts::RunTest(const FString& Parameters)
 		{
 			Told.Add(Id, R.Effective(Id));
 		}
-		if (TestTrue(TEXT("unannounced: folded, standing by"), R.State() == EState::Yielded && R.CorrectionDeg().Size() <= 1.0e-6))
+		if (TestTrue(TEXT("unannounced: folded, standing by"), R.State() == EState::YIELDED && R.CorrectionDeg().Size() <= 1.0e-6))
 		{
 			// (Another object's hand-back is nobody's: only a drive mode that has the legs may give them back.)
 			R.Level->ResumeFrom(R.Other(), &Stance);
-			TestTrue(TEXT("unannounced: a stranger's hand-back changes nothing"), R.State() == EState::Yielded);
+			TestTrue(TEXT("unannounced: a stranger's hand-back changes nothing"), R.State() == EState::YIELDED);
 			R.Level->ResumeFrom(R.Curb, &Stance);
-			TestTrue(TEXT("unannounced: handed back, levelling again"), R.State() == EState::Active);
+			TestTrue(TEXT("unannounced: handed back, levelling again"), R.State() == EState::ACTIVE);
 			TestTrue(TEXT("unannounced: the plane is back in the offsets"), (R.CorrectionDeg() - Levelled).Size() <= 0.1 && BaselineSpreadCm(R) <= 0.1);
 			for (const FName& Id : Ids)
 			{
@@ -2539,7 +2544,7 @@ bool FRammsLevelAssistCurbHandsBack::RunTest(const FString& Parameters)
 	R.Frames(150);
 	const FVector2D		Levelled = R.CorrectionDeg();
 	const TArray<FName> Ids = FLevelRig::LegMotors();
-	if (!TestTrue(TEXT("levelled on the slope in that mode"), R.State() == EState::Active && (R.GroundDeg - Levelled).Size() <= 0.1))
+	if (!TestTrue(TEXT("levelled on the slope in that mode"), R.State() == EState::ACTIVE && (R.GroundDeg - Levelled).Size() <= 0.1))
 	{
 		return false;
 	}
@@ -2556,7 +2561,7 @@ bool FRammsLevelAssistCurbHandsBack::RunTest(const FString& Parameters)
 	{
 		Told.Add(Id, R.Effective(Id));
 	}
-	if (!TestTrue(TEXT("the curb mode has the legs: folded, standing by"), R.State() == EState::Yielded && CurbMode->IsDriveModeActive()))
+	if (!TestTrue(TEXT("the curb mode has the legs: folded, standing by"), R.State() == EState::YIELDED && CurbMode->IsDriveModeActive()))
 	{
 		return false;
 	}
@@ -2569,7 +2574,7 @@ bool FRammsLevelAssistCurbHandsBack::RunTest(const FString& Parameters)
 	}
 	R.Curb->TickComponent(1.0f / 30.0f, LEVELTICK_All, nullptr);
 	TestTrue(TEXT("the curb controller handed the robot back to the mode it came from"), !CurbMode->IsDriveModeActive() && HolonomicMode->IsDriveModeActive());
-	TestTrue(TEXT("... through the level assist: levelling again at once, on the plane it had"), R.State() == EState::Active && (R.CorrectionDeg() - Levelled).Size() <= 0.1);
+	TestTrue(TEXT("... through the level assist: levelling again at once, on the plane it had"), R.State() == EState::ACTIVE && (R.CorrectionDeg() - Levelled).Size() <= 0.1);
 	TestTrue(TEXT("... the baselines the stance's again"), BaselineSpreadCm(R) <= 0.1);
 	TestEqual(TEXT("... no leg motor told anything by it"), R.LegPushes(), Before);
 	for (const FName& Id : Ids)
@@ -2577,7 +2582,7 @@ bool FRammsLevelAssistCurbHandsBack::RunTest(const FString& Parameters)
 		TestTrue(*FString::Printf(TEXT("%s: told the same, to the bit"), *Id.ToString()), SameBits(R.Effective(Id), Told[Id]));
 	}
 	R.Frames(60);
-	TestTrue(TEXT("level in that mode afterwards"), R.State() == EState::Active && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.1);
+	TestTrue(TEXT("level in that mode afterwards"), R.State() == EState::ACTIVE && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.1);
 	return true;
 }
 
@@ -2826,7 +2831,7 @@ bool FRammsLevelAssistSeat::RunTest(const FString& Parameters)
 	const FVector2D Base = R.GroundDeg - R.CorrectionDeg();
 	AddInfo(FString::Printf(TEXT("4, 2 deg of ground, (3, -2) preferred: base (%.2f, %.2f), seat pitched %.2f deg by a trim of %.2f; level.tilt %.2f, level.rider_tilt %.2f, level.seat_trim %.2f; status '%s'"), Base.X, Base.Y,
 		SeatPitchDeg(R, true), SeatPitchDeg(R, true) - SeatPitchDeg(R, false), R.Control(RammsLevel::TiltControlId()), R.Control(RammsLevel::RiderTiltControlId()), R.Control(RammsLevel::SeatTrimControlId()), *R.Status()));
-	TestTrue(TEXT("levelling, with the seat's tilt among the motors it holds"), R.State() == EState::Active);
+	TestTrue(TEXT("levelling, with the seat's tilt among the motors it holds"), R.State() == EState::ACTIVE);
 	// The base: level fore and aft, the lateral preference held.
 	TestEqual(TEXT("the base's pitch is level: the preference is not the legs' to hold"), Base.X, 0.0, 0.2);
 	TestEqual(TEXT("the base's roll is the preferred one"), Base.Y, -2.0, 0.2);
@@ -2836,7 +2841,7 @@ bool FRammsLevelAssistSeat::RunTest(const FString& Parameters)
 	// What the rider is shown.
 	TestEqual(TEXT("level.seat_trim: what levelling adds to the seat"), static_cast<double>(R.Control(RammsLevel::SeatTrimControlId())), 3.0, 0.2);
 	TestEqual(TEXT("level.tilt: the base's"), static_cast<double>(R.Control(RammsLevel::TiltControlId())), 2.0, 0.2);
-	TestEqual(TEXT("level.rider_tilt: the rider's own"), static_cast<double>(R.Control(RammsLevel::RiderTiltControlId())), RammsLevel::Inclination(FVector2D(3.0, -2.0)), 0.25);
+	TestEqual(TEXT("level.rider_tilt: the rider's own"), static_cast<double>(R.Control(RammsLevel::RiderTiltControlId())), rammp::level::inclination(RammsLevel::ToLaw(FVector2D(3.0, -2.0))), 0.25);
 	TestEqual(TEXT("level.pref.pitch still reads what was asked"), static_cast<double>(R.Control(RammsLevel::PreferencePitchControlId())), 3.0, 1.0e-6);
 	TestTrue(TEXT("the wanted attitude a curb controller is given is the base's"), R.Level->GetTargetAttitudeDeg().Equals(FVector2D(0.0, -2.0), 0.01));
 
@@ -2846,7 +2851,7 @@ bool FRammsLevelAssistSeat::RunTest(const FString& Parameters)
 	TestTrue(TEXT("the rider's own seat tilt is theirs: the command as they set it"), SameBits(R.Baseline(SeatTilt), -0.1f));
 	TestEqual(TEXT("... and the preferred pitch on top of it"), SeatPitchDeg(R, true) - SeatPitchDeg(R, false), 3.0, 0.2);
 	TestEqual(TEXT("... level.rider_tilt with both"), static_cast<double>(R.Control(RammsLevel::RiderTiltControlId())),
-		RammsLevel::Inclination(FVector2D(SeatPitchDeg(R, true) + Base.X, -2.0)), 0.25);
+		rammp::level::inclination(RammsLevel::ToLaw(FVector2D(SeatPitchDeg(R, true) + Base.X, -2.0))), 0.25);
 
 	// A take-over of the legs: the seat is not taken with them. Its trim stays on it, to the bit, and is still shown.
 	const float ToldBefore = R.Effective(SeatTilt);
@@ -2855,13 +2860,13 @@ bool FRammsLevelAssistSeat::RunTest(const FString& Parameters)
 	TestEqual(TEXT("nothing is folded while levelling"), R.Level->GetFoldedSeatTrimDeg(), 0.0f);
 	R.Level->YieldTo(R.Curb);
 	TestTrue(TEXT("yielded: the seat's own command and its trim as they were, to the bit"),
-		R.State() == EState::Yielded && SameBits(R.Baseline(SeatTilt), -0.1f) && SameBits(R.Base->GetMotorCommandOffset(SeatTilt), OffsetBefore));
+		R.State() == EState::YIELDED && SameBits(R.Baseline(SeatTilt), -0.1f) && SameBits(R.Base->GetMotorCommandOffset(SeatTilt), OffsetBefore));
 	TestEqual(TEXT("... nothing of the trim in the seat's command"), R.Level->GetFoldedSeatTrimDeg(), 0.0f);
 	TestEqual(TEXT("... level.seat_trim still reads it"), static_cast<double>(R.Control(RammsLevel::SeatTrimControlId())), 3.0, 0.2);
 
 	// Refused before it began: exactly as it was.
 	R.Level->ResumeFrom(R.Curb, nullptr);
-	TestTrue(TEXT("refused: levelling again"), R.State() == EState::Active);
+	TestTrue(TEXT("refused: levelling again"), R.State() == EState::ACTIVE);
 	TestTrue(TEXT("... the seat's own command and its trim as they were, to the bit"), SameBits(R.Baseline(SeatTilt), -0.1f) && SameBits(R.Base->GetMotorCommandOffset(SeatTilt), OffsetBefore));
 	TestEqual(TEXT("... and the seat told nothing"), R.Log->CountFor(SeatTilt), Pushes);
 	R.Frames(10);
@@ -2873,7 +2878,7 @@ bool FRammsLevelAssistSeat::RunTest(const FString& Parameters)
 	const int32 PushesAgain = R.Log->CountFor(SeatTilt);
 	R.Level->YieldTo(R.Curb);
 	R.Level->YieldSeatTo(R.Curb);
-	TestTrue(TEXT("the seat taken: its trim is in its command, no offset left"), R.State() == EState::Yielded && SameBits(R.Baseline(SeatTilt), ToldAgain) && R.Base->GetMotorCommandOffset(SeatTilt) == 0.0f);
+	TestTrue(TEXT("the seat taken: its trim is in its command, no offset left"), R.State() == EState::YIELDED && SameBits(R.Baseline(SeatTilt), ToldAgain) && R.Base->GetMotorCommandOffset(SeatTilt) == 0.0f);
 	TestEqual(TEXT("... the seat told nothing"), R.Log->CountFor(SeatTilt), PushesAgain);
 	TestEqual(TEXT("... and the taker is told the trim folded into it"), static_cast<double>(R.Level->GetFoldedSeatTrimDeg()), 3.0, 0.2);
 	TestEqual(TEXT("... level.seat_trim reads none"), R.Control(RammsLevel::SeatTrimControlId()), 0.0f);
@@ -2881,7 +2886,7 @@ bool FRammsLevelAssistSeat::RunTest(const FString& Parameters)
 	// Called off with the seat never written after all (no stance to go to): levelling goes on, the trim taken back
 	// out of the seat's command and held once, nothing told.
 	R.Level->ResumeFrom(R.Curb, nullptr);
-	TestTrue(TEXT("called off: levelling again"), R.State() == EState::Active);
+	TestTrue(TEXT("called off: levelling again"), R.State() == EState::ACTIVE);
 	TestEqual(TEXT("... the seat's own command the rider's again"), static_cast<double>(R.Baseline(SeatTilt)), -0.1, 1.0e-6);
 	TestTrue(TEXT("... what it is told the same, to the bit"), SameBits(R.Effective(SeatTilt), ToldAgain));
 	TestEqual(TEXT("... nothing folded any more"), R.Level->GetFoldedSeatTrimDeg(), 0.0f);
@@ -2967,13 +2972,13 @@ bool FRammsLevelAssistSecondMode::RunTest(const FString& Parameters)
 	R.Level->EnabledModeIds = { FName(TEXT("differential")) };
 	R.Level->SetAssistEnabled(true);
 	R.Frames(60);
-	TestTrue(TEXT("not named for the mode that drives: waiting, nothing on the legs"), R.State() == EState::Suspended && R.CorrectionDeg().Size() <= 1.0e-6);
+	TestTrue(TEXT("not named for the mode that drives: waiting, nothing on the legs"), R.State() == EState::SUSPENDED && R.CorrectionDeg().Size() <= 1.0e-6);
 
 	// Named for it too: it levels, on all six legs as one plane, the seat's tilt among its motors.
 	R.Level->EnabledModeIds.Add(HolonomicId);
 	R.Frames(300);
 	const FVector2D Base = R.GroundDeg - R.CorrectionDeg();
-	TestTrue(*FString::Printf(TEXT("named for the mode that drives: level (%.2f, %.2f)"), Base.X, Base.Y), R.State() == EState::Active && Base.Size() <= 0.2);
+	TestTrue(*FString::Printf(TEXT("named for the mode that drives: level (%.2f, %.2f)"), Base.X, Base.Y), R.State() == EState::ACTIVE && Base.Size() <= 0.2);
 	// A cross slope and a grade together, on six legs that all stand: the centre pair takes the roll with the corners
 	// and none of the pitch (it is under the middle), so the six offsets are one plane.
 	const double CornerRollCm = 0.5 * ((R.LegDz(1) + R.LegDz(5)) - (R.LegDz(0) + R.LegDz(4))) / 2.0;
@@ -2999,8 +3004,8 @@ bool FRammsLevelControlsSeatStatus::RunTest(const FString& Parameters)
 	ERammsControlTextSeverity Severity = ERammsControlTextSeverity::Info;
 	FStatusFacts			  Facts;
 	Facts.bOn = true;
-	Facts.Status = EStatus::AtReach;
-	Facts.ReachLimit = EReachLimit::LiftedClearance;
+	Facts.Status = EStatus::AT_REACH;
+	Facts.ReachLimit = EReachLimit::LIFTED_CLEARANCE;
 	// The base 2 deg off, and no seat to speak of: the rider is 2 deg off.
 	Facts.OffReferenceDeg = 1.8;
 	TestEqual(TEXT("no seat: how far off the rider is"), StatusLine(Facts, Severity), FString(TEXT("At the end of levelling reach, 2 deg off: a raised wheel would come too near the ground")));
@@ -3300,7 +3305,7 @@ bool FRammsLevelAssistCrossingEnd::RunTest(const FString& Parameters)
 		{
 			FrameOnClock(R, Selector, Dt);
 			++SwitchFrames;
-			StartedEarly += Selector->IsSwitchingMode() && (R.State() == EState::Active || R.CorrectionDeg().Size() > 1.0e-6) ? 1 : 0;
+			StartedEarly += Selector->IsSwitchingMode() && (R.State() == EState::ACTIVE || R.CorrectionDeg().Size() > 1.0e-6) ? 1 : 0;
 		}
 		TestTrue(Say(*FString::Printf(TEXT("(the stance took %d frames to bring in)"), SwitchFrames)), SwitchFrames >= 20 && SwitchFrames < 600);
 		TestEqual(Say(TEXT("levelling does not start while the selector is changing the stance")), StartedEarly, 0);
@@ -3309,7 +3314,7 @@ bool FRammsLevelAssistCrossingEnd::RunTest(const FString& Parameters)
 			FrameOnClock(R, Selector, Dt);
 		}
 		const FVector2D Levelled = R.CorrectionDeg();
-		if (!TestTrue(Say(TEXT("levelled on the slope once it is done")), R.State() == EState::Active && (R.GroundDeg - Levelled).Size() <= 0.1))
+		if (!TestTrue(Say(TEXT("levelled on the slope once it is done")), R.State() == EState::ACTIVE && (R.GroundDeg - Levelled).Size() <= 0.1))
 		{
 			return false;
 		}
@@ -3330,7 +3335,7 @@ bool FRammsLevelAssistCrossingEnd::RunTest(const FString& Parameters)
 		{
 			FrameOnClock(R, Selector, Dt);
 		}
-		TestTrue(Say(TEXT("standing by, the base level in the crossing's pose")), R.State() == EState::Yielded && (R.GroundDeg - PoseDeg(R)).Size() <= 0.1);
+		TestTrue(Say(TEXT("standing by, the base level in the crossing's pose")), R.State() == EState::YIELDED && (R.GroundDeg - PoseDeg(R)).Size() <= 0.1);
 		TMap<FName, float> Told;
 		for (const FName& Id : Ids)
 		{
@@ -3342,7 +3347,7 @@ bool FRammsLevelAssistCrossingEnd::RunTest(const FString& Parameters)
 		FRammsCurbControllerTestAccess::Finish(*R.Curb, ERammsCurbPhase::Done, TEXT("crossed"));
 		TestTrue(Say(TEXT("the robot is handed back to the mode it came from, through the selector")),
 			!CurbMode->IsDriveModeActive() && HolonomicMode->IsDriveModeActive() && Selector->GetActiveModeId() == HolonomicId && Selector->IsSwitchingMode());
-		TestTrue(Say(TEXT("... and the legs to the level assist first: levelling at once")), R.State() == EState::Active && R.Level->IsLevelling());
+		TestTrue(Say(TEXT("... and the legs to the level assist first: levelling at once")), R.State() == EState::ACTIVE && R.Level->IsLevelling());
 		TestEqual(Say(TEXT("no leg motor was told anything by it")), R.LegPushes(), Before);
 		for (const FName& Id : Ids)
 		{
@@ -3485,17 +3490,17 @@ bool FRammsLevelAssistStanceTime::RunTest(const FString& Parameters)
 		switch (Case)
 		{
 			case ECase::Whole:
-				TestTrue(Say(TEXT("levelling again")), R.State() == EState::Active && R.Level->IsLevelling());
+				TestTrue(Say(TEXT("levelling again")), R.State() == EState::ACTIVE && R.Level->IsLevelling());
 				TestEqual(Say(TEXT("the ramp turns the base by nothing: no time asked")), Seconds, 0.0, 0.05);
 				break;
 			case ECase::Part:
-				TestTrue(Say(TEXT("levelling again")), R.State() == EState::Active && R.Level->IsLevelling());
+				TestTrue(Say(TEXT("levelling again")), R.State() == EState::ACTIVE && R.Level->IsLevelling());
 				TestEqual(Say(TEXT("the ramp turns the base by the 2 deg left in the commands: timed for that")), Seconds, TimeFor(2.0), 0.08);
 				break;
 			case ECase::None:
 			{
 				FVector2D Left;
-				TestTrue(Say(TEXT("levelling again, from nothing")), R.State() == EState::Active && R.Level->IsLevelling() && R.CorrectionDeg().Size() <= 1.0e-6);
+				TestTrue(Say(TEXT("levelling again, from nothing")), R.State() == EState::ACTIVE && R.Level->IsLevelling() && R.CorrectionDeg().Size() <= 1.0e-6);
 				TestFalse(Say(TEXT("... and it says no plane was taken back out")), R.Level->GetHandBackTurnDeg(Left));
 				for (const FName& Id : FLevelRig::LegMotors())
 				{
@@ -3517,7 +3522,7 @@ bool FRammsLevelAssistStanceTime::RunTest(const FString& Parameters)
 				break;
 			}
 			default:
-				TestTrue(Say(TEXT("still off")), R.State() == EState::Off && !R.Level->IsLevelling());
+				TestTrue(Say(TEXT("still off")), R.State() == EState::OFF && !R.Level->IsLevelling());
 				TestEqual(Say(TEXT("timed for the turn to the ground's attitude, as with no level assist")), Seconds, TimeFor(4.0), 1.0e-3);
 				break;
 		}
@@ -3575,7 +3580,7 @@ bool FRammsLevelAssistSeatKept::RunTest(const FString& Parameters)
 		{
 			FrameOnClock(R, Selector, Dt);
 		}
-		if (!TestTrue(*FString::Printf(TEXT("levelled, the seat pitched back by the preferred 3 deg (%.2f)"), SeatTrimDeg(R)), R.State() == EState::Active && FMath::IsNearlyEqual(SeatTrimDeg(R), 3.0, 0.2)))
+		if (!TestTrue(*FString::Printf(TEXT("levelled, the seat pitched back by the preferred 3 deg (%.2f)"), SeatTrimDeg(R)), R.State() == EState::ACTIVE && FMath::IsNearlyEqual(SeatTrimDeg(R), 3.0, 0.2)))
 		{
 			return false;
 		}
@@ -3592,7 +3597,7 @@ bool FRammsLevelAssistSeatKept::RunTest(const FString& Parameters)
 			FrameOnClock(R, Selector, Dt);
 			Moved += SameBits(R.Effective(SeatTilt), ToldSeat) ? 0 : 1;
 		}
-		TestTrue(TEXT("(the crossing has the legs)"), R.State() == EState::Yielded && CurbMode->IsDriveModeActive());
+		TestTrue(TEXT("(the crossing has the legs)"), R.State() == EState::YIELDED && CurbMode->IsDriveModeActive());
 		TestEqual(TEXT("while the crossing has the legs and not the seat: the seat's tilt is told the same, to the bit"), Moved, 0);
 		TestEqual(TEXT("... and told nothing"), R.Log->CountFor(SeatTilt), SeatPushes);
 		TestTrue(TEXT("... its own command the rider's, the trim on top of it still"), SameBits(R.Baseline(SeatTilt), -0.1f) && R.Level->GetFoldedSeatTrimDeg() == 0.0f);
@@ -3601,7 +3606,7 @@ bool FRammsLevelAssistSeatKept::RunTest(const FString& Parameters)
 		// The rider lets go before the crossing has run: handed back, the stance ramped in by the selector.
 		FRammsCurbControllerTestAccess::CancelByRider(*R.Curb);
 		TestTrue(TEXT("called off: handed back through the selector, levelling again at once"),
-			R.State() == EState::Active && HolonomicMode->IsDriveModeActive() && !CurbMode->IsDriveModeActive() && Selector->IsSwitchingMode());
+			R.State() == EState::ACTIVE && HolonomicMode->IsDriveModeActive() && !CurbMode->IsDriveModeActive() && Selector->IsSwitchingMode());
 		TestEqual(TEXT("the hand-back did not move the seat"), R.Effective(SeatTilt), ToldSeat, 1.0e-6f);
 		double LeastTrim = SeatTrimDeg(R), MostTrim = LeastTrim, BiggestStep = 0.0;
 		float  Last = R.Effective(SeatTilt);
@@ -3650,7 +3655,7 @@ bool FRammsLevelAssistSeatKept::RunTest(const FString& Parameters)
 			SeatControllerHolds();
 			R.Frame(Dt);
 		}
-		if (!TestTrue(*FString::Printf(TEXT("levelled, the seat pitched back by the preferred 3 deg (%.2f)"), SeatTrimDeg(R)), R.State() == EState::Active && FMath::IsNearlyEqual(SeatTrimDeg(R), 3.0, 0.2)))
+		if (!TestTrue(*FString::Printf(TEXT("levelled, the seat pitched back by the preferred 3 deg (%.2f)"), SeatTrimDeg(R)), R.State() == EState::ACTIVE && FMath::IsNearlyEqual(SeatTrimDeg(R), 3.0, 0.2)))
 		{
 			return false;
 		}
@@ -3661,14 +3666,14 @@ bool FRammsLevelAssistSeatKept::RunTest(const FString& Parameters)
 		SeatControllerHolds();
 		R.Level->TickComponent(Dt, LEVELTICK_All, nullptr);
 		R.Tick(Dt);
-		TestTrue(TEXT("unannounced: standing by, the legs' offsets folded"), R.State() == EState::Yielded && R.CorrectionDeg().Size() <= 1.0e-6);
+		TestTrue(TEXT("unannounced: standing by, the legs' offsets folded"), R.State() == EState::YIELDED && R.CorrectionDeg().Size() <= 1.0e-6);
 		TestEqual(TEXT("... the seat's tilt told what it was (the trim not dropped)"), R.Effective(SeatTilt), ToldSeat, 1.0e-4f);
 		TestTrue(TEXT("... the trim still on the seat, none of it in the seat's command"), R.Base->GetMotorCommandOffset(SeatTilt) != 0.0f && R.Level->GetFoldedSeatTrimDeg() == 0.0f);
 		// With nothing to cross it hands straight back; levelling goes on with the trim it finds on the seat.
 		R.Curb->RegisterComponent();
 		SeatControllerHolds();
 		R.Curb->TickComponent(Dt, LEVELTICK_All, nullptr);
-		TestTrue(TEXT("handed straight back: levelling again"), R.State() == EState::Active && HolonomicMode->IsDriveModeActive());
+		TestTrue(TEXT("handed straight back: levelling again"), R.State() == EState::ACTIVE && HolonomicMode->IsDriveModeActive());
 		double LeastTrim = SeatTrimDeg(R), MostTrim = LeastTrim;
 		for (int32 Index = 0; Index < 90; ++Index)
 		{
@@ -3686,10 +3691,10 @@ bool FRammsLevelAssistSeatKept::RunTest(const FString& Parameters)
 		CurbMode->SetDriveModeActive(true);
 		R.Level->TickComponent(Dt, LEVELTICK_All, nullptr);
 		R.Tick(Dt);
-		TestTrue(TEXT("(standing by again, the trim on the seat)"), R.State() == EState::Yielded && FMath::IsNearlyEqual(SeatTrimDeg(R), 3.0, 0.3));
+		TestTrue(TEXT("(standing by again, the trim on the seat)"), R.State() == EState::YIELDED && FMath::IsNearlyEqual(SeatTrimDeg(R), 3.0, 0.3));
 		R.Level->SetAssistEnabled(false);
 		R.Curb->TickComponent(Dt, LEVELTICK_All, nullptr);
-		TestTrue(TEXT("switched off and handed back: off, the trim still on the seat"), R.State() == EState::Off && HolonomicMode->IsDriveModeActive() && FMath::IsNearlyEqual(SeatTrimDeg(R), 3.0, 0.3));
+		TestTrue(TEXT("switched off and handed back: off, the trim still on the seat"), R.State() == EState::OFF && HolonomicMode->IsDriveModeActive() && FMath::IsNearlyEqual(SeatTrimDeg(R), 3.0, 0.3));
 		double FastestDegPerSec = 0.0, WasTrim = SeatTrimDeg(R);
 		int32  FramesToZero = 0;
 		for (int32 Index = 0; Index < 150; ++Index)
@@ -3702,7 +3707,7 @@ bool FRammsLevelAssistSeatKept::RunTest(const FString& Parameters)
 		}
 		AddInfo(FString::Printf(TEXT("switched off while standing by: the trim walked off the seat in %d frames, at %.2f deg/s at most"), FramesToZero, FastestDegPerSec));
 		TestTrue(TEXT("switched off: the trim goes at the tilt policy's rate"), FastestDegPerSec <= R.Level->Tuning.TiltRateDegPerSec * 1.05 && FramesToZero >= 25);
-		TestTrue(TEXT("... to nothing, and the level assist is then off"), R.Base->GetMotorCommandOffset(SeatTilt) == 0.0f && R.State() == EState::Off);
+		TestTrue(TEXT("... to nothing, and the level assist is then off"), R.Base->GetMotorCommandOffset(SeatTilt) == 0.0f && R.State() == EState::OFF);
 		const int32 Count = R.Log->CountFor(SeatTilt);
 		R.Base->SetMotorCommand(SeatTilt, -0.1f);
 		TestEqual(TEXT("... its motors let go (a command to the seat's tilt is told at once again)"), R.Log->CountFor(SeatTilt), Count + 1);
@@ -3740,7 +3745,7 @@ bool FRammsLevelAssistCrossingSeat::RunTest(const FString& Parameters)
 	R.Frames(300);
 	const double Own = SeatPitchDeg(R, false);
 	const double With = SeatPitchDeg(R, true);
-	if (!TestTrue(*FString::Printf(TEXT("levelled: the rider's own %.2f deg, %.2f with the preferred 3"), Own, With), R.State() == EState::Active && FMath::IsNearlyEqual(With - Own, 3.0, 0.2)))
+	if (!TestTrue(*FString::Printf(TEXT("levelled: the rider's own %.2f deg, %.2f with the preferred 3"), Own, With), R.State() == EState::ACTIVE && FMath::IsNearlyEqual(With - Own, 3.0, 0.2)))
 	{
 		return false;
 	}
@@ -3781,7 +3786,7 @@ bool FRammsLevelAssistCrossingSeat::RunTest(const FString& Parameters)
 	R.Level->ResumeFrom(R.Curb, nullptr);
 	R.Frames(300);
 	TestTrue(*FString::Printf(TEXT("handed back: levelling, the trim on again (%.2f) over the seat as the crossing left it"), SeatTrimDeg(R)),
-		R.State() == EState::Active && FMath::IsNearlyEqual(SeatTrimDeg(R), 3.0, 0.2) && SameBits(R.Baseline(SeatTilt), LeftAt));
+		R.State() == EState::ACTIVE && FMath::IsNearlyEqual(SeatTrimDeg(R), 3.0, 0.2) && SameBits(R.Baseline(SeatTilt), LeftAt));
 
 	// Tried again: the seat still stands as that crossing left it, so the setting kept is the rider's -- not the pitch
 	// read back, which has the crossing's making-up in it, nor that with the trim.
@@ -3831,7 +3836,7 @@ bool FRammsLevelAssistSeatDrivingMode::RunTest(const FString& Parameters)
 	R.Level->SetAssistEnabled(true);
 	R.Frames(200);
 	const FVector2D Levelled = R.CorrectionDeg();
-	if (!TestTrue(TEXT("levelled in the mode it is named for"), R.State() == EState::Active && (R.GroundDeg - Levelled).Size() <= 0.2))
+	if (!TestTrue(TEXT("levelled in the mode it is named for"), R.State() == EState::ACTIVE && (R.GroundDeg - Levelled).Size() <= 0.2))
 	{
 		return false;
 	}
@@ -3841,7 +3846,7 @@ bool FRammsLevelAssistSeatDrivingMode::RunTest(const FString& Parameters)
 	static_cast<IRammsControlContributor*>(SeatDriver)->GetClaimedMotorIds(Claimed);
 	TestTrue(TEXT("(that mode says it drives the seat's tilt, and no leg motor)"), Claimed.Contains(SeatTilt) && !Claimed.ContainsByPredicate([](const FName& Id) { return FLevelRig::LegMotors().Contains(Id); }));
 	R.Frame();
-	TestTrue(TEXT("a mode that drives the seat's tilt: the base is given back gently, the legs not folded for it"), R.State() == EState::Releasing);
+	TestTrue(TEXT("a mode that drives the seat's tilt: the base is given back gently, the legs not folded for it"), R.State() == EState::RELEASING);
 	TestTrue(TEXT("... the plane still in the offsets a frame on"), (R.CorrectionDeg() - Levelled).Size() <= 0.3);
 	return true;
 }
@@ -3857,23 +3862,22 @@ bool FRammsLevelAssistPreferencePastTheSeat::RunTest(const FString& Parameters)
 	using namespace RammsLevelAssistTests;
 	using RammsLevel::EState;
 	using RammsLevel::FPreferenceSplit;
-	using RammsLevel::SplitPreference;
 	// The split itself.
 	{
-		const FPreferenceSplit Fits = SplitPreference(FVector2D(3.0, -2.0), true, true, -40.0, 30.0, 8.0);
-		TestTrue(TEXT("a preference the seat has room for: the pitch in the seat, the roll in the base"), Fits.SeatDeg == 3.0 && Fits.BaseDeg.Equals(FVector2D(0.0, -2.0), 0.0));
-		const FPreferenceSplit Limit = SplitPreference(FVector2D(8.0, -2.0), true, true, -40.0, 30.0, 3.0);
-		TestTrue(TEXT("past the trim's limit: the limit in the seat, the rest in the base"), Limit.SeatDeg == 3.0 && Limit.BaseDeg.Equals(FVector2D(5.0, -2.0), 1.0e-12));
-		const FPreferenceSplit Room = SplitPreference(FVector2D(-6.0, 0.0), true, true, -1.5, 30.0, 8.0);
-		TestTrue(TEXT("past the seat's own room, nose down: what fits in the seat, the rest in the base"), Room.SeatDeg == -1.5 && Room.BaseDeg.Equals(FVector2D(-4.5, 0.0), 1.0e-12));
-		const FPreferenceSplit NoRoom = SplitPreference(FVector2D(4.0, 1.0), true, true, -10.0, 0.0, 8.0);
-		TestTrue(TEXT("a seat on its stop that way: all of it in the base"), NoRoom.SeatDeg == 0.0 && NoRoom.BaseDeg.Equals(FVector2D(4.0, 1.0), 0.0));
-		const FPreferenceSplit NoSeat = SplitPreference(FVector2D(4.0, 1.0), false, true, -40.0, 30.0, 8.0);
-		const FPreferenceSplit TrimOff = SplitPreference(FVector2D(4.0, 1.0), true, false, -40.0, 30.0, 8.0);
+		const FPreferenceSplit Fits = rammp::level::split_preference(RammsLevel::ToLaw(FVector2D(3.0, -2.0)), true, true, -40.0, 30.0, 8.0);
+		TestTrue(TEXT("a preference the seat has room for: the pitch in the seat, the roll in the base"), Fits.seat_deg == 3.0 && RammsLevel::FromLaw(Fits.base_deg).Equals(FVector2D(0.0, -2.0), 0.0));
+		const FPreferenceSplit Limit = rammp::level::split_preference(RammsLevel::ToLaw(FVector2D(8.0, -2.0)), true, true, -40.0, 30.0, 3.0);
+		TestTrue(TEXT("past the trim's limit: the limit in the seat, the rest in the base"), Limit.seat_deg == 3.0 && RammsLevel::FromLaw(Limit.base_deg).Equals(FVector2D(5.0, -2.0), 1.0e-12));
+		const FPreferenceSplit Room = rammp::level::split_preference(RammsLevel::ToLaw(FVector2D(-6.0, 0.0)), true, true, -1.5, 30.0, 8.0);
+		TestTrue(TEXT("past the seat's own room, nose down: what fits in the seat, the rest in the base"), Room.seat_deg == -1.5 && RammsLevel::FromLaw(Room.base_deg).Equals(FVector2D(-4.5, 0.0), 1.0e-12));
+		const FPreferenceSplit NoRoom = rammp::level::split_preference(RammsLevel::ToLaw(FVector2D(4.0, 1.0)), true, true, -10.0, 0.0, 8.0);
+		TestTrue(TEXT("a seat on its stop that way: all of it in the base"), NoRoom.seat_deg == 0.0 && RammsLevel::FromLaw(NoRoom.base_deg).Equals(FVector2D(4.0, 1.0), 0.0));
+		const FPreferenceSplit NoSeat = rammp::level::split_preference(RammsLevel::ToLaw(FVector2D(4.0, 1.0)), false, true, -40.0, 30.0, 8.0);
+		const FPreferenceSplit TrimOff = rammp::level::split_preference(RammsLevel::ToLaw(FVector2D(4.0, 1.0)), true, false, -40.0, 30.0, 8.0);
 		TestTrue(TEXT("no seat, or its trim switched off: all of it in the base"),
-			NoSeat.SeatDeg == 0.0 && NoSeat.BaseDeg.Equals(FVector2D(4.0, 1.0), 0.0) && TrimOff.SeatDeg == 0.0 && TrimOff.BaseDeg.Equals(FVector2D(4.0, 1.0), 0.0));
-		const FPreferenceSplit NotANumber = SplitPreference(FVector2D(4.0, 1.0), true, true, NAN, 30.0, 8.0);
-		TestTrue(TEXT("a room that is not a number is no seat: all of it in the base"), NotANumber.SeatDeg == 0.0 && NotANumber.BaseDeg.Equals(FVector2D(4.0, 1.0), 0.0));
+			NoSeat.seat_deg == 0.0 && RammsLevel::FromLaw(NoSeat.base_deg).Equals(FVector2D(4.0, 1.0), 0.0) && TrimOff.seat_deg == 0.0 && RammsLevel::FromLaw(TrimOff.base_deg).Equals(FVector2D(4.0, 1.0), 0.0));
+		const FPreferenceSplit NotANumber = rammp::level::split_preference(RammsLevel::ToLaw(FVector2D(4.0, 1.0)), true, true, NAN, 30.0, 8.0);
+		TestTrue(TEXT("a room that is not a number is no seat: all of it in the base"), NotANumber.seat_deg == 0.0 && RammsLevel::FromLaw(NotANumber.base_deg).Equals(FVector2D(4.0, 1.0), 0.0));
 	}
 	// On the robot: the rider gets the whole preference either way.
 	for (const bool bByTheLimit : { true, false })
@@ -3899,7 +3903,7 @@ bool FRammsLevelAssistPreferencePastTheSeat::RunTest(const FString& Parameters)
 		const FVector2D Base = R.GroundDeg - R.CorrectionDeg();
 		const double	Trim = SeatTrimDeg(R);
 		AddInfo(FString::Printf(TEXT("%s, 7 deg preferred: the seat holds %.2f deg, the base %.2f; the rider %.2f"), Name, Trim, Base.X, Base.X + Trim));
-		TestTrue(*FString::Printf(TEXT("%s: levelling"), Name), R.State() == EState::Active);
+		TestTrue(*FString::Printf(TEXT("%s: levelling"), Name), R.State() == EState::ACTIVE);
 		TestTrue(*FString::Printf(TEXT("%s: the seat holds what it has room for, and no more"), Name), Trim >= 2.0 && Trim <= 3.1);
 		TestEqual(FString::Printf(TEXT("%s: the rider is pitched back by the whole 7 deg they asked for"), Name), Base.X + Trim, 7.0, 0.3);
 		TestEqual(FString::Printf(TEXT("%s: the roll is level"), Name), Base.Y, 0.0, 0.2);
@@ -3953,7 +3957,7 @@ bool FRammsLevelAssistSpeedScaleLetGo::RunTest(const FString& Parameters)
 		DriveOn();
 	}
 	const float Held = Drive->GetDriveSpeedScale();
-	if (!TestTrue(*FString::Printf(TEXT("the ground turning faster than the legs follow, the drive held to a part of its speed (%.2f)"), Held), R.State() == EState::Active && Held < 0.95f))
+	if (!TestTrue(*FString::Printf(TEXT("the ground turning faster than the legs follow, the drive held to a part of its speed (%.2f)"), Held), R.State() == EState::ACTIVE && Held < 0.95f))
 	{
 		return false;
 	}
@@ -3967,12 +3971,12 @@ bool FRammsLevelAssistSpeedScaleLetGo::RunTest(const FString& Parameters)
 	float		 AtTheEnd = 1.0f;
 	for (int32 Index = 0; Index < 600 && Drive->GetDriveSpeedScale() < 1.0f; ++Index)
 	{
-		const bool bWasReleasing = R.State() == EState::Releasing || Index == 0;
+		const bool bWasReleasing = R.State() == EState::RELEASING || Index == 0;
 		DriveOn();
 		const float Now = Drive->GetDriveSpeedScale();
 		BiggestRise = FMath::Max(BiggestRise, static_cast<double>(Now - Was));
 		Differing += FMath::IsNearlyEqual(Now, R.Control(RammsLevel::SpeedScaleControlId()), 1.0e-6f) ? 0 : 1;
-		if (R.State() == EState::Releasing)
+		if (R.State() == EState::RELEASING)
 		{
 			++FramesReleasing;
 		}
@@ -3988,7 +3992,7 @@ bool FRammsLevelAssistSpeedScaleLetGo::RunTest(const FString& Parameters)
 	}
 	AddInfo(FString::Printf(TEXT("switched off at a scale of %.2f: the release took %d frames and ended with the scale at %.2f; the drive was let go over %d more; it rose %.4f a frame at most (the scale's own rise is %.4f)"), Held, FramesReleasing, AtTheEnd,
 		FramesAfter, BiggestRise, Rise));
-	TestTrue(TEXT("(the release ended with the scale still under 1)"), R.State() == EState::Off && FramesReleasing > 0 && AtTheEnd < 0.95f);
+	TestTrue(TEXT("(the release ended with the scale still under 1)"), R.State() == EState::OFF && FramesReleasing > 0 && AtTheEnd < 0.95f);
 	TestTrue(TEXT("the drive's scale never steps up: it rises at the scale's own rate, through the end of the release"), BiggestRise <= Rise);
 	TestEqual(TEXT("... and is what level.speed_scale shows on every frame until it is 1"), Differing, 0);
 	TestEqual(TEXT("... which it then is, the request withdrawn"), Drive->GetDriveSpeedScale(), 1.0f);
@@ -4001,7 +4005,7 @@ bool FRammsLevelAssistSpeedScaleLetGo::RunTest(const FString& Parameters)
 		DriveOn();
 	}
 	const float HeldAgain = Drive->GetDriveSpeedScale();
-	TestTrue(*FString::Printf(TEXT("levelling again, the drive held again (%.2f)"), HeldAgain), R.State() == EState::Active && HeldAgain < 0.95f);
+	TestTrue(*FString::Printf(TEXT("levelling again, the drive held again (%.2f)"), HeldAgain), R.State() == EState::ACTIVE && HeldAgain < 0.95f);
 	// (A take-over refused in the same call changes nothing: the drive keeps the scale it had.)
 	R.Level->YieldTo(R.Curb);
 	R.Level->ResumeFrom(R.Curb, nullptr);
@@ -4017,7 +4021,7 @@ bool FRammsLevelAssistSpeedScaleLetGo::RunTest(const FString& Parameters)
 	DriveOn();
 	const float First = Drive->GetDriveSpeedScale();
 	AddInfo(FString::Printf(TEXT("handed back two frames later: the first scale asked of the drive is %.3f"), First));
-	TestTrue(TEXT("handed back a moment later: the drive is slowed again from full speed, not stepped down to where it was"), R.State() == EState::Active && First > 0.5f * (1.0f + HeldAgain));
+	TestTrue(TEXT("handed back a moment later: the drive is slowed again from full speed, not stepped down to where it was"), R.State() == EState::ACTIVE && First > 0.5f * (1.0f + HeldAgain));
 	return true;
 }
 
@@ -4050,7 +4054,7 @@ bool FRammsLevelAssistTurnOnASlope::RunTest(const FString& Parameters)
 	R.PoseChassis(R.GroundDeg);
 	R.Level->SetAssistEnabled(true);
 	R.Frames(200, Dt);
-	if (!TestTrue(TEXT("levelled on the slope, facing up it"), R.State() == EState::Active && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.2 && Drive->GetDriveSpeedScale() == 1.0f))
+	if (!TestTrue(TEXT("levelled on the slope, facing up it"), R.State() == EState::ACTIVE && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.2 && Drive->GetDriveSpeedScale() == 1.0f))
 	{
 		return false;
 	}
@@ -4083,7 +4087,7 @@ bool FRammsLevelAssistTurnOnASlope::RunTest(const FString& Parameters)
 	}
 	AddInfo(FString::Printf(TEXT("turned on the spot on %.0f deg, 60 deg/s asked, for %.0f s: turned %.0f deg; the base at most %.2f deg off level; the drive's scale %.2f at least, %.2f on average (its floor is %.2f)"), SlopeDeg, Frames * Dt, Turned, MostOff,
 		LeastScale, ScaleSum / Frames, R.Level->Tuning.MinSpeedScale));
-	TestTrue(TEXT("still levelling"), R.State() == EState::Active);
+	TestTrue(TEXT("still levelling"), R.State() == EState::ACTIVE);
 	TestTrue(TEXT("the base stays level through the turn"), MostOff <= 1.0);
 	TestTrue(TEXT("the turn is not slowed for it: the legs can follow this"), ScaleSum / Frames >= 0.9 && LeastScale >= 0.75);
 	TestTrue(TEXT("(it turned most of the way round)"), Turned >= 200.0);
@@ -4116,8 +4120,8 @@ bool FRammsLevelLegPlantStanceHeights::RunTest(const FString& Parameters)
 	FRammsDriveStance Stance = RigStance();
 	Stance.LinkageHeightCm = static_cast<float>(StanceZ + 2.0);
 	RammsLevel::FLegValues Z;
-	TestTrue(TEXT("no selector on the robot: the stance as given"), Plant->StanceHeights(Stance, Z) && Z.Num() == 6);
-	if (Z.Num() == 6)
+	TestTrue(TEXT("no selector on the robot: the stance as given"), Plant->StanceHeights(Stance, Z) && rammp::count(Z) == 6);
+	if (rammp::count(Z) == 6)
 	{
 		TestEqual(TEXT("a corner leg: at its crank's stance angle"), Z[0], StanceZ, 0.01);
 		TestEqual(TEXT("the left centre leg: at the stance's linkage height"), Z[2], StanceZ + 2.0, 1.0e-4);
@@ -4126,8 +4130,8 @@ bool FRammsLevelLegPlantStanceHeights::RunTest(const FString& Parameters)
 	URammsDriveModeSelector* Selector = NewObject<URammsDriveModeSelector>(R.Actor, TEXT("Selector"));
 	FRig::BeginPlayOf(*Selector);
 	Selector->StanceExcludedLinkages = { R.Left->GetFName() };
-	TestTrue(TEXT("a selector that leaves the left linkage out of every stance"), Plant->StanceHeights(Stance, Z) && Z.Num() == 6);
-	if (Z.Num() == 6)
+	TestTrue(TEXT("a selector that leaves the left linkage out of every stance"), Plant->StanceHeights(Stance, Z) && rammp::count(Z) == 6);
+	if (rammp::count(Z) == 6)
 	{
 		TestEqual(TEXT("the left centre leg stays where it is commanded"), Z[2], StanceZ, 0.01);
 		TestEqual(TEXT("the right centre leg goes to the stance's linkage height"), Z[3], StanceZ + 2.0, 1.0e-4);
@@ -4203,7 +4207,7 @@ bool FRammsLevelAssistRunsOnThePosesTime::RunTest(const FString& Parameters)
 			{
 				Frame(false);
 			}
-			TestEqual(Name + TEXT(": a pose given again is not a reset"), static_cast<int32>(R.State()), static_cast<int32>(EState::Active));
+			TestEqual(Name + TEXT(": a pose given again is not a reset"), static_cast<int32>(R.State()), static_cast<int32>(EState::ACTIVE));
 			TestTrue(Name + TEXT(": ... and is no time passed: the walk waits for the next"), R.CorrectionDeg().Equals(Before, 1.0e-6));
 		}
 		for (int32 Index = 0; Index < 120; ++Index)
@@ -4288,7 +4292,7 @@ bool FRammsLevelAssistSeatHeldThroughAStanceRamp::RunTest(const FString& Paramet
 		{
 			Frame(TOptional<float>());
 		}
-		TestEqual(bOn ? TEXT("on: levelling") : TEXT("off: off"), static_cast<int32>(R.State()), static_cast<int32>(bOn ? EState::Active : EState::Off));
+		TestEqual(bOn ? TEXT("on: levelling") : TEXT("off: off"), static_cast<int32>(R.State()), static_cast<int32>(bOn ? EState::ACTIVE : EState::OFF));
 		TestEqual(bOn ? TEXT("on: the seat's tilt claimed") : TEXT("off: nothing claimed"), R.Level->IsLevelling(), bOn);
 		// A stance ramp takes the tilt's command towards the stance's over two seconds, then stops writing.
 		for (int32 Index = 0; Index < 90; ++Index)
@@ -4384,7 +4388,7 @@ bool FRammsLevelAssistAskedSpeed::RunTest(const FString& Parameters)
 	{
 		DriveOn();
 	}
-	TestTrue(TEXT("levelled, driven at the speed asked: nothing asked of the drive"), R.State() == EState::Active && Drive->GetDriveSpeedScale() >= 1.0f - 1.0e-6f);
+	TestTrue(TEXT("levelled, driven at the speed asked: nothing asked of the drive"), R.State() == EState::ACTIVE && Drive->GetDriveSpeedScale() >= 1.0f - 1.0e-6f);
 	Speed = 1.25 * Asked;
 	for (int32 Index = 0; Index < 3; ++Index)
 	{
@@ -4456,7 +4460,7 @@ bool FRammsLevelLegPlantJoggedLegsStillStand::RunTest(const FString& Parameters)
 		   {
 			   return false;
 		   }
-		   RammsLevel::SupportMask(Legs, TConstArrayView<bool>(), Tuning);
+		   rammp::level::support_mask(RammsLevel::ToLaw(Legs), {}, Tuning);
 		   return true;
 	};
 	RammsLevel::FPlantLegs Legs;
@@ -4464,8 +4468,8 @@ bool FRammsLevelLegPlantJoggedLegsStillStand::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
-	TestTrue(TEXT("in the stance: the centre and rear legs stand, the front pair does not"), !Legs[0].bSupport && !Legs[1].bSupport && Legs[2].bSupport && Legs[3].bSupport && Legs[4].bSupport && Legs[5].bSupport);
-	const FVector2D Before = RammsLevel::MeasuredCorrection(Legs);
+	TestTrue(TEXT("in the stance: the centre and rear legs stand, the front pair does not"), !Legs[0].support && !Legs[1].support && Legs[2].support && Legs[3].support && Legs[4].support && Legs[5].support);
+	const FVector2D Before = RammsLevel::FromLaw(rammp::level::measured_correction(RammsLevel::ToLaw(Legs)));
 
 	// The centre linkage jogged up 2 cm, and down 2 cm: either way the robot stands on the centre and the rear (the
 	// front pair, 5 cm up and twice as far forward, stays over the ground the others rest on).
@@ -4479,16 +4483,16 @@ bool FRammsLevelLegPlantJoggedLegsStillStand::RunTest(const FString& Parameters)
 			return false;
 		}
 		const FString Case = FString::Printf(TEXT("centre legs jogged %+.0f cm"), Jog);
-		TestEqual(*(Case + TEXT(": (their baselines moved)")), Legs[2].BaseZ, StanceZ + Jog, 0.05);
-		TestTrue(*(Case + TEXT(": the centre legs still stand")), Legs[2].bSupport && Legs[3].bSupport);
-		TestTrue(*(Case + TEXT(": ... and carry in full")), Legs[2].CarryShare >= 0.99 && Legs[3].CarryShare >= 0.99);
-		TestTrue(*(Case + TEXT(": the rear legs still stand and carry")), Legs[4].bSupport && Legs[5].bSupport && Legs[4].CarryShare >= 0.99 && Legs[5].CarryShare >= 0.99);
-		TestTrue(*(Case + TEXT(": the front pair is still carried")), !Legs[0].bSupport && !Legs[1].bSupport);
+		TestEqual(*(Case + TEXT(": (their baselines moved)")), Legs[2].base_z, StanceZ + Jog, 0.05);
+		TestTrue(*(Case + TEXT(": the centre legs still stand")), Legs[2].support && Legs[3].support);
+		TestTrue(*(Case + TEXT(": ... and carry in full")), Legs[2].carry_share >= 0.99 && Legs[3].carry_share >= 0.99);
+		TestTrue(*(Case + TEXT(": the rear legs still stand and carry")), Legs[4].support && Legs[5].support && Legs[4].carry_share >= 0.99 && Legs[5].carry_share >= 0.99);
+		TestTrue(*(Case + TEXT(": the front pair is still carried")), !Legs[0].support && !Legs[1].support);
 		// No offsets are on: the plane the legs have made of them is none, as it was.
-		const FVector2D Now = RammsLevel::MeasuredCorrection(Legs);
+		const FVector2D Now = RammsLevel::FromLaw(rammp::level::measured_correction(RammsLevel::ToLaw(Legs)));
 		TestTrue(*FString::Printf(TEXT("%s: the legs have made no correction (%.3f, %.3f deg)"), *Case, Now.X, Now.Y), (Now - Before).Size() <= 0.01);
 		// The ground it rests on leans with the jog: lower under the legs that were let down.
-		TestTrue(*(Case + TEXT(": the ground lies under the centre and rear wheels' bottoms")), FMath::IsNearlyEqual(Legs[2].StanceGroundZ, Legs[2].BaseZ - Legs[2].RadiusCm, 1.0e-6) && FMath::IsNearlyEqual(Legs[4].StanceGroundZ, Legs[4].BaseZ - Legs[4].RadiusCm, 1.0e-6));
+		TestTrue(*(Case + TEXT(": the ground lies under the centre and rear wheels' bottoms")), FMath::IsNearlyEqual(Legs[2].stance_ground_z, Legs[2].base_z - Legs[2].radius_cm, 1.0e-6) && FMath::IsNearlyEqual(Legs[4].stance_ground_z, Legs[4].base_z - Legs[4].radius_cm, 1.0e-6));
 	}
 	return true;
 }
@@ -4588,7 +4592,7 @@ bool FRammsLevelLegPlantStandsByWeightAsItStands::RunTest(const FString& Paramet
 		   {
 			   return false;
 		   }
-		   RammsLevel::SupportMask(Legs, TConstArrayView<bool>(), Tuning);
+		   rammp::level::support_mask(RammsLevel::ToLaw(Legs), {}, Tuning);
 		   return true;
 	};
 	// The seat where it rides: the robot stands on its centre and rear wheels, and the ground it rests on is the
@@ -4598,23 +4602,23 @@ bool FRammsLevelLegPlantStandsByWeightAsItStands::RunTest(const FString& Paramet
 	{
 		return false;
 	}
-	TestTrue(TEXT("seat aft: the centre and rear legs stand"), Legs[2].bSupport && Legs[3].bSupport && Legs[4].bSupport && Legs[5].bSupport);
-	TestTrue(TEXT("seat aft: ... and carry in full"), Legs[2].CarryShare >= 0.99 && Legs[3].CarryShare >= 0.99 && Legs[4].CarryShare >= 0.99 && Legs[5].CarryShare >= 0.99);
-	TestTrue(TEXT("seat aft: the carried front pair does not stand"), !Legs[0].bSupport && !Legs[1].bSupport);
-	TestTrue(*FString::Printf(TEXT("seat aft: the front wheels are read 5 cm clear of the ground (%.2f cm)"), Legs[0].BaselineClearanceCm), FMath::IsNearlyEqual(Legs[0].BaselineClearanceCm, Legs[0].BaseZ - StanceZ, 0.05));
+	TestTrue(TEXT("seat aft: the centre and rear legs stand"), Legs[2].support && Legs[3].support && Legs[4].support && Legs[5].support);
+	TestTrue(TEXT("seat aft: ... and carry in full"), Legs[2].carry_share >= 0.99 && Legs[3].carry_share >= 0.99 && Legs[4].carry_share >= 0.99 && Legs[5].carry_share >= 0.99);
+	TestTrue(TEXT("seat aft: the carried front pair does not stand"), !Legs[0].support && !Legs[1].support);
+	TestTrue(*FString::Printf(TEXT("seat aft: the front wheels are read 5 cm clear of the ground (%.2f cm)"), Legs[0].baseline_clearance_cm), FMath::IsNearlyEqual(Legs[0].baseline_clearance_cm, Legs[0].base_z - StanceZ, 0.05));
 	for (int32 Leg = 0; Leg < 6; ++Leg)
 	{
-		TestEqual(*FString::Printf(TEXT("seat aft: the ground under leg %d is the level plane under the standing wheels"), Leg), Legs[Leg].StanceGroundZ, StanceZ - Legs[2].RadiusCm, 1.0e-4);
+		TestEqual(*FString::Printf(TEXT("seat aft: the ground under leg %d is the level plane under the standing wheels"), Leg), Legs[Leg].stance_ground_z, StanceZ - Legs[2].radius_cm, 1.0e-4);
 	}
 	// A trim on the seat's tilt is ours, not the seat's own command: it does not move the weight the plant reckons with.
-	const double GroundBefore = Legs[4].StanceGroundZ;
+	const double GroundBefore = Legs[4].stance_ground_z;
 	double		 Own = 0.0, Low = 0.0, High = 0.0;
 	if (TestTrue(TEXT("the seat can take a trim"), Plant->SeatTrimRange(Own, Low, High)))
 	{
 		Plant->ApplySeatTrim(FMath::Min(3.0, High));
 		R.Tick();
 		TestTrue(TEXT("the legs measure with a trim on the seat"), Judge());
-		TestEqual(TEXT("a seat trim: the ground the stance rests on is where it was"), Legs[4].StanceGroundZ, GroundBefore, 1.0e-9);
+		TestEqual(TEXT("a seat trim: the ground the stance rests on is where it was"), Legs[4].stance_ground_z, GroundBefore, 1.0e-9);
 		Plant->ApplySeatTrim(0.0);
 		R.Tick();
 	}
@@ -4626,8 +4630,8 @@ bool FRammsLevelLegPlantStandsByWeightAsItStands::RunTest(const FString& Paramet
 	{
 		return false;
 	}
-	TestTrue(TEXT("seat at zero: the front and centre legs stand"), Legs[0].bSupport && Legs[1].bSupport && Legs[2].bSupport && Legs[3].bSupport);
-	TestTrue(TEXT("seat at zero: the rear legs are over the ground"), !Legs[4].bSupport && !Legs[5].bSupport);
+	TestTrue(TEXT("seat at zero: the front and centre legs stand"), Legs[0].support && Legs[1].support && Legs[2].support && Legs[3].support);
+	TestTrue(TEXT("seat at zero: the rear legs are over the ground"), !Legs[4].support && !Legs[5].support);
 	return true;
 }
 
@@ -4701,7 +4705,7 @@ bool FRammsLevelAssistJoggedLinkageCarriedStayCarried::RunTest(const FString& Pa
 	{
 		Frame();
 	}
-	TestTrue(TEXT("levelling on the flat"), R.State() == EState::Active);
+	TestTrue(TEXT("levelling on the flat"), R.State() == EState::ACTIVE);
 	const double FrontBefore = FMath::Min(R.LegZ(0, true), R.LegZ(1, true));
 
 	// The centre linkage jogged up 6 cm at 6 cm/s, held a second.
@@ -4719,7 +4723,7 @@ bool FRammsLevelAssistJoggedLinkageCarriedStayCarried::RunTest(const FString& Pa
 	}
 	AddInfo(FString::Printf(TEXT("centre linkage jogged +6 cm: the base %.2f deg off at most, the carried pair let down %.2f cm at most, the rear legs retracted %.2f cm, status '%s'"), WorstDeg, LetDownCm, 0.5 * (R.LegDz(4) + R.LegDz(5)), *R.Status()));
 	TestTrue(TEXT("(the centre legs' baselines went up 6 cm)"), FMath::IsNearlyEqual(R.LegZ(2, false), StanceZ + 6.0, 0.05));
-	TestTrue(TEXT("still levelling"), R.State() == EState::Active);
+	TestTrue(TEXT("still levelling"), R.State() == EState::ACTIVE);
 	TestTrue(*FString::Printf(TEXT("the plane takes the lean out on the legs it stands on: the rear legs retracted, the centre legs let down (%.2f and %.2f cm)"), 0.5 * (R.LegDz(4) + R.LegDz(5)), 0.5 * (R.LegDz(2) + R.LegDz(3))),
 		R.LegDz(4) > 2.0 && R.LegDz(5) > 2.0 && R.LegDz(2) < -2.0 && R.LegDz(3) < -2.0);
 	TestTrue(*FString::Printf(TEXT("the base stays level through the jog (%.2f deg)"), WorstDeg), WorstDeg <= 0.5);
@@ -4789,7 +4793,7 @@ bool FRammsLevelAssistJoggedLinkageCarriedStayCarried::RunTest(const FString& Pa
 		const double FrontAtOffCm = FMath::Max(R.LegDz(0), R.LegDz(1));
 		double		 LargestStepCm = 0.0, HighestFrontCm = 0.0;
 		int32		 FramesToOff = 0;
-		for (int32 Index = 0; Index < 600 && R.State() != EState::Off; ++Index)
+		for (int32 Index = 0; Index < 600 && R.State() != EState::OFF; ++Index)
 		{
 			Frame();
 			++FramesToOff;
@@ -4802,7 +4806,7 @@ bool FRammsLevelAssistJoggedLinkageCarriedStayCarried::RunTest(const FString& Pa
 			HighestFrontCm = FMath::Max(HighestFrontCm, FMath::Max(R.LegDz(0), R.LegDz(1)) - FrontAtOffCm);
 		}
 		AddInfo(FString::Printf(TEXT("switched off jogged: off after %.1f s, the largest step of a leg's command in a frame %.2f cm, the front pair at most %.2f cm over where it was held (%.2f cm over its own command)"), FramesToOff * Dt, LargestStepCm, HighestFrontCm, FrontAtOffCm));
-		TestTrue(TEXT("off in the end"), R.State() == EState::Off);
+		TestTrue(TEXT("off in the end"), R.State() == EState::OFF);
 		TestTrue(*FString::Printf(TEXT("no leg's command steps as the base is given back (%.2f cm in a frame at most)"), LargestStepCm), LargestStepCm <= 0.45);
 		TestTrue(*FString::Printf(TEXT("the front pair is not sent up from where it was held on the way (%.2f cm)"), HighestFrontCm), HighestFrontCm <= 0.1);
 		for (const FName& Id : FLevelRig::LegMotors())
@@ -4818,7 +4822,7 @@ bool FRammsLevelAssistJoggedLinkageCarriedStayCarried::RunTest(const FString& Pa
 	{
 		Frame();
 	}
-	TestTrue(*FString::Printf(TEXT("levelled again on the jogged linkage (%.2f deg)"), FMath::Abs(Pitch())), R.State() == EState::Active && FMath::Abs(Pitch()) <= 0.1);
+	TestTrue(*FString::Printf(TEXT("levelled again on the jogged linkage (%.2f deg)"), FMath::Abs(Pitch())), R.State() == EState::ACTIVE && FMath::Abs(Pitch()) <= 0.1);
 	WorstDeg = 0.0;
 	for (int32 Index = 0; Index < 90; ++Index)
 	{
@@ -4862,7 +4866,7 @@ bool FRammsStopLevelAssist::RunTest(const FString& Parameters)
 		}
 	};
 	Run(240);
-	if (!TestTrue(TEXT("levelled on the slope"), R.State() == EState::Active && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.1))
+	if (!TestTrue(TEXT("levelled on the slope"), R.State() == EState::ACTIVE && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.1))
 	{
 		return false;
 	}
@@ -4892,7 +4896,7 @@ bool FRammsStopLevelAssist::RunTest(const FString& Parameters)
 	TestTrue(TEXT("reset: still switched on"), R.Level->IsAssistEnabled());
 	Run(300);
 	TestTrue(*FString::Printf(TEXT("reset: level on the ground it then finds (%.3f deg off)"), (R.GroundDeg - R.CorrectionDeg()).Size()),
-		R.State() == EState::Active && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.1);
+		R.State() == EState::ACTIVE && (R.GroundDeg - R.CorrectionDeg()).Size() <= 0.1);
 	TestFalse(TEXT("reset: it no longer speaks of a stop"), R.Level->GetStatusLine(Severity).Contains(TEXT("stop")));
 
 	// A power loss: it says so; with the power back its switch is as authored (off) and nothing of the plane is on
@@ -4912,7 +4916,7 @@ bool FRammsStopLevelAssist::RunTest(const FString& Parameters)
 	}
 	Run(30);
 	TestFalse(TEXT("power back: the switch is as authored, off, though it was on when the power went"), R.Level->IsAssistEnabled());
-	TestTrue(TEXT("power back: not levelling"), R.State() != EState::Active && !R.Level->IsLevelling());
+	TestTrue(TEXT("power back: not levelling"), R.State() != EState::ACTIVE && !R.Level->IsLevelling());
 	return true;
 }
 

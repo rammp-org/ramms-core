@@ -3,7 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "Level/RammsLevelTypes.h"
+#include "Level/RammsLevelLaw.h"
 #include "RammsControlTypes.h"
 
 struct FRammsLevelTuning;
@@ -46,7 +46,7 @@ namespace RammsLevel
 	 *  held at (deg; positive nose up, positive with the +Y side up), over
 	 *  the level reference. The roll, and on a robot with no seat to hold it
 	 *  the pitch, is added to what level means for the base; the pitch is held
-	 *  in the seat where there is one (SplitPreference). */
+	 *  in the seat where there is one (split_preference). */
 	FName PreferencePitchControlId();
 	FName PreferenceRollControlId();
 	/** level.seat_trim: what levelling adds to the seat's own tilt (deg, nose
@@ -67,7 +67,7 @@ namespace RammsLevel
 	 * The law's tuning from the reflected one: every member by its own name,
 	 * and the level reference the reflected one's plus PreferenceDeg (clamped
 	 * by MaxPreferenceDeg): the part of the rider's preference that the BASE
-	 * holds (all of it on a robot with no seat; SplitPreference). A change of
+	 * holds (all of it on a robot with no seat; split_preference). A change of
 	 * it moves the rider as any change of the wanted attitude does: on the
 	 * tilt policy's rate and acceleration.
 	 */
@@ -81,7 +81,7 @@ namespace RammsLevel
 	/** What the status line is made from. */
 	struct FStatusFacts
 	{
-		EStatus Status = EStatus::Off;
+		EStatus Status = EStatus::OFF;
 		/** How far the base is off the level reference (deg). */
 		double OffReferenceDeg = 0.0;
 		/** With a seat that holds part of the rider's attitude: how far the
@@ -100,14 +100,14 @@ namespace RammsLevel
 		 *  (levelling begins once it has arrived). */
 		bool bStanceChanging = false;
 		/** At reach: what stops the correction. */
-		EReachLimit ReachLimit = EReachLimit::None;
+		EReachLimit ReachLimit = EReachLimit::NONE;
 		/** While levelling: a wheel the stance carries off the ground is on
 		 *  it (the correction is being given back to lift it clear). */
 		bool bWheelDown = false;
 	};
 
 	/** What stops the correction, in plain words, to follow "... reach: ";
-	 *  empty for None. */
+	 *  empty for NONE. */
 	const TCHAR* ReachLimitWords(EReachLimit Limit);
 
 	/** The status in plain words, and how much they need the rider. */

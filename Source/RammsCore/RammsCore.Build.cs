@@ -11,6 +11,12 @@ public class RammsCore : ModuleRules
         // Suppress compiler warning C4702 for unreachable code, might be needed for eigen
         PublicDefinitions.Add("EIGEN_IGNORE_UNREACHABLE_CODE_WARNING=1");
 
+		// espp's headers use M_PI, which Microsoft's <math.h> defines only when asked to.
+		if (Target.Platform == UnrealTargetPlatform.Win64)
+		{
+			PrivateDefinitions.Add("_USE_MATH_DEFINES=1");
+		}
+
 		PublicIncludePaths.AddRange(
 			new string[] {
 				// ... add public include paths required here ...
@@ -25,6 +31,10 @@ public class RammsCore : ModuleRules
 				// in the GPU sensor ray trace pipeline.
 				System.IO.Path.Combine(EngineDirectory, "Source", "Runtime", "Renderer", "Private"),
 				System.IO.Path.Combine(EngineDirectory, "Source", "Runtime", "Renderer", "Internal"),
+				// The self-levelling law (rammp-mobility) and the vectors it computes with (espp): copies, made by
+				// Scripts/sync_rammp_mobility.py. Its sources are built as this module's own.
+				System.IO.Path.Combine(ModuleDirectory, "Private", "ThirdParty", "rammp-mobility", "include"),
+				System.IO.Path.Combine(ModuleDirectory, "Private", "ThirdParty", "rammp-mobility", "espp"),
 			}
 			);
 			

@@ -14,7 +14,7 @@ class USceneComponent;
  * Where the level assist reads the chassis' attitude: one small interface, so
  * that the law does not care whether the reading is the simulation's own
  * (exact) or, later, an IMU's. Plain C++, not reflected, not exported. Signs
- * as RammsLevelTypes.h: degrees; X pitch, positive nose up; Y roll, positive
+ * as the law's: degrees; X pitch, positive nose up; Y roll, positive
  * with the robot's +Y side up.
  */
 namespace RammsLevel

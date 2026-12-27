@@ -28,9 +28,9 @@ enum class ERammsLevelAttitudeSource : uint8
  *
  * Declared whole from the start, so that the parts of the level assist that
  * come later (the drive-speed cap, the ride height, the seat trim) change no
- * reflected type. The law reads a plain copy of this
- * (RammsLevel::FTuning, Private/Level): the same names and defaults, kept in
- * step by a test.
+ * reflected type. The law reads its own plain copy of this
+ * (rammp::level::Tuning, of rammp-mobility): the same members and defaults,
+ * kept in step by a test.
  */
 USTRUCT(BlueprintType)
 struct RAMMSCORE_API FRammsLevelTuning

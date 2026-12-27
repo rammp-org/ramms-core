@@ -3,7 +3,6 @@
 #include "RammsLevelAssistComponent.h"
 
 #include "GameFramework/Actor.h"
-#include "Level/RammsLevelAllocate.h"
 #include "Level/RammsLevelAttitude.h"
 #include "Level/RammsLevelControls.h"
 #include "Level/RammsLevelLaw.h"
@@ -27,15 +26,15 @@ namespace
 	// What a robot may carry at speed, and the speed cap's first sign of a break: switches for measuring each
 	// against the law without it (RammsLevel::FCarryTuning, FSpeedCapTuning). Read every tick.
 	// (Each starts as RammsLevel::FCarryTuning has it: the defaults are kept there.)
-	TAutoConsoleVariable<int32> CVarLevelCrestRule(TEXT("Ramms.Level.CrestRule"), RammsLevel::FCarryTuning().bCrest ? 1 : 0,
+	TAutoConsoleVariable<int32> CVarLevelCrestRule(TEXT("Ramms.Level.CrestRule"), RammsLevel::FCarryTuning().crest ? 1 : 0,
 		TEXT("Level assist: 1 = carry no more correction than the legs can take back out while a grade break passes under them at the speed the robot has (a crest then costs no more than switched off; a slope taken fast is left partly in the base). 0 = level all of every slope at any speed (the default: the rule cannot tell a slope that ends in a crest from one that does not, and on slow legs it costs every fast slope more than it saves at a crest)."));
-	TAutoConsoleVariable<int32> CVarLevelThreePointRule(TEXT("Ramms.Level.ThreePointRule"), RammsLevel::FCarryTuning().bThreePoint ? 1 : 0,
+	TAutoConsoleVariable<int32> CVarLevelThreePointRule(TEXT("Ramms.Level.ThreePointRule"), RammsLevel::FCarryTuning().three_point ? 1 : 0,
 		TEXT("Level assist, on a robot whose roll correction stands it on three points: 1 = roll levelled standing and up to a walk, eased out as the speed rises past that, not brought back while the robot is being slowed, and a roll under the dead band not corrected. 0 = roll levelled at any speed."));
-	TAutoConsoleVariable<int32> CVarLevelThreePointHoldSpeed(TEXT("Ramms.Level.ThreePointHoldSpeed"), RammsLevel::FCarryTuning().bHoldSpeed ? 1 : 0,
+	TAutoConsoleVariable<int32> CVarLevelThreePointHoldSpeed(TEXT("Ramms.Level.ThreePointHoldSpeed"), RammsLevel::FCarryTuning().hold_speed ? 1 : 0,
 		TEXT("Level assist, with the three-point rule: 1 = the drive is held to the speed the roll still carried allows while that roll is eased out. 0 = the drive is not held."));
-	TAutoConsoleVariable<float> CVarLevelThreePointFullCmS(TEXT("Ramms.Level.ThreePointFullCmS"), static_cast<float>(RammsLevel::FCarryTuning().ThreePointFullCmS),
+	TAutoConsoleVariable<float> CVarLevelThreePointFullCmS(TEXT("Ramms.Level.ThreePointFullCmS"), static_cast<float>(RammsLevel::FCarryTuning().three_point_full_cm_s),
 		TEXT("Level assist, three-point rule: up to this speed (cm/s) all of the roll limit may be carried."));
-	TAutoConsoleVariable<float> CVarLevelThreePointNoneCmS(TEXT("Ramms.Level.ThreePointNoneCmS"), static_cast<float>(RammsLevel::FCarryTuning().ThreePointNoneCmS),
+	TAutoConsoleVariable<float> CVarLevelThreePointNoneCmS(TEXT("Ramms.Level.ThreePointNoneCmS"), static_cast<float>(RammsLevel::FCarryTuning().three_point_none_cm_s),
 		TEXT("Level assist, three-point rule: from this speed (cm/s) no roll is carried."));
 	TAutoConsoleVariable<int32> CVarLevelEarlyCap(TEXT("Ramms.Level.EarlyCap"), 1,
 		TEXT("Level assist: 1 = the speed cap slows at the first sign of a grade break (the ground's reading before the terrain estimate's filter), held through the break. 0 = only the filtered turn, as before."));
@@ -79,7 +78,7 @@ namespace RammsLevel
 
 		/** The law's state, the tuning it last ran with, and what it last
 		 *  answered. */
-		FState	 Law;
+		FLawState Law;
 		FTuning	 LawTuning;
 		FOutputs Last;
 		/** The legs and belly points of this tick; the legs as last measured
@@ -120,7 +119,7 @@ namespace RammsLevel
 		int32 TakerNested = 0;
 		/** The law as it stood before the last YieldTo, for a take-over
 		 *  refused before it began; and whether motors were folded for it. */
-		TOptional<FState>	PreYieldLaw;
+		TOptional<FLawState> PreYieldLaw;
 		TOptional<FOutputs> PreYieldLast;
 		bool				bFoldedMotors = false;
 		/** The chassis' attitude as that YieldTo read it (deg), where it could:
@@ -444,7 +443,7 @@ void URammsLevelAssistComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	{
 		R.LastSimTime = -1.0;
 	}
-	StepLaw(FMath::Clamp(Dt, 0.0, RammsLevel::MaxStepSeconds), false, false);
+	StepLaw(FMath::Clamp(Dt, 0.0, rammp::level::kMaxStepSeconds), false, false);
 	// A taker that was yielded to has had this tick to become the active mode.
 	if (R.Taker.IsValid())
 	{
@@ -452,7 +451,7 @@ void URammsLevelAssistComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	}
 }
 
-void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResume, const RammsLevel::FAdoption* Adoption, const UObject* HandingBack)
+void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResume, const rammp::level::Adoption* Adoption, const UObject* HandingBack)
 {
 	using namespace RammsLevel;
 	FAssistRuntime& R = *Runtime;
@@ -475,43 +474,43 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 	// A step in the middle of a frame (a yield, a hand-back) takes no time.
 	double	  Dt = ClockDt;
 	FAttitude Attitude;
-	In.bAttitudeValid = !R.bStopFreeze && R.Attitude && R.Attitude->Read(Attitude);
+	In.attitude_valid = !R.bStopFreeze && R.Attitude && R.Attitude->Read(Attitude);
 	R.TickSeconds += ClockDt;
-	if (In.bAttitudeValid)
+	if (In.attitude_valid)
 	{
-		In.AttitudeDeg = Attitude.Deg;
-		if (ClockDt > 0.0 || !R.Motion.HasReading())
+		In.attitude_deg = ToLaw(Attitude.Deg);
+		if (ClockDt > 0.0 || !R.Motion.has_reading())
 		{
 			const bool bStamped = Attitude.TimeSeconds >= 0.0;
 			if (bStamped != R.bMotionStamped)
 			{
 				// Another clock from here on: the last reading's time is not on it.
-				R.Motion.Reset();
+				R.Motion.reset();
 				R.bMotionStamped = bStamped;
 			}
-			const bool	 bHadReading = R.Motion.HasReading();
-			const double Since = R.Motion.Tick(Attitude.Position, Attitude.Heading, bStamped ? Attitude.TimeSeconds : R.TickSeconds);
+			const bool	 bHadReading = R.Motion.has_reading();
+			const double Since = R.Motion.tick(ToLaw(Attitude.Position), ToLaw(Attitude.Heading), bStamped ? Attitude.TimeSeconds : R.TickSeconds);
 			// Readings whose time ran backwards are of a simulation that was
 			// reset; a robot far from where it was, of one put elsewhere.
-			R.bColdReset |= R.Motion.RanBackwards() || R.Motion.MovedCm() > PoseJumpCm;
+			R.bColdReset |= R.Motion.ran_backwards() || R.Motion.moved_cm() > PoseJumpCm;
 			// (After a step that had no reading the law has already been
 			// stepped through the clock's time meanwhile: this one is too.)
 			if (bStamped && bHadReading && R.bReadLastStep && ClockDt > 0.0)
 			{
-				Dt = FMath::Clamp(Since, 0.0, MaxStepSeconds);
+				Dt = FMath::Clamp(Since, 0.0, rammp::level::kMaxStepSeconds);
 			}
 		}
 	}
 	if (ClockDt > 0.0)
 	{
-		R.bReadLastStep = In.bAttitudeValid;
+		R.bReadLastStep = In.attitude_valid;
 	}
-	In.SpeedCmS = R.Motion.GetSpeedCmS();
-	In.YawRateDegPerSec = R.Motion.GetYawRateDegPerSec();
+	In.speed_cm_s = R.Motion.get_speed_cm_s();
+	In.yaw_rate_deg_per_sec = R.Motion.get_yaw_rate_deg_per_sec();
 	// (Which way it is going over the ground: for what lies ahead of the legs it stands on.)
-	In.ForwardCmS = R.Motion.GetForwardCmS();
-	In.bForwardKnown = R.Motion.HasForward();
-	In.bColdReset = R.bColdReset;
+	In.forward_cm_s = R.Motion.get_forward_cm_s();
+	In.forward_known = R.Motion.has_forward();
+	In.cold_reset = R.bColdReset;
 	R.bColdReset = false;
 
 	// --- the legs ---
@@ -525,7 +524,7 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 		// A leg whose joints do not make a height: the law holds what it has,
 		// on the legs as they last read.
 		R.Legs = R.LastLegs;
-		In.bAttitudeValid = false;
+		In.attitude_valid = false;
 	}
 	// --- a taker that was yielded to ---
 	// It holds the legs from its YieldTo until it hands back, or until its
@@ -566,40 +565,42 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 	double SeatHighDeg = 0.0;
 	R.SeatOwnDeg = 0.0;
 	R.bSeat = R.Plant->HasSeat() && R.Plant->SeatTrimRange(R.SeatOwnDeg, SeatLowDeg, SeatHighDeg);
-	const FPreferenceSplit Preference = SplitPreference(GetPreferenceDeg(), R.bSeat, Tuning.bSeatCoversTransients, SeatLowDeg, SeatHighDeg, Tuning.SeatTrimMaxDeg);
-	R.SeatPreferenceDeg = Preference.SeatDeg;
-	R.LawTuning = MakeTuning(Tuning, Preference.BaseDeg);
-	In.bSeat = R.bSeat;
-	In.SeatPreferenceDeg = Preference.SeatDeg;
-	In.SeatTrimLowDeg = SeatLowDeg;
-	In.SeatTrimHighDeg = SeatHighDeg;
+	const FPreferenceSplit Preference = rammp::level::split_preference(ToLaw(GetPreferenceDeg()), R.bSeat, Tuning.bSeatCoversTransients, SeatLowDeg, SeatHighDeg, Tuning.SeatTrimMaxDeg);
+	R.SeatPreferenceDeg = Preference.seat_deg;
+	R.LawTuning = MakeTuning(Tuning, FromLaw(Preference.base_deg));
+	In.seat = R.bSeat;
+	In.seat_preference_deg = Preference.seat_deg;
+	In.seat_trim_low_deg = SeatLowDeg;
+	In.seat_trim_high_deg = SeatHighDeg;
 	// (What the seat carries as an offset now: a start goes on from it.)
 	R.SeatTrimOnDeg = R.bSeat ? R.Plant->SeatTrimOnDeg() : 0.0;
-	In.SeatTrimOnDeg = R.SeatTrimOnDeg;
+	In.seat_trim_on_deg = R.SeatTrimOnDeg;
 
 	R.Plant->ClearancePoints(R.LawTuning, R.Points);
-	In.Legs = R.Legs;
-	In.Points = R.Points;
+	In.legs = ToLaw(R.Legs);
+	In.points = ToLaw(R.Points);
 	// (Where the weight is, for a plant that judges who stands by it: the law
 	// then holds a carried leg clear of a stance ground that rises under it.)
-	In.bStanceCentre = bLegs && R.Plant->StanceCentre(In.StanceCentreXY);
+	FVector2D CentreXY = FVector2D::ZeroVector;
+	In.stance_centre = bLegs && R.Plant->StanceCentre(CentreXY);
+	In.stance_centre_xy = ToLaw(CentreXY);
 
 	// --- the rider's stick: off centre wakes a robot at rest ---
 	if (const URammsRobotControlSurfaceComponent* Surface = URammsRobotControlSurfaceComponent::FindGoverningSurface(this))
 	{
 		for (const FName& Id : { RammsControlIds::Drive::Forward(), RammsControlIds::Drive::Turn(), RammsControlIds::Drive::Strafe() })
 		{
-			In.bStick |= FMath::Abs(Surface->GetControlValue(Id)) > StickMovedFraction;
+			In.stick |= FMath::Abs(Surface->GetControlValue(Id)) > StickMovedFraction;
 		}
 	}
 
 	// --- the active drive mode's kind ---
-	In.Mode = EMode::Allowed;
+	In.mode = EMode::ALLOWED;
 	R.bModeNotLevelled = false;
 	TArray<UActorComponent*, TInlineAllocator<2>> Driving;
 	if (bTakerHolds)
 	{
-		In.Mode = EMode::Taken;
+		In.mode = EMode::TAKEN;
 	}
 	if (Owner)
 	{
@@ -608,8 +609,8 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 		// A drive mode switch under way is ramping the stance, or about to:
 		// no rest until it is done, no start, and the wanted attitude waits
 		// where it is (the law's rules).
-		In.bStanceChanging = Selector && Selector->IsSwitchingMode();
-		R.bStanceChanging = In.bStanceChanging;
+		In.stance_changing = Selector && Selector->IsSwitchingMode();
+		R.bStanceChanging = In.stance_changing;
 		// (The leg motors: a mode that drives the seat's tilt has not taken
 		// the legs.)
 		TArray<FName> Levelled;
@@ -658,12 +659,12 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 				Contributor->GetClaimedMotorIds(Claimed);
 				bTakesLegs = Claimed.ContainsByPredicate([&Levelled](const FName& Motor) { return Levelled.Contains(Motor); });
 			}
-			In.Mode = bTakesLegs ? EMode::Taken : (In.Mode == EMode::Taken ? EMode::Taken : EMode::Release);
+			In.mode = bTakesLegs ? EMode::TAKEN : (In.mode == EMode::TAKEN ? EMode::TAKEN : EMode::RELEASE);
 		}
-		if (!bAnyActive && !EnabledModeIds.IsEmpty() && In.Mode == EMode::Allowed)
+		if (!bAnyActive && !EnabledModeIds.IsEmpty() && In.mode == EMode::ALLOWED)
 		{
 			// No mode has the robot, and it levels only in named ones: wait.
-			In.Mode = EMode::Release;
+			In.mode = EMode::RELEASE;
 			R.bModeNotLevelled = true;
 		}
 	}
@@ -676,74 +677,74 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 		const float			   Asked = Mode ? Mode->GetAskedSpeedCmS() : -1.0f;
 		if (Asked >= 0.0f && FMath::IsFinite(Asked))
 		{
-			In.AskedSpeedCmS = FMath::Max(In.AskedSpeedCmS, static_cast<double>(Asked));
+			In.asked_speed_cm_s = FMath::Max(In.asked_speed_cm_s, static_cast<double>(Asked));
 		}
 	}
 
-	In.bEnable = R.bSwitch && R.CannotLevel.IsEmpty();
-	In.bYield = bYield;
-	In.bResume = bResume;
+	In.enable = R.bSwitch && R.CannotLevel.IsEmpty();
+	In.yield = bYield;
+	In.resume = bResume;
 	if (bResume && Adoption)
 	{
 		// The plane is out of the baselines already (AdoptPose), which the
 		// legs measured above show.
-		In.bResumeHasPlane = true;
-		In.ResumePlaneDeg = Adoption->PlaneDeg;
-		In.ResumeDz = Adoption->Dz;
+		In.resume_has_plane = true;
+		In.resume_plane_deg = Adoption->plane_deg;
+		In.resume_dz = Adoption->dz;
 	}
 
 	// (The switches: as they stand now.)
 	{
 		const FCarryTuning	  CarryDefaults;
 		const FSpeedCapTuning CapDefaults;
-		FCarryTuning&		  Carry = R.Law.Carry.Tuning;
-		Carry.bCrest = CVarLevelCrestRule.GetValueOnGameThread() != 0;
-		Carry.bThreePoint = CVarLevelThreePointRule.GetValueOnGameThread() != 0;
-		Carry.bHoldSpeed = CVarLevelThreePointHoldSpeed.GetValueOnGameThread() != 0;
-		Carry.ThreePointFullCmS = FMath::Max(0.0f, CVarLevelThreePointFullCmS.GetValueOnGameThread());
-		Carry.ThreePointNoneCmS = FMath::Max(static_cast<float>(Carry.ThreePointFullCmS), CVarLevelThreePointNoneCmS.GetValueOnGameThread());
-		R.Law.SpeedScale.Cap.EarlyHeldSpans = CVarLevelEarlyCap.GetValueOnGameThread() != 0 ? CapDefaults.EarlyHeldSpans : 0.0;
+		FCarryTuning&		  Carry = R.Law.carry.tuning;
+		Carry.crest = CVarLevelCrestRule.GetValueOnGameThread() != 0;
+		Carry.three_point = CVarLevelThreePointRule.GetValueOnGameThread() != 0;
+		Carry.hold_speed = CVarLevelThreePointHoldSpeed.GetValueOnGameThread() != 0;
+		Carry.three_point_full_cm_s = FMath::Max(0.0f, CVarLevelThreePointFullCmS.GetValueOnGameThread());
+		Carry.three_point_none_cm_s = FMath::Max(static_cast<float>(Carry.three_point_full_cm_s), CVarLevelThreePointNoneCmS.GetValueOnGameThread());
+		R.Law.speed_scale.cap.early_held_spans = CVarLevelEarlyCap.GetValueOnGameThread() != 0 ? CapDefaults.early_held_spans : 0.0;
 		const int32	  ClearBits = CVarLevelClear.GetValueOnGameThread();
-		FClearTuning& Clear = R.Law.Clear.Tuning;
-		Clear.bRealMoves = (ClearBits & 1) != 0;
-		Clear.bSag = (ClearBits & 2) != 0;
-		Clear.bAhead = (ClearBits & 4) != 0;
-		Clear.bBearing = (ClearBits & 8) != 0;
+		FClearTuning& Clear = R.Law.clear.tuning;
+		Clear.real_moves = (ClearBits & 1) != 0;
+		Clear.sag = (ClearBits & 2) != 0;
+		Clear.ahead = (ClearBits & 4) != 0;
+		Clear.bearing = (ClearBits & 8) != 0;
 	}
-	const FOutputs Out = FLaw::Step(In, Dt, R.LawTuning, R.Law);
+	const FOutputs Out = rammp::level::Law::step(In, Dt, R.LawTuning, R.Law);
 	if (Dt > 0.0 && CVarLevelTrace.GetValueOnGameThread() != 0)
 	{
 		// The legs as the law's allocation saw them (who stands, each one's clearance).
 		FPlantLegs Seen = R.Legs;
-		SupportMask(Seen, R.Law.Support, R.LawTuning);
+		rammp::level::support_mask(ToLaw(Seen), R.Law.support, R.LawTuning);
 		FString LegText;
 		for (int32 Index = 0; Index < Seen.Num(); ++Index)
 		{
 			const FLegReach& Leg = Seen[Index];
-			LegText += FString::Printf(TEXT(" [%d %s x%.1f b%.2f m%.2f lo%.2f hi%.2f cl%.2f g%.2f dz%.2f held%.2f n%.0f f%.2f]"), Index, Leg.bSupport ? TEXT("S") : TEXT("L"), Leg.XY.X, Leg.BaseZ, Leg.MeasuredZ,
-				Leg.MinZ - Leg.BaseZ, Leg.MaxZ - Leg.BaseZ, Leg.BaselineClearanceCm, Leg.StanceGroundZ, Out.Dz.IsValidIndex(Index) ? Out.Dz[Index] : 0.0,
-				R.Law.HeldCm.IsValidIndex(Index) ? R.Law.HeldCm[Index] : 0.0, Leg.LoadN, R.Law.Clear.GetFoundCm(Index));
+			LegText += FString::Printf(TEXT(" [%d %s x%.1f b%.2f m%.2f lo%.2f hi%.2f cl%.2f g%.2f dz%.2f held%.2f n%.0f f%.2f]"), Index, Leg.support ? TEXT("S") : TEXT("L"), Leg.xy.x(), Leg.base_z, Leg.measured_z,
+				Leg.min_z - Leg.base_z, Leg.max_z - Leg.base_z, Leg.baseline_clearance_cm, Leg.stance_ground_z, rammp::has(Out.dz, Index) ? Out.dz[Index] : 0.0,
+				rammp::has(R.Law.held_cm, Index) ? R.Law.held_cm[Index] : 0.0, Leg.load_n, R.Law.clear.get_found_cm(Index));
 		}
 		UE_LOG(LogRammsLevel, Log, TEXT("[LevelTrace] t=%.3f dt=%.4f st=%d status=%d v=%.1f fwd=%.1f ask=%.1f A=(%.2f,%.2f) G=(%.2f,%.2f) W=(%.2f,%.2f) C=(%.2f,%.2f) ride=%.2f frac=%.3f reach=%.2f lim=%d leg=%d seat=%.2f scale=%.2f rate=%.2f ahead=%.2f turn=%.4f bears=%d%s"),
-			R.LastSimTime, Dt, static_cast<int32>(Out.State), static_cast<int32>(Out.Status), In.SpeedCmS, In.ForwardCmS, In.AskedSpeedCmS, Out.AttitudeDeg.X, Out.AttitudeDeg.Y, Out.GroundDeg.X, Out.GroundDeg.Y,
-			Out.WantedDeg.X, Out.WantedDeg.Y, Out.AppliedDeg.X, Out.AppliedDeg.Y, Out.RideCm, Out.Fraction, Out.ReachLeft, static_cast<int32>(Out.ReachLimit), Out.LimitingLeg, Out.SeatTrimDeg,
-			Out.SpeedScale, Out.RateUse, Out.AheadDeg, R.Law.Clear.GetTurnDegPerCm(), Out.bCarriedBears ? 1 : 0, *LegText);
+			R.LastSimTime, Dt, static_cast<int32>(Out.state), static_cast<int32>(Out.status), In.speed_cm_s, In.forward_cm_s, In.asked_speed_cm_s, Out.attitude_deg.x(), Out.attitude_deg.y(), Out.ground_deg.x(), Out.ground_deg.y(),
+			Out.wanted_deg.x(), Out.wanted_deg.y(), Out.applied_deg.x(), Out.applied_deg.y(), Out.ride_cm, Out.fraction, Out.reach_left, static_cast<int32>(Out.reach_limit), Out.limiting_leg, Out.seat_trim_deg,
+			Out.speed_scale, Out.rate_use, Out.ahead_deg, R.Law.clear.get_turn_deg_per_cm(), Out.carried_bears ? 1 : 0, *LegText);
 	}
 
 	// --- the motors' part of what the law answered ---
-	if (Out.bClaim && !R.bClaimed && !ClaimMotors())
+	if (Out.claim && !R.bClaimed && !ClaimMotors())
 	{
 		// Something else holds the base's offset layer, or a leg motor is not
 		// one an offset can go on: levelling cannot run, and says so.
 		R.CannotLevel = TEXT("the leg motors' offsets cannot be taken (another controller holds them)");
 		R.bClaimRefused = true;
 		R.bSwitch = false;
-		R.Law.Reset();
+		R.Law.reset();
 		R.Last = FOutputs();
 		UE_LOG(LogRammsLevel, Warning, TEXT("[Level] '%s' cannot be levelled: %s"), *GetNameSafe(Owner), *R.CannotLevel);
 		return;
 	}
-	if (Out.Action == EAction::Fold && Out.bUnexpected && R.bClaimed)
+	if (Out.action == EAction::FOLD && Out.unexpected && R.bClaimed)
 	{
 		// The backstop: a mode that drives the legs became active with nobody
 		// calling YieldTo. Motor by motor, fold or zero.
@@ -752,14 +753,14 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 		UE_LOG(LogRammsLevel, Warning, TEXT("[Level] '%s': a drive mode took the legs without yielding; %d motor offsets folded into their commands, %d dropped"),
 			*GetNameSafe(Owner), Folded, Zeroed);
 	}
-	else if (Out.Action == EAction::Clear && R.bClaimed)
+	else if (Out.action == EAction::CLEAR && R.bClaimed)
 	{
 		// A reset (time ran backwards, the robot put elsewhere) throws all of
 		// it away at once, and so does the end of a release, which has walked
 		// the seat's trim out with the rest (what is left is under the law's
 		// own "done"). Any other clear gives up the legs' correction and
 		// leaves a trim still on the seat to be walked off it below.
-		if (In.bColdReset || FMath::Abs(R.Plant->SeatTrimOnDeg()) <= 2.0 * ReleaseDoneDeg)
+		if (In.cold_reset || FMath::Abs(R.Plant->SeatTrimOnDeg()) <= 2.0 * rammp::level::kReleaseDoneDeg)
 		{
 			R.Plant->ZeroOffsets();
 		}
@@ -768,17 +769,17 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 			R.Plant->ZeroLegOffsets();
 		}
 	}
-	else if (R.bClaimed && bLegs && Out.Dz.Num() == R.Legs.Num() && (Out.bWrite || (R.Law.Arbiter.HasOffsets() && R.Plant->OffsetsLost())))
+	else if (R.bClaimed && bLegs && rammp::count(Out.dz) == R.Legs.Num() && (Out.write || (R.Law.arbiter.has_offsets() && R.Plant->OffsetsLost())))
 	{
 		// Only when the law says so: every write is a command at the base's
 		// next tick, and a robot at rest is told nothing. Or when a leg has
 		// lost the offset the law believes is on it (its motors were let go,
 		// which clears it, and are commanded again): put back before the base
 		// tells the leg its new command, which would otherwise go out bare.
-		R.Plant->ApplyOffsets(Out.Dz);
+		R.Plant->ApplyOffsets(FromLaw(Out.dz));
 		if (R.bSeat)
 		{
-			R.Plant->ApplySeatTrim(Out.SeatTrimDeg);
+			R.Plant->ApplySeatTrim(Out.seat_trim_deg);
 		}
 	}
 	// --- a trim left on the seat while the law holds none ---
@@ -789,7 +790,7 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 	// does it go out here: at the tilt policy's rate, as every deliberate
 	// change of the rider's attitude, never in one write.
 	bool bSeatTrimLeft = false;
-	if (R.bClaimed && R.bSeat && !Out.bClaim)
+	if (R.bClaimed && R.bSeat && !Out.claim)
 	{
 		const double OnDeg = R.Plant->SeatTrimOnDeg();
 		if (OnDeg != 0.0)
@@ -803,7 +804,7 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 			bSeatTrimLeft = Dt <= 0.0 || LeftDeg != 0.0;
 		}
 	}
-	if (!Out.bClaim && R.bClaimed && !(bYield && R.bFoldedMotors) && !bSeatTrimLeft)
+	if (!Out.claim && R.bClaimed && !(bYield && R.bFoldedMotors) && !bSeatTrimLeft)
 	{
 		// (Not inside a YieldTo that folded: the taker may yet be refused,
 		// and putting the baselines back as they were needs the layer. The
@@ -821,7 +822,7 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 	// while the scale is still under 1: the drive would step up to full speed
 	// in one tick. The law goes on raising it at its own rate, and the request
 	// goes with it until it is back at 1.
-	const bool bSlows = (R.Law.Arbiter.HasOffsets() || Out.SpeedScale < 1.0) && In.Mode != EMode::Taken && !bYield;
+	const bool bSlows = (R.Law.arbiter.has_offsets() || Out.speed_scale < 1.0) && In.mode != EMode::TAKEN && !bYield;
 	for (const TWeakObjectPtr<UObject>& Was : R.SlowedModes)
 	{
 		IRammsDriveMode* Mode = Cast<IRammsDriveMode>(Was.Get());
@@ -837,7 +838,7 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 		{
 			if (IRammsDriveMode* Mode = Cast<IRammsDriveMode>(Component))
 			{
-				Mode->SetDriveSpeedScale(SpeedScaleRequester(), static_cast<float>(Out.SpeedScale), SpeedScaleHoldSeconds);
+				Mode->SetDriveSpeedScale(SpeedScaleRequester(), static_cast<float>(Out.speed_scale), SpeedScaleHoldSeconds);
 				R.SlowedModes.Add(Component);
 			}
 		}
@@ -853,7 +854,7 @@ double URammsLevelAssistComponent::SeatTrimShownDeg() const
 {
 	// The law's own while it levels; else whatever is on the seat still.
 	const RammsLevel::FAssistRuntime& R = *Runtime;
-	return R.Law.Arbiter.HasOffsets() ? R.Last.SeatTrimDeg : (R.bClaimed ? R.SeatTrimOnDeg : 0.0);
+	return R.Law.arbiter.has_offsets() ? R.Last.seat_trim_deg : (R.bClaimed ? R.SeatTrimOnDeg : 0.0);
 }
 
 bool URammsLevelAssistComponent::TakeBackSeatTrim()
@@ -862,7 +863,7 @@ bool URammsLevelAssistComponent::TakeBackSeatTrim()
 	// Only a level assist that is on, holds the offsets and stands by: one
 	// switched off meanwhile leaves the commands as the taker has them, the
 	// seat's with the legs'.
-	return R.Plant && R.bClaimed && R.bSwitch && R.CannotLevel.IsEmpty() && R.Law.Arbiter.GetState() == RammsLevel::EState::Yielded && R.Plant->UnfoldSeatTrim();
+	return R.Plant && R.bClaimed && R.bSwitch && R.CannotLevel.IsEmpty() && R.Law.arbiter.get_state() == RammsLevel::EState::YIELDED && R.Plant->UnfoldSeatTrim();
 }
 
 void URammsLevelAssistComponent::YieldTo(const UObject* Taker)
@@ -912,7 +913,7 @@ void URammsLevelAssistComponent::YieldSeatTo(const UObject* Taker)
 	RammsLevel::FAssistRuntime& R = *Runtime;
 	// Only while standing by with the offsets held: a trim the law is still
 	// working would be put straight back on top of what was folded.
-	if (!Taker || !R.Plant || !R.bClaimed || R.Law.Arbiter.HasOffsets())
+	if (!Taker || !R.Plant || !R.bClaimed || R.Law.arbiter.has_offsets())
 	{
 		return;
 	}
@@ -921,14 +922,14 @@ void URammsLevelAssistComponent::YieldSeatTo(const UObject* Taker)
 	R.bSeatYielded = true;
 }
 
-bool URammsLevelAssistComponent::AdoptPose(const FRammsDriveStance* NextStance, RammsLevel::FAdoption& OutAdoption)
+bool URammsLevelAssistComponent::AdoptPose(const FRammsDriveStance* NextStance, rammp::level::Adoption& OutAdoption)
 {
 	using namespace RammsLevel;
 	FAssistRuntime& R = *Runtime;
 	// Only a level assist that is on, holds the legs' offsets and stands by
 	// has a plane in the commands to take back. (Switched off meanwhile, the
 	// plane stays where the fold put it: the commands are the taker's.)
-	if (!R.Plant || !R.bClaimed || !R.bSwitch || !R.CannotLevel.IsEmpty() || R.Law.Arbiter.GetState() != EState::Yielded)
+	if (!R.Plant || !R.bClaimed || !R.bSwitch || !R.CannotLevel.IsEmpty() || R.Law.arbiter.get_state() != EState::YIELDED)
 	{
 		return false;
 	}
@@ -943,7 +944,7 @@ bool URammsLevelAssistComponent::AdoptPose(const FRammsDriveStance* NextStance, 
 	// Who stands in that stance is judged on the ground the robot would rest
 	// on THERE, not in the pose the taker left (a plant whose stances do not
 	// stand level in the chassis' own frame says where that is).
-	R.Plant->RestLegsAt(StanceZ, Legs);
+	R.Plant->RestLegsAt(FromLaw(StanceZ), Legs);
 	// (The tuning as the last tick made it: the preference where it was held.)
 	R.Plant->ClearancePoints(R.LawTuning, R.Points);
 	bool bAdopted = false;
@@ -951,29 +952,29 @@ bool URammsLevelAssistComponent::AdoptPose(const FRammsDriveStance* NextStance, 
 	{
 		FAdoption  Plan;
 		FLegValues Left;
-		if (!PlanAdoption(Legs, StanceZ, R.Points, R.LawTuning, Plan) || !R.Plant->RebaseLegs(Plan.BaseZ, Left))
+		if (!rammp::level::plan_adoption(ToLaw(Legs), StanceZ, ToLaw(R.Points), R.LawTuning, Plan) || !R.Plant->RebaseLegs(FromLaw(Plan.base_z), Left))
 		{
 			break;
 		}
 		// What the law goes on from is what the joints could be left with.
 		bAdopted = true;
 		OutAdoption = MoveTemp(Plan);
-		OutAdoption.Dz = MoveTemp(Left);
+		OutAdoption.dz = MoveTemp(Left);
 		// Once more from the legs as they now measure: a wheel's place fore
 		// and aft is taken at its baseline, which has just moved, and the
 		// law will allocate over the legs it is given next. The pose is the
 		// same: each baseline with what was left on it.
-		if (Round + 1 == AdoptRounds || !R.Plant->MeasureLegs(Legs) || Legs.Num() != OutAdoption.Dz.Num())
+		if (Round + 1 == AdoptRounds || !R.Plant->MeasureLegs(Legs) || Legs.Num() != rammp::count(OutAdoption.dz))
 		{
 			break;
 		}
 		for (int32 Index = 0; Index < Legs.Num(); ++Index)
 		{
-			Legs[Index].BaseZ += OutAdoption.Dz[Index];
+			Legs[Index].base_z += OutAdoption.dz[Index];
 		}
 		// (Measured again, the legs come with the ground their baselines rest
 		// on as they now are: who stands in the stance is still judged there.)
-		R.Plant->RestLegsAt(StanceZ, Legs);
+		R.Plant->RestLegsAt(FromLaw(StanceZ), Legs);
 	}
 	return bAdopted;
 }
@@ -992,7 +993,7 @@ void URammsLevelAssistComponent::ResumeFrom(const UObject* Taker, const FRammsDr
 		// backstop) may still hand them back to a stance; anything else is
 		// nobody's hand-back.
 		const IRammsDriveMode* Mode = Cast<IRammsDriveMode>(const_cast<UObject*>(Taker));
-		if (R.Taker.IsValid() || !NextStance || !Mode || !Mode->IsDriveModeActive() || R.Law.Arbiter.GetState() != RammsLevel::EState::Yielded)
+		if (R.Taker.IsValid() || !NextStance || !Mode || !Mode->IsDriveModeActive() || R.Law.arbiter.get_state() != RammsLevel::EState::YIELDED)
 		{
 			return;
 		}
@@ -1022,7 +1023,7 @@ void URammsLevelAssistComponent::ResumeFrom(const UObject* Taker, const FRammsDr
 		// hand-back's: the wanted attitude starts from the one the base has and
 		// walks to level at the rider's pace, and the offsets go on from what
 		// the legs carry (a ride height among them), nothing stepping.
-		const RammsLevel::FState& Was = *R.PreYieldLaw;
+		const RammsLevel::FLawState& Was = *R.PreYieldLaw;
 		RammsLevel::FAttitude	  Now;
 		// (Or has simply had the legs a while: a crossing that ran, wherever it
 		// ended, ends in another moment than it began in, and the law as it
@@ -1033,13 +1034,13 @@ void URammsLevelAssistComponent::ResumeFrom(const UObject* Taker, const FRammsDr
 		// degree in where the far side happened to leave the base; no crossing
 		// of one kind of robot ever met it.)
 		const bool bRan = R.bTakerSeenActive || R.TakerTicks > 1;
-		const bool bTurned = R.bFoldedMotors && Was.Arbiter.HasOffsets()
-			&& (bRan || (R.PreYieldAttitudeDeg.IsSet() && R.Attitude && R.Attitude->Read(Now) && RammsLevel::Inclination(Now.Deg - *R.PreYieldAttitudeDeg) > R.LawTuning.SettleErrorDeg));
+		const bool bTurned = R.bFoldedMotors && Was.arbiter.has_offsets()
+			&& (bRan || (R.PreYieldAttitudeDeg.IsSet() && R.Attitude && R.Attitude->Read(Now) && rammp::level::inclination(RammsLevel::ToLaw(Now.Deg - *R.PreYieldAttitudeDeg)) > R.LawTuning.settle_error_deg));
 		if (bTurned)
 		{
 			RammsLevel::FAdoption Kept;
-			Kept.PlaneDeg = Kept.FittedDeg = Was.CorrectionDeg;
-			Kept.Dz = Was.TrueOffsets();
+			Kept.plane_deg = Kept.fitted_deg = Was.correction_deg;
+			Kept.dz = Was.true_offsets();
 			R.PreYieldLaw.Reset();
 			R.PreYieldLast.Reset();
 			R.HandBackLeftDeg.Reset();
@@ -1079,7 +1080,7 @@ void URammsLevelAssistComponent::ResumeFrom(const UObject* Taker, const FRammsDr
 	R.HandBackLeftDeg.Reset();
 	if (bAdopted && NextStance)
 	{
-		R.HandBackLeftDeg = Adoption.FittedDeg - Adoption.PlaneDeg;
+		R.HandBackLeftDeg = RammsLevel::FromLaw(Adoption.fitted_deg - Adoption.plane_deg);
 	}
 	StepLaw(0.0, false, true, bAdopted ? &Adoption : nullptr, Taker);
 }
@@ -1087,7 +1088,7 @@ void URammsLevelAssistComponent::ResumeFrom(const UObject* Taker, const FRammsDr
 bool URammsLevelAssistComponent::GetHandBackTurnDeg(FVector2D& OutLeftDeg) const
 {
 	const RammsLevel::FAssistRuntime& R = *Runtime;
-	if (!R.HandBackLeftDeg.IsSet() || !R.Law.Arbiter.HasOffsets())
+	if (!R.HandBackLeftDeg.IsSet() || !R.Law.arbiter.has_offsets())
 	{
 		return false;
 	}
@@ -1097,12 +1098,12 @@ bool URammsLevelAssistComponent::GetHandBackTurnDeg(FVector2D& OutLeftDeg) const
 
 bool URammsLevelAssistComponent::IsLevelling() const
 {
-	return Runtime->Law.Arbiter.HasOffsets();
+	return Runtime->Law.arbiter.has_offsets();
 }
 
 FVector2D URammsLevelAssistComponent::GetTargetAttitudeDeg() const
 {
-	return Runtime->Last.WantedDeg;
+	return RammsLevel::FromLaw(Runtime->Last.wanted_deg);
 }
 
 float URammsLevelAssistComponent::GetFoldedSeatTrimDeg() const
@@ -1156,20 +1157,20 @@ FString URammsLevelAssistComponent::GetStatusLine(ERammsControlTextSeverity& Out
 		return StopBase->IsPowerLost() ? FString(TEXT("Off: no power")) : FString(TEXT("Holding: emergency stop"));
 	}
 	RammsLevel::FStatusFacts		  Facts;
-	Facts.Status = R.Last.Status;
-	Facts.OffReferenceDeg = RammsLevel::Inclination(R.Last.AttitudeDeg - R.LawTuning.LevelReferenceDeg);
+	Facts.Status = R.Last.status;
+	Facts.OffReferenceDeg = rammp::level::inclination(R.Last.attitude_deg - R.LawTuning.level_reference_deg);
 	if (R.bSeat && Tuning.bSeatCoversTransients)
 	{
 		// The rider against what they asked for: the base against its
 		// reference, with the seat's trim against the pitch it is to hold.
-		Facts.RiderOffDeg = RammsLevel::Inclination(R.Last.AttitudeDeg - R.LawTuning.LevelReferenceDeg + FVector2D(R.Last.SeatTrimDeg - R.SeatPreferenceDeg, 0.0));
+		Facts.RiderOffDeg = rammp::level::inclination(R.Last.attitude_deg - R.LawTuning.level_reference_deg + rammp::Vec2(R.Last.seat_trim_deg - R.SeatPreferenceDeg, 0.0));
 	}
 	Facts.CannotLevel = R.CannotLevel;
 	Facts.bOn = R.bSwitch;
 	Facts.bModeNotLevelled = R.bModeNotLevelled;
 	Facts.bStanceChanging = R.bStanceChanging;
-	Facts.ReachLimit = R.Last.ReachLimit;
-	Facts.bWheelDown = R.Last.bCarriedBears;
+	Facts.ReachLimit = R.Last.reach_limit;
+	Facts.bWheelDown = R.Last.carried_bears;
 	return RammsLevel::StatusLine(Facts, OutSeverity);
 }
 
@@ -1237,22 +1238,22 @@ bool URammsLevelAssistComponent::ReadControl(FName Id, float& OutValue) const
 	}
 	if (Id == RammsLevel::StateControlId())
 	{
-		OutValue = static_cast<float>(R.Last.State);
+		OutValue = static_cast<float>(R.Last.state);
 		return true;
 	}
 	if (Id == RammsLevel::TiltControlId())
 	{
-		OutValue = static_cast<float>(R.Last.TiltDeg);
+		OutValue = static_cast<float>(R.Last.tilt_deg);
 		return true;
 	}
 	if (Id == RammsLevel::ReachControlId())
 	{
-		OutValue = static_cast<float>(R.Last.ReachLeft);
+		OutValue = static_cast<float>(R.Last.reach_left);
 		return true;
 	}
 	if (Id == RammsLevel::SpeedScaleControlId())
 	{
-		OutValue = static_cast<float>(R.Last.SpeedScale);
+		OutValue = static_cast<float>(R.Last.speed_scale);
 		return true;
 	}
 	if (Id == RammsLevel::SeatTrimControlId())
@@ -1264,7 +1265,7 @@ bool URammsLevelAssistComponent::ReadControl(FName Id, float& OutValue) const
 	{
 		// The base's attitude with what the seat pitches the rider by on it:
 		// its own setting and the trim.
-		OutValue = static_cast<float>(RammsLevel::Inclination(R.Last.AttitudeDeg + FVector2D(R.SeatOwnDeg + SeatTrimShownDeg(), 0.0)));
+		OutValue = static_cast<float>(rammp::level::inclination(R.Last.attitude_deg + rammp::Vec2(R.SeatOwnDeg + SeatTrimShownDeg(), 0.0)));
 		return true;
 	}
 	if (Id == RammsLevel::PreferencePitchControlId())
@@ -1323,7 +1324,7 @@ void URammsLevelAssistComponent::OnRobotStopped(ERammsStopCause Cause)
 	}
 	// No power: the base has dropped the offset layer and every command with it. The legs stand where their
 	// brakes hold them; nothing of the law, a taker, or what was folded for one outlives it.
-	R.Law.Reset();
+	R.Law.reset();
 	R.Last = RammsLevel::FOutputs();
 	if (R.bClaimed)
 	{
@@ -1342,7 +1343,7 @@ void URammsLevelAssistComponent::OnRobotStopped(ERammsStopCause Cause)
 	R.bSeatYielded = false;
 	R.HandBackLeftDeg.Reset();
 	R.Plant->ForgetFold();
-	R.Motion.Reset();
+	R.Motion.reset();
 	R.bColdReset = true;
 	R.LastSimTime = -1.0;
 }
