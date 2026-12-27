@@ -1,5 +1,5 @@
 // Tests for the level assist on a robot of the Gen1 kind: where the flat ground a stance rests on lies
-// (RammsLevel::StanceGround, which SupportMask judges who stands by on a robot whose stances do not stand level in
+// (rammp::level::stance_ground, which support_mask judges who stands by on a robot whose stances do not stand level in
 // its own frame), the chassis body's attitude (RammsLevel::FBodyAttitudeSource), the plant
 // (RammsLevel::MakeGen1Plant: four legs on lift motors with height tables, the wheels' places read from the bodies,
 // height offsets back onto the lifts, fold, unfold and rebase), and the component itself
@@ -21,12 +21,10 @@
 #include "Components/BoxComponent.h"
 #include "Components/SceneComponent.h"
 #include "Curb/RammsRammpGen1CurbView.h"
-#include "Level/RammsLevelAllocate.h"
 #include "Level/RammsLevelAttitude.h"
 #include "Level/RammsLevelControls.h"
 #include "Level/RammsLevelLaw.h"
 #include "Level/RammsLevelPlant.h"
-#include "Level/RammsLevelTypes.h"
 #include "RammpGen1ControllerComponent.h"
 #include "RammsDifferentialDriveController.h"
 #include "RammsLevelAssistComponent.h"
@@ -422,18 +420,18 @@ namespace RammsLevelGen1Tests
 		}
 	};
 
-	/** Four made-up legs of that shape for StanceGround, their wheels' bottoms at the heights given (cm). */
+	/** Four made-up legs of that shape for stance_ground, their wheels' bottoms at the heights given (cm). */
 	TArray<FLegReach, TInlineAllocator<4>> ShapeLegs(double DriveLeftBottom, double DriveRightBottom, double RearBottom, double FrontBottom)
 	{
 		TArray<FLegReach, TInlineAllocator<4>> Legs;
 		auto								   Add = [&Legs](double X, double Y, double Radius, double Bottom, bool bRoll) {
 			  FLegReach& Leg = Legs.AddDefaulted_GetRef();
-			  Leg.XY = FVector2D(X, Y);
-			  Leg.RadiusCm = Radius;
-			  Leg.BaseZ = Leg.MeasuredZ = Bottom + Radius;
-			  Leg.MinZ = Leg.BaseZ - 20.0;
-			  Leg.MaxZ = Leg.BaseZ + 20.0;
-			  Leg.bRoll = bRoll;
+			  Leg.xy = rammp::Vec2(X, Y);
+			  Leg.radius_cm = Radius;
+			  Leg.base_z = Leg.measured_z = Bottom + Radius;
+			  Leg.min_z = Leg.base_z - 20.0;
+			  Leg.max_z = Leg.base_z + 20.0;
+			  Leg.roll = bRoll;
 		};
 		Add(DriveX, -DriveHalf, DriveRadius, DriveLeftBottom, true);
 		Add(DriveX, DriveHalf, DriveRadius, DriveRightBottom, true);
@@ -465,69 +463,69 @@ bool FRammsLevelStanceGround::RunTest(const FString& Parameters)
 	{
 		TArray<FLegReach, TInlineAllocator<4>> Legs = ShapeLegs(-4.5, -4.5, -2.0, 4.0);
 		// By the lowest bottom alone only the drive wheels stand: the rear pair is 2.5 cm "up".
-		SupportMask(Legs, TConstArrayView<bool>(), Tuning);
-		TestFalse(TEXT("judged from the lowest wheel, the rear pair that carries reads as lifted"), Legs[Rear].bSupport);
-		TestTrue(TEXT("the ground it rests on is found"), StanceGround(Legs, MakeArrayView(ShapeHalfTracks), Aft));
-		SupportMask(Legs, TConstArrayView<bool>(), Tuning);
-		TestTrue(TEXT("on the ground it rests on: both drive wheels and the rear pair stand"), Legs[DriveLeft].bSupport && Legs[DriveRight].bSupport && Legs[Rear].bSupport);
-		TestEqual(TEXT("... each carrying whole"), Legs[Rear].CarryShare, 1.0, 1.0e-9);
-		TestFalse(TEXT("... the front pair does not"), Legs[Front].bSupport);
+		rammp::level::support_mask(RammsLevel::ToLaw(Legs), {}, Tuning);
+		TestFalse(TEXT("judged from the lowest wheel, the rear pair that carries reads as lifted"), Legs[Rear].support);
+		TestTrue(TEXT("the ground it rests on is found"), rammp::level::stance_ground(RammsLevel::ToLaw(Legs), ShapeHalfTracks, RammsLevel::ToLaw(Aft)));
+		rammp::level::support_mask(RammsLevel::ToLaw(Legs), {}, Tuning);
+		TestTrue(TEXT("on the ground it rests on: both drive wheels and the rear pair stand"), Legs[DriveLeft].support && Legs[DriveRight].support && Legs[Rear].support);
+		TestEqual(TEXT("... each carrying whole"), Legs[Rear].carry_share, 1.0, 1.0e-9);
+		TestFalse(TEXT("... the front pair does not"), Legs[Front].support);
 		// The ground under the front pair: the line from the rear's -2 at -30 through the drive's -4.5 at 40, at 70.
 		const double GroundAtFront = -4.5 + (-4.5 - -2.0) / (DriveX - RearX) * (FrontX - DriveX);
-		TestEqual(TEXT("... which is carried over it by its 4 cm and the stance's own lean"), Legs[Front].BaselineClearanceCm, 4.0 - GroundAtFront, 1.0e-6);
-		TestEqual(TEXT("the ground under a leg that carries is its wheel bottom"), Legs[Rear].StanceGroundZ, -2.0, 1.0e-9);
+		TestEqual(TEXT("... which is carried over it by its 4 cm and the stance's own lean"), Legs[Front].baseline_clearance_cm, 4.0 - GroundAtFront, 1.0e-6);
+		TestEqual(TEXT("the ground under a leg that carries is its wheel bottom"), Legs[Rear].stance_ground_z, -2.0, 1.0e-9);
 	}
 	// The same wheels with the weight ahead of the drive wheels: it rocks onto the front pair, which is 4 cm up, and
 	// the rear pair comes off the ground.
 	{
 		TArray<FLegReach, TInlineAllocator<4>> Legs = ShapeLegs(-4.5, -4.5, -2.0, 4.0);
-		TestTrue(TEXT("weight forward: the ground is found"), StanceGround(Legs, MakeArrayView(ShapeHalfTracks), Fore));
-		SupportMask(Legs, TConstArrayView<bool>(), Tuning);
-		TestTrue(TEXT("weight forward: the drive wheels and the front pair stand"), Legs[DriveLeft].bSupport && Legs[DriveRight].bSupport && Legs[Front].bSupport);
-		TestFalse(TEXT("... and the rear pair is in the air"), Legs[Rear].bSupport);
+		TestTrue(TEXT("weight forward: the ground is found"), rammp::level::stance_ground(RammsLevel::ToLaw(Legs), ShapeHalfTracks, RammsLevel::ToLaw(Fore)));
+		rammp::level::support_mask(RammsLevel::ToLaw(Legs), {}, Tuning);
+		TestTrue(TEXT("weight forward: the drive wheels and the front pair stand"), Legs[DriveLeft].support && Legs[DriveRight].support && Legs[Front].support);
+		TestFalse(TEXT("... and the rear pair is in the air"), Legs[Rear].support);
 	}
 	// Every wheel down, the rear pair lowest and the drive wheels a little above the line from the rear to the front:
 	// it rests on the two pairs (four wheels, which hold it against roll), the drive wheels just clear.
 	{
 		TArray<FLegReach, TInlineAllocator<4>> Legs = ShapeLegs(0.0, 0.0, -3.0, 0.0);
-		TestTrue(TEXT("every wheel down: the ground is found"), StanceGround(Legs, MakeArrayView(ShapeHalfTracks), Aft));
-		SupportMask(Legs, TConstArrayView<bool>(), Tuning);
+		TestTrue(TEXT("every wheel down: the ground is found"), rammp::level::stance_ground(RammsLevel::ToLaw(Legs), ShapeHalfTracks, RammsLevel::ToLaw(Aft)));
+		rammp::level::support_mask(RammsLevel::ToLaw(Legs), {}, Tuning);
 		const double Line = -3.0 + 3.0 * (DriveX - RearX) / (FrontX - RearX);
-		TestEqual(TEXT("every wheel down: both drive wheels as far over the ground as each other"), Legs[DriveLeft].BaselineClearanceCm, Legs[DriveRight].BaselineClearanceCm, 1.0e-9);
-		TestEqual(TEXT("... by their height over the line between the pairs"), Legs[DriveLeft].BaselineClearanceCm, 0.0 - Line, 1.0e-6);
-		TestTrue(TEXT("... the pairs carry"), Legs[Rear].CarryShare >= 1.0 - 1.0e-9 && Legs[Front].CarryShare >= 1.0 - 1.0e-9);
+		TestEqual(TEXT("every wheel down: both drive wheels as far over the ground as each other"), Legs[DriveLeft].baseline_clearance_cm, Legs[DriveRight].baseline_clearance_cm, 1.0e-9);
+		TestEqual(TEXT("... by their height over the line between the pairs"), Legs[DriveLeft].baseline_clearance_cm, 0.0 - Line, 1.0e-6);
+		TestTrue(TEXT("... the pairs carry"), Legs[Rear].carry_share >= 1.0 - 1.0e-9 && Legs[Front].carry_share >= 1.0 - 1.0e-9);
 		// Taken for single wheels on the centre line, the two pairs are a line: the ground then leans on one drive wheel.
 		TArray<FLegReach, TInlineAllocator<4>> Single = ShapeLegs(0.0, 0.0, -3.0, 0.0);
-		StanceGround(Single, TConstArrayView<double>(), Aft);
-		TestTrue(TEXT("(taken for single wheels the same legs rest rolled onto a drive wheel)"), FMath::Abs(Single[DriveLeft].StanceGroundZ - Single[DriveRight].StanceGroundZ) > 0.5);
+		rammp::level::stance_ground(RammsLevel::ToLaw(Single), {}, RammsLevel::ToLaw(Aft));
+		TestTrue(TEXT("(taken for single wheels the same legs rest rolled onto a drive wheel)"), FMath::Abs(Single[DriveLeft].stance_ground_z - Single[DriveRight].stance_ground_z) > 0.5);
 	}
 	// The drive wheels set apart in height (a roll correction in the stance): it rests on both and on one wheel of the
 	// rear pair, and the pair's leg is on the ground at that wheel.
 	{
 		TArray<FLegReach, TInlineAllocator<4>> Legs = ShapeLegs(-2.5, -6.5, -2.0, 4.0);
-		TestTrue(TEXT("drive wheels apart: the ground is found"), StanceGround(Legs, MakeArrayView(ShapeHalfTracks), Aft));
-		SupportMask(Legs, TConstArrayView<bool>(), Tuning);
-		TestTrue(TEXT("drive wheels apart: three legs stand"), Legs[DriveLeft].bSupport && Legs[DriveRight].bSupport && Legs[Rear].bSupport);
-		TestEqual(TEXT("... the rear pair on the ground at one of its wheels"), Legs[Rear].BaselineClearanceCm, 0.0, 1.0e-6);
+		TestTrue(TEXT("drive wheels apart: the ground is found"), rammp::level::stance_ground(RammsLevel::ToLaw(Legs), ShapeHalfTracks, RammsLevel::ToLaw(Aft)));
+		rammp::level::support_mask(RammsLevel::ToLaw(Legs), {}, Tuning);
+		TestTrue(TEXT("drive wheels apart: three legs stand"), Legs[DriveLeft].support && Legs[DriveRight].support && Legs[Rear].support);
+		TestEqual(TEXT("... the rear pair on the ground at one of its wheels"), Legs[Rear].baseline_clearance_cm, 0.0, 1.0e-6);
 	}
 	// A robot whose stance stands level: nothing to give, and nothing changes when it is given.
 	{
 		TArray<FLegReach, TInlineAllocator<4>> Level = ShapeLegs(-3.0, -3.0, -3.0, 1.0);
 		TArray<FLegReach, TInlineAllocator<4>> Plain = Level;
-		StanceGround(Level, MakeArrayView(ShapeHalfTracks), Aft);
-		SupportMask(Level, TConstArrayView<bool>(), Tuning);
-		SupportMask(Plain, TConstArrayView<bool>(), Tuning);
+		rammp::level::stance_ground(RammsLevel::ToLaw(Level), ShapeHalfTracks, RammsLevel::ToLaw(Aft));
+		rammp::level::support_mask(RammsLevel::ToLaw(Level), {}, Tuning);
+		rammp::level::support_mask(RammsLevel::ToLaw(Plain), {}, Tuning);
 		for (int32 Leg = 0; Leg < 4; ++Leg)
 		{
 			TestTrue(FString::Printf(TEXT("a level stance, leg %d: the same with and without"), Leg),
-				Level[Leg].bSupport == Plain[Leg].bSupport && FMath::IsNearlyEqual(Level[Leg].BaselineClearanceCm, Plain[Leg].BaselineClearanceCm, 1.0e-9) && Level[Leg].CarryShare == Plain[Leg].CarryShare);
+				Level[Leg].support == Plain[Leg].support && FMath::IsNearlyEqual(Level[Leg].baseline_clearance_cm, Plain[Leg].baseline_clearance_cm, 1.0e-9) && Level[Leg].carry_share == Plain[Leg].carry_share);
 		}
 	}
 	// A centre of mass no three wheels hold (the robot would tip): no ground, every leg's left at zero.
 	{
 		TArray<FLegReach, TInlineAllocator<4>> Legs = ShapeLegs(-4.5, -4.5, -2.0, 4.0);
-		TestFalse(TEXT("a centre of mass beyond the wheels: no ground"), StanceGround(Legs, MakeArrayView(ShapeHalfTracks), FVector2D(120.0, 0.0)));
-		TestTrue(TEXT("... and every leg's is zero"), Legs[0].StanceGroundZ == 0.0 && Legs[1].StanceGroundZ == 0.0 && Legs[2].StanceGroundZ == 0.0 && Legs[3].StanceGroundZ == 0.0);
+		TestFalse(TEXT("a centre of mass beyond the wheels: no ground"), rammp::level::stance_ground(RammsLevel::ToLaw(Legs), ShapeHalfTracks, RammsLevel::ToLaw(FVector2D(120.0, 0.0))));
+		TestTrue(TEXT("... and every leg's is zero"), Legs[0].stance_ground_z == 0.0 && Legs[1].stance_ground_z == 0.0 && Legs[2].stance_ground_z == 0.0 && Legs[3].stance_ground_z == 0.0);
 	}
 	return true;
 }
@@ -618,25 +616,25 @@ bool FRammsLevelGen1PlantTable::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
-	TestTrue(TEXT("the left drive wheel where its translator has it"), Legs[DriveLeft].XY.Equals(FVector2D(DriveX + 12.0, -DriveHalf), 1.0e-6));
-	TestTrue(TEXT("the right one where it was"), Legs[DriveRight].XY.Equals(FVector2D(DriveX, DriveHalf), 1.0e-6));
-	TestTrue(TEXT("the rear pair at the middle of its two wheels"), Legs[Rear].XY.Equals(FVector2D(RearX, 0.0), 1.0e-6));
-	TestTrue(TEXT("the front pair at the middle of its two"), Legs[Front].XY.Equals(FVector2D(FrontX, 0.0), 1.0e-6));
-	TestTrue(TEXT("roll reaches the drive legs only"), Legs[DriveLeft].bRoll && Legs[DriveRight].bRoll && !Legs[Rear].bRoll && !Legs[Front].bRoll);
+	TestTrue(TEXT("the left drive wheel where its translator has it"), RammsLevel::FromLaw(Legs[DriveLeft].xy).Equals(FVector2D(DriveX + 12.0, -DriveHalf), 1.0e-6));
+	TestTrue(TEXT("the right one where it was"), RammsLevel::FromLaw(Legs[DriveRight].xy).Equals(FVector2D(DriveX, DriveHalf), 1.0e-6));
+	TestTrue(TEXT("the rear pair at the middle of its two wheels"), RammsLevel::FromLaw(Legs[Rear].xy).Equals(FVector2D(RearX, 0.0), 1.0e-6));
+	TestTrue(TEXT("the front pair at the middle of its two"), RammsLevel::FromLaw(Legs[Front].xy).Equals(FVector2D(FrontX, 0.0), 1.0e-6));
+	TestTrue(TEXT("roll reaches the drive legs only"), Legs[DriveLeft].roll && Legs[DriveRight].roll && !Legs[Rear].roll && !Legs[Front].roll);
 	// Heights: the table's at the baseline, with the wheel's radius.
-	TestEqual(TEXT("a drive leg's height: its table's at its command, and its radius"), Legs[DriveLeft].BaseZ, DriveHeight(StanceElevator) + DriveRadius, 1.0e-4);
-	TestEqual(TEXT("the rear pair's"), Legs[Rear].BaseZ, RearHeight(StanceRear) + SmallRadius, 1.0e-4);
-	TestEqual(TEXT("the front pair's"), Legs[Front].BaseZ, FrontHeight(StanceFront) + SmallRadius, 1.0e-4);
-	TestEqual(TEXT("measured where the joint is"), Legs[DriveRight].MeasuredZ, Legs[DriveRight].BaseZ, 1.0e-6);
+	TestEqual(TEXT("a drive leg's height: its table's at its command, and its radius"), Legs[DriveLeft].base_z, DriveHeight(StanceElevator) + DriveRadius, 1.0e-4);
+	TestEqual(TEXT("the rear pair's"), Legs[Rear].base_z, RearHeight(StanceRear) + SmallRadius, 1.0e-4);
+	TestEqual(TEXT("the front pair's"), Legs[Front].base_z, FrontHeight(StanceFront) + SmallRadius, 1.0e-4);
+	TestEqual(TEXT("measured where the joint is"), Legs[DriveRight].measured_z, Legs[DriveRight].base_z, 1.0e-6);
 	// Travel: the table's, cut to the motor's own range (the elevators' +-0.6 of the table's +-0.7; the rear lift's
 	// -0.4 of the table's -0.5).
-	TestEqual(TEXT("a drive leg's lowest: its motor's range, not the table's end"), Legs[DriveLeft].MinZ, DriveHeight(0.6) + DriveRadius, 1.0e-4);
-	TestEqual(TEXT("a drive leg's highest"), Legs[DriveLeft].MaxZ, DriveHeight(-0.6) + DriveRadius, 1.0e-4);
-	TestEqual(TEXT("the rear pair's highest: its motor's range"), Legs[Rear].MaxZ, RearHeight(-0.4) + SmallRadius, 1.0e-4);
+	TestEqual(TEXT("a drive leg's lowest: its motor's range, not the table's end"), Legs[DriveLeft].min_z, DriveHeight(0.6) + DriveRadius, 1.0e-4);
+	TestEqual(TEXT("a drive leg's highest"), Legs[DriveLeft].max_z, DriveHeight(-0.6) + DriveRadius, 1.0e-4);
+	TestEqual(TEXT("the rear pair's highest: its motor's range"), Legs[Rear].max_z, RearHeight(-0.4) + SmallRadius, 1.0e-4);
 	// Rates: the lift's speed through its table.
-	TestEqual(TEXT("a drive leg's rate: 18 deg/s through 30 cm a radian"), Legs[DriveLeft].MaxRateCmS, FMath::DegreesToRadians(18.0) * DrivePerRad, 1.0e-2);
-	TestEqual(TEXT("the rear pair's: 26 deg/s through 20"), Legs[Rear].MaxRateCmS, FMath::DegreesToRadians(26.0) * PairPerRad, 1.0e-2);
-	TestEqual(TEXT("the front pair's: 30 deg/s through 20"), Legs[Front].MaxRateCmS, FMath::DegreesToRadians(30.0) * PairPerRad, 1.0e-2);
+	TestEqual(TEXT("a drive leg's rate: 18 deg/s through 30 cm a radian"), Legs[DriveLeft].max_rate_cm_s, FMath::DegreesToRadians(18.0) * DrivePerRad, 1.0e-2);
+	TestEqual(TEXT("the rear pair's: 26 deg/s through 20"), Legs[Rear].max_rate_cm_s, FMath::DegreesToRadians(26.0) * PairPerRad, 1.0e-2);
+	TestEqual(TEXT("the front pair's: 30 deg/s through 20"), Legs[Front].max_rate_cm_s, FMath::DegreesToRadians(30.0) * PairPerRad, 1.0e-2);
 
 	// No height asked is exactly no offset.
 	const int32 Before = R.Log->Pushes.Num();
@@ -665,7 +663,7 @@ bool FRammsLevelGen1PlantTable::RunTest(const FString& Parameters)
 
 	// The frame's underside: four corners at the height the reference pose has them, each asking the tuning's clearance.
 	FTuning Tuning;
-	Tuning.MinBellyClearanceCm = 4.0;
+	Tuning.min_belly_clearance_cm = 4.0;
 	FPlantPoints Points;
 	Plant->ClearancePoints(Tuning, Points);
 	if (TestEqual(TEXT("four underside points"), Points.Num(), 4))
@@ -673,11 +671,11 @@ bool FRammsLevelGen1PlantTable::RunTest(const FString& Parameters)
 		double MinX = 1.0e6, MaxX = -1.0e6, MaxY = 0.0;
 		for (const FClearancePoint& Point : Points)
 		{
-			MinX = FMath::Min(MinX, Point.XY.X);
-			MaxX = FMath::Max(MaxX, Point.XY.X);
-			MaxY = FMath::Max(MaxY, FMath::Abs(Point.XY.Y));
-			TestEqual(TEXT("an underside point at the frame's height over the reference ground"), Point.UndersideZ, 5.0, 1.0e-6);
-			TestEqual(TEXT("... asking the tuning's clearance"), Point.MinCm, 4.0, 1.0e-9);
+			MinX = FMath::Min(MinX, Point.xy.x());
+			MaxX = FMath::Max(MaxX, Point.xy.x());
+			MaxY = FMath::Max(MaxY, FMath::Abs(Point.xy.y()));
+			TestEqual(TEXT("an underside point at the frame's height over the reference ground"), Point.underside_z, 5.0, 1.0e-6);
+			TestEqual(TEXT("... asking the tuning's clearance"), Point.min_cm, 4.0, 1.0e-9);
 		}
 		TestTrue(TEXT("the frame's box: from its back to its front, its half width either side"), FMath::IsNearlyEqual(MinX, -5.0) && FMath::IsNearlyEqual(MaxX, 55.0) && FMath::IsNearlyEqual(MaxY, 15.0));
 	}
@@ -709,10 +707,10 @@ bool FRammsLevelGen1PlantStands::RunTest(const FString& Parameters)
 	const FTuning Tuning;
 	FPlantLegs	  Legs;
 	TestTrue(TEXT("measured"), Plant->MeasureLegs(Legs));
-	SupportMask(Legs, TConstArrayView<bool>(), Tuning);
-	TestTrue(TEXT("in the stance: both drive wheels and the rear pair stand"), Legs[DriveLeft].bSupport && Legs[DriveRight].bSupport && Legs[Rear].bSupport);
-	TestFalse(TEXT("... and the raised front pair does not"), Legs[Front].bSupport);
-	TestTrue(TEXT("... carried clear by more than its 4 cm (the stance leans nose up)"), Legs[Front].BaselineClearanceCm > 8.0);
+	rammp::level::support_mask(RammsLevel::ToLaw(Legs), {}, Tuning);
+	TestTrue(TEXT("in the stance: both drive wheels and the rear pair stand"), Legs[DriveLeft].support && Legs[DriveRight].support && Legs[Rear].support);
+	TestFalse(TEXT("... and the raised front pair does not"), Legs[Front].support);
+	TestTrue(TEXT("... carried clear by more than its 4 cm (the stance leans nose up)"), Legs[Front].baseline_clearance_cm > 8.0);
 
 	// The translators take the drive wheels 30 cm aft: the weight is then ahead of them, and with the front pair let
 	// down the robot rests on the drive wheels and the front pair.
@@ -721,9 +719,9 @@ bool FRammsLevelGen1PlantStands::RunTest(const FString& Parameters)
 	R.Tick();
 	R.Pose();
 	TestTrue(TEXT("measured again"), Plant->MeasureLegs(Legs));
-	SupportMask(Legs, TConstArrayView<bool>(), Tuning);
-	TestTrue(TEXT("drive wheels aft, the front pair down: it stands on the drive wheels and the front pair"), Legs[DriveLeft].bSupport && Legs[DriveRight].bSupport && Legs[Front].bSupport);
-	TestFalse(TEXT("... the rear pair off the ground"), Legs[Rear].bSupport);
+	rammp::level::support_mask(RammsLevel::ToLaw(Legs), {}, Tuning);
+	TestTrue(TEXT("drive wheels aft, the front pair down: it stands on the drive wheels and the front pair"), Legs[DriveLeft].support && Legs[DriveRight].support && Legs[Front].support);
+	TestFalse(TEXT("... the rear pair off the ground"), Legs[Rear].support);
 
 	// The drive assemblies are a good part of the weight, and go with their wheels. Here the chassis' own weight is
 	// 5 cm ahead of drive wheels the translators have taken 20 cm forward, and the two assemblies are on their hubs:
@@ -734,8 +732,8 @@ bool FRammsLevelGen1PlantStands::RunTest(const FString& Parameters)
 	R.Curb->Config.DriveAssemblyMassKg = 20.0f;
 	R.Pose();
 	TestTrue(TEXT("measured with the drive wheels forward"), Plant->MeasureLegs(Legs));
-	SupportMask(Legs, TConstArrayView<bool>(), Tuning);
-	TestTrue(TEXT("drive wheels forward, the weight just ahead of them: it stands on the drive wheels and the front pair"), Legs[DriveLeft].bSupport && Legs[DriveRight].bSupport && Legs[Front].bSupport && !Legs[Rear].bSupport);
+	rammp::level::support_mask(RammsLevel::ToLaw(Legs), {}, Tuning);
+	TestTrue(TEXT("drive wheels forward, the weight just ahead of them: it stands on the drive wheels and the front pair"), Legs[DriveLeft].support && Legs[DriveRight].support && Legs[Front].support && !Legs[Rear].support);
 	R.Curb->Config.FixedComAheadCm = 25.0f;
 	R.Curb->Config.DriveAssemblyMassKg = 10.0f;
 	R.Base->SetMotorCommand(FrontArm, StanceFront);
@@ -754,8 +752,8 @@ bool FRammsLevelGen1PlantStands::RunTest(const FString& Parameters)
 		bool bMiddle = false, bAcross = false;
 		for (int32 Leg = 0; Leg < 4; ++Leg)
 		{
-			bMiddle |= Middle[Leg].StanceGroundZ != 0.0;
-			bAcross |= Legs[Leg].StanceGroundZ != 0.0;
+			bMiddle |= Middle[Leg].stance_ground_z != 0.0;
+			bAcross |= Legs[Leg].stance_ground_z != 0.0;
 		}
 		TestTrue(TEXT("(in the stance the ground it rests on is not the chassis' own plane)"), bMiddle);
 		TestFalse(TEXT("the chassis' weight 200 cm across, past every wheel: no three wheels hold it, no ground"), bAcross);
@@ -771,14 +769,14 @@ bool FRammsLevelGen1PlantStands::RunTest(const FString& Parameters)
 	FPlantLegs InStance = Legs;
 	for (int32 Leg = 0; Leg < 4; ++Leg)
 	{
-		InStance[Leg].BaseZ = StanceZ[Leg];
+		InStance[Leg].base_z = StanceZ[Leg];
 	}
 	FPlantLegs OnThePosesGround = InStance;
-	SupportMask(OnThePosesGround, TConstArrayView<bool>(), Tuning);
-	TestFalse(TEXT("(on the pose's ground the stance's legs do not all read as standing)"), OnThePosesGround[DriveLeft].bSupport && OnThePosesGround[Rear].bSupport);
+	rammp::level::support_mask(RammsLevel::ToLaw(OnThePosesGround), {}, Tuning);
+	TestFalse(TEXT("(on the pose's ground the stance's legs do not all read as standing)"), OnThePosesGround[DriveLeft].support && OnThePosesGround[Rear].support);
 	Plant->RestLegsAt(MakeArrayView(StanceZ), InStance);
-	SupportMask(InStance, TConstArrayView<bool>(), Tuning);
-	TestTrue(TEXT("on the stance's own ground: both drive wheels and the rear pair stand in it"), InStance[DriveLeft].bSupport && InStance[DriveRight].bSupport && InStance[Rear].bSupport && !InStance[Front].bSupport);
+	rammp::level::support_mask(RammsLevel::ToLaw(InStance), {}, Tuning);
+	TestTrue(TEXT("on the stance's own ground: both drive wheels and the rear pair stand in it"), InStance[DriveLeft].support && InStance[DriveRight].support && InStance[Rear].support && !InStance[Front].support);
 	return true;
 }
 
@@ -830,7 +828,7 @@ bool FRammsLevelGen1PlantFold::RunTest(const FString& Parameters)
 	TestEqual(TEXT("fold: no lift was told anything"), R.LiftPushes(), Before);
 	// The heights from before the fold are remembered: the stance's.
 	FLegValues Folded;
-	if (TestTrue(TEXT("the heights before the fold are remembered"), Plant->FoldedHeights(Folded)) && TestEqual(TEXT("... four"), Folded.Num(), 4))
+	if (TestTrue(TEXT("the heights before the fold are remembered"), Plant->FoldedHeights(Folded)) && TestEqual(TEXT("... four"), rammp::count(Folded), 4))
 	{
 		TestEqual(TEXT("... a drive leg's: the stance's"), Folded[DriveLeft], DriveHeight(StanceElevator) + DriveRadius, 1.0e-4);
 		TestEqual(TEXT("... the rear pair's"), Folded[Rear], RearHeight(StanceRear) + SmallRadius, 1.0e-4);
@@ -860,7 +858,7 @@ bool FRammsLevelGen1PlantFold::RunTest(const FString& Parameters)
 	const double Stance[4] = { DriveHeight(StanceElevator) + DriveRadius, DriveHeight(StanceElevator) + DriveRadius, RearHeight(StanceRear) + SmallRadius, FrontHeight(StanceFront) + SmallRadius };
 	FLegValues	 Left;
 	const int32	 BeforeRebase = R.LiftPushes();
-	if (TestTrue(TEXT("rebase to the stance's heights"), Plant->RebaseLegs(MakeArrayView(Stance), Left)) && TestEqual(TEXT("... four offsets left"), Left.Num(), 4))
+	if (TestTrue(TEXT("rebase to the stance's heights"), Plant->RebaseLegs(MakeArrayView(Stance), Left)) && TestEqual(TEXT("... four offsets left"), rammp::count(Left), 4))
 	{
 		R.Tick();
 		for (int32 Leg = 0; Leg < 4; ++Leg)
@@ -969,7 +967,7 @@ bool FRammsLevelAssistGen1Levels::RunTest(const FString& Parameters)
 		TestEqual(TEXT("off: nothing told"), R.LiftPushes(), 4);
 		R.Level->SetAssistEnabled(true);
 		R.Frames(240);
-		TestTrue(*FString::Printf(TEXT("on the flat: levelling (state %d, '%s')"), static_cast<int32>(R.State()), *R.Status()), R.State() == EState::Active);
+		TestTrue(*FString::Printf(TEXT("on the flat: levelling (state %d, '%s')"), static_cast<int32>(R.State()), *R.Status()), R.State() == EState::ACTIVE);
 		TestTrue(*FString::Printf(TEXT("on the flat: level (%.3f, %.3f deg)"), R.AttitudeDeg().X, R.AttitudeDeg().Y), R.AttitudeDeg().Size() <= 0.1);
 
 		// A grade with a cross fall.
@@ -1035,7 +1033,7 @@ bool FRammsLevelAssistGen1Crossing::RunTest(const FString& Parameters)
 	R.Level->SetAssistEnabled(true);
 	R.Frames(300);
 	const TArray<FName> Ids = FGen1Rig::Lifts();
-	if (!TestTrue(TEXT("levelled on the slope"), R.State() == EState::Active && R.AttitudeDeg().Size() <= 0.1))
+	if (!TestTrue(TEXT("levelled on the slope"), R.State() == EState::ACTIVE && R.AttitudeDeg().Size() <= 0.1))
 	{
 		return false;
 	}
@@ -1055,7 +1053,7 @@ bool FRammsLevelAssistGen1Crossing::RunTest(const FString& Parameters)
 		return false;
 	}
 	TestTrue(TEXT("the curb mode has the robot"), CurbMode->IsDriveModeActive() && !DriveMode->IsDriveModeActive());
-	TestTrue(TEXT("the level assist stands by from the moment it is committed"), R.State() == EState::Yielded);
+	TestTrue(TEXT("the level assist stands by from the moment it is committed"), R.State() == EState::YIELDED);
 	for (const FName& Id : Ids)
 	{
 		TestTrue(*FString::Printf(TEXT("committed: %s's own command is what it was told, to the bit, with nothing on top"), *Id.ToString()),
@@ -1064,7 +1062,7 @@ bool FRammsLevelAssistGen1Crossing::RunTest(const FString& Parameters)
 	// The frame between the commit and the crossing's first tick: the level assist's own tick sees the curb mode with
 	// the lifts, and has already been told.
 	R.Frame();
-	TestTrue(TEXT("a frame on: standing by still"), R.State() == EState::Yielded);
+	TestTrue(TEXT("a frame on: standing by still"), R.State() == EState::YIELDED);
 	// The crossing begins: it finds each lift at the levelled pose, each elevator's own.
 	R.CurbTick();
 	TestEqual(TEXT("the crossing found the left elevator where levelling had it"), FRammsRammpGen1CurbTestAccess::StartCommand(*R.Curb, FRammsRammpGen1CurbTestAccess::ElevatorL), Told[ElevatorL], 1.0e-6f);
@@ -1082,7 +1080,7 @@ bool FRammsLevelAssistGen1Crossing::RunTest(const FString& Parameters)
 	}
 	R.CurbTick();
 	TestTrue(TEXT("the robot is handed back to the differential mode"), DriveMode->IsDriveModeActive() && !CurbMode->IsDriveModeActive());
-	TestTrue(*FString::Printf(TEXT("levelling again at once (state %d)"), static_cast<int32>(R.State())), R.State() == EState::Active);
+	TestTrue(*FString::Printf(TEXT("levelling again at once (state %d)"), static_cast<int32>(R.State())), R.State() == EState::ACTIVE);
 	// The plane is back out of the lifts' commands: each lift's own command is the stance's, its offset the plane's.
 	TestEqual(TEXT("the elevators' own commands are the stance's again"), R.Baseline(ElevatorL), StanceElevator, 2.0e-4f);
 	TestEqual(TEXT("... both"), R.Baseline(ElevatorR), StanceElevator, 2.0e-4f);
@@ -1098,7 +1096,7 @@ bool FRammsLevelAssistGen1Crossing::RunTest(const FString& Parameters)
 	// Switched off, the stance comes back exactly.
 	R.Level->SetAssistEnabled(false);
 	R.Frames(400);
-	TestTrue(TEXT("switched off: off"), R.State() == EState::Off);
+	TestTrue(TEXT("switched off: off"), R.State() == EState::OFF);
 	for (const FName& Id : Ids)
 	{
 		TestEqual(*FString::Printf(TEXT("switched off: %s back at the stance"), *Id.ToString()), R.Effective(Id), Id == RearLift ? StanceRear : Id == FrontArm ? StanceFront
@@ -1132,7 +1130,7 @@ bool FRammsLevelAssistGen1CrossingMoved::RunTest(const FString& Parameters)
 	R.Level->SetAssistEnabled(true);
 	R.Frames(300);
 	const TArray<FName> Ids = FGen1Rig::Lifts();
-	if (!TestTrue(TEXT("levelled on the slope"), R.State() == EState::Active && R.AttitudeDeg().Size() <= 0.1))
+	if (!TestTrue(TEXT("levelled on the slope"), R.State() == EState::ACTIVE && R.AttitudeDeg().Size() <= 0.1))
 	{
 		return false;
 	}
@@ -1146,7 +1144,7 @@ bool FRammsLevelAssistGen1CrossingMoved::RunTest(const FString& Parameters)
 	R.Base->SetMotorCommand(ElevatorR, R.Baseline(ElevatorR) + 0.05f);
 	R.Base->SetMotorCommand(RearLift, R.Baseline(RearLift) + 0.02f);
 	R.Frame();
-	TestTrue(TEXT("standing by through the crossing"), R.State() == EState::Yielded);
+	TestTrue(TEXT("standing by through the crossing"), R.State() == EState::YIELDED);
 	FRammsRammpGen1CurbTestAccess::Finish(*R.Curb, /*bAborted=*/true, TEXT("the test's crossing stopped"));
 	// Begun again where it stopped, while this mode still has the lifts: one take-over still, not two.
 	TestTrue(TEXT("a crossing is committed again where the first stopped"), FRammsRammpGen1CurbTestAccess::Commit(*R.Curb, Why));
@@ -1164,7 +1162,7 @@ bool FRammsLevelAssistGen1CrossingMoved::RunTest(const FString& Parameters)
 	const int32 Before = R.LiftPushes();
 	R.CurbTick();
 	TestTrue(TEXT("the robot is handed back"), DriveMode->IsDriveModeActive() && !CurbMode->IsDriveModeActive());
-	TestTrue(*FString::Printf(TEXT("levelling again at once, from the pose the crossing left (state %d)"), static_cast<int32>(R.State())), R.State() == EState::Active);
+	TestTrue(*FString::Printf(TEXT("levelling again at once, from the pose the crossing left (state %d)"), static_cast<int32>(R.State())), R.State() == EState::ACTIVE);
 	for (const FName& Id : Ids)
 	{
 		TestTrue(*FString::Printf(TEXT("handed back: %s is told what it was"), *Id.ToString()), FMath::IsNearlyEqual(R.Effective(Id), Told[Id], 1.0e-6f));
@@ -1186,9 +1184,9 @@ bool FRammsLevelAssistGen1CrossingMoved::RunTest(const FString& Parameters)
 	CurbMode->SetDriveModeActive(false);
 	DriveMode->SetDriveModeActive(true);
 	R.Frames(150);
-	TestTrue(TEXT("left by hand: levelling again"), R.State() == EState::Active && R.AttitudeDeg().Size() <= 0.15);
+	TestTrue(TEXT("left by hand: levelling again"), R.State() == EState::ACTIVE && R.AttitudeDeg().Size() <= 0.15);
 	TestTrue(TEXT("a fourth crossing is committed"), FRammsRammpGen1CurbTestAccess::Commit(*R.Curb, Why));
-	TestTrue(TEXT("... and the level assist stands by for it, told as before"), R.State() == EState::Yielded);
+	TestTrue(TEXT("... and the level assist stands by for it, told as before"), R.State() == EState::YIELDED);
 	R.Frame();
 	R.Curb->Abort(TEXT("the test is over"));
 	R.CurbTick();
@@ -1236,7 +1234,7 @@ bool FRammsLevelAssistGen1CrossingOtherGround::RunTest(const FString& Parameters
 		R.Pose();
 		R.Level->SetAssistEnabled(true);
 		R.Frames(400, Dt);
-		if (!TestTrue(*(Name + TEXT(": levelling on the near ground")), R.State() == EState::Active && (Case.bRaised || R.AttitudeDeg().Size() <= 0.1)))
+		if (!TestTrue(*(Name + TEXT(": levelling on the near ground")), R.State() == EState::ACTIVE && (Case.bRaised || R.AttitudeDeg().Size() <= 0.1)))
 		{
 			return false;
 		}
@@ -1269,7 +1267,7 @@ bool FRammsLevelAssistGen1CrossingOtherGround::RunTest(const FString& Parameters
 			Told.Add(Id, R.Effective(Id));
 		}
 		R.CurbTick(Dt);
-		TestTrue(*(Name + TEXT(": handed back, levelling")), R.State() == EState::Active);
+		TestTrue(*(Name + TEXT(": handed back, levelling")), R.State() == EState::ACTIVE);
 		for (const FName& Id : Ids)
 		{
 			TestTrue(*(Name + FString::Printf(TEXT(": handed back, %s is told what it was"), *Id.ToString())), FMath::IsNearlyEqual(R.Effective(Id), Told[Id], 1.0e-6f));
@@ -1353,13 +1351,13 @@ bool FRammsLevelAssistGen1CalledOff::RunTest(const FString& Parameters)
 	const int32 Before = R.LiftPushes();
 	FString		Why;
 	TestTrue(TEXT("a crossing is committed"), FRammsRammpGen1CurbTestAccess::Commit(*R.Curb, Why));
-	TestTrue(TEXT("standing by"), R.State() == EState::Yielded);
+	TestTrue(TEXT("standing by"), R.State() == EState::YIELDED);
 	// Stopped before its first tick: nothing has moved, and with nothing to run the mode hands back.
 	R.Curb->Abort(TEXT("the test's rider thought better of it"));
 	TestFalse(TEXT("nothing is pending"), FRammsRammpGen1CurbTestAccess::IsStartPending(*R.Curb) || FRammsRammpGen1CurbTestAccess::IsCrossing(*R.Curb));
 	R.CurbTick();
 	TestTrue(TEXT("handed back"), DriveMode->IsDriveModeActive() && !CurbMode->IsDriveModeActive());
-	TestTrue(TEXT("levelling, as before"), R.State() == EState::Active);
+	TestTrue(TEXT("levelling, as before"), R.State() == EState::ACTIVE);
 	for (const FName& Id : Ids)
 	{
 		TestTrue(*FString::Printf(TEXT("%s's own command as it was, to the bit"), *Id.ToString()), SameBits(R.Baseline(Id), Baselines[Id]));
@@ -1412,7 +1410,7 @@ bool FRammsLevelAssistGen1OffIsAsBefore::RunTest(const FString& Parameters)
 		TestTrue(TEXT("handed back"), DriveMode->IsDriveModeActive() && !CurbMode->IsDriveModeActive());
 		if (bWithLevel)
 		{
-			TestTrue(TEXT("the level assist is off still"), R.State() == EState::Off && !R.Level->IsAssistEnabled());
+			TestTrue(TEXT("the level assist is off still"), R.State() == EState::OFF && !R.Level->IsAssistEnabled());
 		}
 		Logs.Add(R.Log->Pushes);
 	}
@@ -1480,7 +1478,7 @@ bool FRammsLevelAssistGen1LiftJog::RunTest(const FString& Parameters)
 	R.Pose();
 	R.Level->SetAssistEnabled(true);
 	R.Frames(300, Dt);
-	if (!TestTrue(TEXT("levelled on the slope, the lift controller ticking"), R.State() == EState::Active && R.AttitudeDeg().Size() <= 0.1))
+	if (!TestTrue(TEXT("levelled on the slope, the lift controller ticking"), R.State() == EState::ACTIVE && R.AttitudeDeg().Size() <= 0.1))
 	{
 		return false;
 	}
@@ -1520,7 +1518,7 @@ bool FRammsLevelAssistGen1LiftJog::RunTest(const FString& Parameters)
 	TestEqual(TEXT("... at the lift's own speed, 18 deg/s"), LargestStep, FMath::DegreesToRadians(18.0f) * Dt, 1.0e-4f);
 	AddInfo(FString::Printf(TEXT("the base was at most %.2f deg off level while its drive wheels were let down"), MostOff));
 	R.Frames(150, Dt);
-	TestTrue(*FString::Printf(TEXT("level again on the stance as jogged (%.3f deg)"), R.AttitudeDeg().Size()), R.State() == EState::Active && R.AttitudeDeg().Size() <= 0.1);
+	TestTrue(*FString::Printf(TEXT("level again on the stance as jogged (%.3f deg)"), R.AttitudeDeg().Size()), R.State() == EState::ACTIVE && R.AttitudeDeg().Size() <= 0.1);
 	TestEqual(TEXT("neither translator nor any wheel was written"), R.OtherPushes(), 0);
 
 	// A crossing takes the lifts and puts them back: the plane goes into the lifts' commands and comes back out.
@@ -1536,7 +1534,7 @@ bool FRammsLevelAssistGen1LiftJog::RunTest(const FString& Parameters)
 		FRammsRammpGen1CurbTestAccess::Finish(*R.Curb, /*bAborted=*/false, TEXT("the test's crossing is over"));
 	}
 	R.CurbTick(Dt);
-	TestTrue(TEXT("handed back, levelling"), R.State() == EState::Active);
+	TestTrue(TEXT("handed back, levelling"), R.State() == EState::ACTIVE);
 	TestEqual(TEXT("the elevator's own command is the jogged stance's again"), R.Baseline(ElevatorL), Jogged, 2.0e-4f);
 	R.Frames(5, Dt);
 	// The rider moves the lift again: from where its command is now, at the lift's speed.
@@ -1585,11 +1583,11 @@ bool FRammsLevelAssistGen1Preference::RunTest(const FString& Parameters)
 	TestTrue(TEXT("a preferred tilt: back 2 deg, and 1.5 deg to one side"), Controls->ApplyControl(RammsLevel::PreferencePitchControlId(), 2.0f) && Controls->ApplyControl(RammsLevel::PreferenceRollControlId(), -1.5f));
 	R.Level->SetAssistEnabled(true);
 	R.Frames(400);
-	TestTrue(TEXT("levelling"), R.State() == EState::Active);
+	TestTrue(TEXT("levelling"), R.State() == EState::ACTIVE);
 	TestEqual(TEXT("the chassis is pitched back by the preferred 2 deg: there is no seat to hold it"), R.AttitudeDeg().X, 2.0, 0.15);
 	TestEqual(TEXT("... and rolled by the preferred 1.5"), R.AttitudeDeg().Y, -1.5, 0.15);
 	TestTrue(TEXT("the wanted attitude a curb controller is given is that"), R.Level->GetTargetAttitudeDeg().Equals(FVector2D(2.0, -1.5), 0.01));
-	TestEqual(TEXT("level.tilt reads the chassis' own tilt, which is the rider's: the preference"), static_cast<double>(R.Control(RammsLevel::TiltControlId())), RammsLevel::Inclination(FVector2D(2.0, -1.5)), 0.2);
+	TestEqual(TEXT("level.tilt reads the chassis' own tilt, which is the rider's: the preference"), static_cast<double>(R.Control(RammsLevel::TiltControlId())), rammp::level::inclination(RammsLevel::ToLaw(FVector2D(2.0, -1.5))), 0.2);
 	// Back to none: the chassis level again.
 	Controls->ApplyControl(RammsLevel::PreferencePitchControlId(), 0.0f);
 	Controls->ApplyControl(RammsLevel::PreferenceRollControlId(), 0.0f);
@@ -2115,7 +2113,7 @@ bool FRammsLevelGen1PlantLoads::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
-	TestTrue(TEXT("a backend that cannot say what the robot stands on: no leg's load is known"), Legs[DriveLeft].LoadN < 0.0 && Legs[DriveRight].LoadN < 0.0 && Legs[Rear].LoadN < 0.0 && Legs[Front].LoadN < 0.0);
+	TestTrue(TEXT("a backend that cannot say what the robot stands on: no leg's load is known"), Legs[DriveLeft].load_n < 0.0 && Legs[DriveRight].load_n < 0.0 && Legs[Rear].load_n < 0.0 && Legs[Front].load_n < 0.0);
 	// Every wheel bears where it stands (under its centre, on level ground), each its own load; the right front
 	// wheel instead pushed against a kerb's face ahead of it.
 	const auto Under = [&R](const TCHAR* Body, double Radius, float N) {
@@ -2151,16 +2149,16 @@ bool FRammsLevelGen1PlantLoads::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
-	AddInfo(FString::Printf(TEXT("the legs' loads: drive left %.0f, drive right %.0f, the rear pair %.0f, the front pair %.0f N"), Legs[DriveLeft].LoadN, Legs[DriveRight].LoadN, Legs[Rear].LoadN, Legs[Front].LoadN));
-	TestEqual(TEXT("the left drive wheel's leg bears its wheel's load"), Legs[DriveLeft].LoadN, 410.0, 1.0e-3);
-	TestEqual(TEXT("the right drive wheel's its own"), Legs[DriveRight].LoadN, 380.0, 1.0e-3);
-	TestEqual(TEXT("the rear pair: its two wheels' together"), Legs[Rear].LoadN, 200.0, 1.0e-3);
-	TestEqual(TEXT("the front pair: the wheel that stands on the ground, and nothing for the one pushed against a face"), Legs[Front].LoadN, 60.0, 1.0e-3);
+	AddInfo(FString::Printf(TEXT("the legs' loads: drive left %.0f, drive right %.0f, the rear pair %.0f, the front pair %.0f N"), Legs[DriveLeft].load_n, Legs[DriveRight].load_n, Legs[Rear].load_n, Legs[Front].load_n));
+	TestEqual(TEXT("the left drive wheel's leg bears its wheel's load"), Legs[DriveLeft].load_n, 410.0, 1.0e-3);
+	TestEqual(TEXT("the right drive wheel's its own"), Legs[DriveRight].load_n, 380.0, 1.0e-3);
+	TestEqual(TEXT("the rear pair: its two wheels' together"), Legs[Rear].load_n, 200.0, 1.0e-3);
+	TestEqual(TEXT("the front pair: the wheel that stands on the ground, and nothing for the one pushed against a face"), Legs[Front].load_n, 60.0, 1.0e-3);
 	// The front pair raised and bearing nothing: 0, known.
 	Bodies.RemoveAt(4, 2);
 	R.Log->OtherBodies = Bodies;
 	TestTrue(TEXT("measured again"), Plant->MeasureLegs(Legs) && Legs.Num() == 4);
-	TestEqual(TEXT("a pair that bears nothing reads nothing, known"), Legs[Front].LoadN, 0.0);
+	TestEqual(TEXT("a pair that bears nothing reads nothing, known"), Legs[Front].load_n, 0.0);
 	return true;
 }
 

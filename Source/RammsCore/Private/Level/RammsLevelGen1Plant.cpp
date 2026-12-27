@@ -5,7 +5,6 @@
 #include "Components/SceneComponent.h"
 #include "Curb/RammsRammpGen1Curb.h"
 #include "GameFramework/Actor.h"
-#include "Level/RammsLevelAllocate.h"
 #include "Level/RammsLevelAttitude.h"
 #include "RammpGen1ControllerComponent.h"
 #include "RammsActuationBackend.h"
@@ -48,7 +47,7 @@
  * ground. Each tick the flat ground its baselines would rest on is worked out
  * from its centre of mass (the config's mass model, the drive assemblies
  * where their translators have them) and given with the legs
- * (FLegReach::StanceGroundZ, RammsLevel::StanceGround).
+ * (FLegReach::stance_ground_z, rammp::level::stance_ground).
  *
  * No seat: the rider's seat is fixed to the chassis, so the legs level the
  * rider, and every seat question is answered "none".
@@ -332,7 +331,7 @@ namespace RammsLevel
 					}
 					Place[Index] = Frame.ToLocal(Body->GetComponentLocation());
 					WheelCentres.Add(Body->GetComponentLocation());
-					WheelRadii.Add(Leg.RadiusCm);
+					WheelRadii.push_back(Leg.RadiusCm);
 					WheelLeg.Add(OutLegs.Num());
 				}
 				const FVector Middle = Leg.NumBodies == 2 ? 0.5 * (Place[0] + Place[1]) : Place[0];
@@ -351,14 +350,14 @@ namespace RammsLevel
 				Leg.BaseHeight = Leg.HeightAt(BaseAngle);
 
 				FLegReach Reach;
-				Reach.XY = Leg.XY;
-				Reach.RadiusCm = Leg.RadiusCm;
-				Reach.bRoll = Leg.bRoll;
-				Reach.bHasBaseline = Leg.bHasBaseline;
-				Reach.BaseZ = Leg.BaseHeight + Leg.RadiusCm;
-				Reach.MeasuredZ = Leg.HeightAt(Joint) + Leg.RadiusCm;
-				Reach.MinZ = FMath::Min(Leg.MinHeight, Leg.BaseHeight) + Leg.RadiusCm;
-				Reach.MaxZ = FMath::Max(Leg.MaxHeight, Leg.BaseHeight) + Leg.RadiusCm;
+				Reach.xy = ToLaw(Leg.XY);
+				Reach.radius_cm = Leg.RadiusCm;
+				Reach.roll = Leg.bRoll;
+				Reach.has_baseline = Leg.bHasBaseline;
+				Reach.base_z = Leg.BaseHeight + Leg.RadiusCm;
+				Reach.measured_z = Leg.HeightAt(Joint) + Leg.RadiusCm;
+				Reach.min_z = FMath::Min(Leg.MinHeight, Leg.BaseHeight) + Leg.RadiusCm;
+				Reach.max_z = FMath::Max(Leg.MaxHeight, Leg.BaseHeight) + Leg.RadiusCm;
 				// How fast its wheels' height can be asked to move: the speed the
 				// robot turns the lift at (and what the motor's row allows, if
 				// less), through what the table gives per radian here. Offsets do
@@ -374,10 +373,10 @@ namespace RammsLevel
 					const float	 A = Leg.ClampAngle(BaseAngle - LiftProbeRad);
 					const float	 B = Leg.ClampAngle(BaseAngle + LiftProbeRad);
 					const double PerRad = B > A ? FMath::Abs(Leg.HeightAt(B) - Leg.HeightAt(A)) / static_cast<double>(B - A) : 0.0;
-					Reach.MaxRateCmS = FMath::Max(LiftRateFloorCmS, TurnRadS * PerRad);
+					Reach.max_rate_cm_s = FMath::Max(LiftRateFloorCmS, TurnRadS * PerRad);
 				}
 				OutLegs.Add(Reach);
-				HalfTracks.Add(Leg.HalfTrackCm);
+				HalfTracks.push_back(Leg.HalfTrackCm);
 			}
 			// What the ground bears on each leg's wheels, where the backend says
 			// what the robot stands on. The small wheels are no motors to ask
@@ -388,14 +387,14 @@ namespace RammsLevel
 				if (BasePtr->GetGroundSupport(TConstArrayView<FName>(), LegLoadWindowSeconds, Support))
 				{
 					FLegValues WheelN;
-					WheelLoadsByPlace(Support, WheelCentres, WheelRadii, WheelN);
+					WheelLoadsByPlace(Support, WheelCentres, FromLaw(WheelRadii), WheelN);
 					for (FLegReach& Reach : OutLegs)
 					{
-						Reach.LoadN = 0.0;
+						Reach.load_n = 0.0;
 					}
-					for (int32 Index = 0; Index < WheelN.Num() && Index < WheelLeg.Num(); ++Index)
+					for (int32 Index = 0; Index < rammp::count(WheelN) && Index < WheelLeg.Num(); ++Index)
 					{
-						OutLegs[WheelLeg[Index]].LoadN += WheelN[Index];
+						OutLegs[WheelLeg[Index]].load_n += WheelN[Index];
 					}
 				}
 			}
@@ -415,7 +414,7 @@ namespace RammsLevel
 				CentreOfMassXY = (Fixed * FixedAt + Drive * (Legs[0].XY + FromHub) + Drive * (Legs[1].XY + FromHub)) / (Fixed + 2.0 * Drive);
 				// The flat ground the baselines rest on: who stands is judged
 				// from it (its stances do not stand level in the chassis' frame).
-				StanceGround(OutLegs, HalfTracks, CentreOfMassXY);
+				rammp::level::stance_ground(ToLaw(OutLegs), HalfTracks, ToLaw(CentreOfMassXY));
 			}
 			return true;
 		}
@@ -431,13 +430,13 @@ namespace RammsLevel
 			FLegValues HalfTracks;
 			for (int32 Index = 0; Index < Legs.Num(); ++Index)
 			{
-				At[Index].BaseZ = Z[Index];
-				HalfTracks.Add(Legs[Index].HalfTrackCm);
+				At[Index].base_z = Z[Index];
+				HalfTracks.push_back(Legs[Index].HalfTrackCm);
 			}
-			StanceGround(At, HalfTracks, CentreOfMassXY);
+			rammp::level::stance_ground(ToLaw(At), HalfTracks, ToLaw(CentreOfMassXY));
 			for (int32 Index = 0; Index < Legs.Num(); ++Index)
 			{
-				InOutLegs[Index].StanceGroundZ = At[Index].StanceGroundZ;
+				InOutLegs[Index].stance_ground_z = At[Index].stance_ground_z;
 			}
 		}
 
@@ -462,9 +461,9 @@ namespace RammsLevel
 				for (const double SignY : { -1.0, 1.0 })
 				{
 					FClearancePoint& Point = OutPoints.AddDefaulted_GetRef();
-					Point.XY = FVector2D(X, SignY * Config.FrameHalfWidthCm);
-					Point.UndersideZ = Config.BellyClearanceCm;
-					Point.MinCm = Tuning.MinBellyClearanceCm;
+					Point.xy = rammp::Vec2(X, SignY * Config.FrameHalfWidthCm);
+					Point.underside_z = Config.BellyClearanceCm;
+					Point.min_cm = Tuning.min_belly_clearance_cm;
 				}
 			}
 		}
@@ -645,7 +644,7 @@ namespace RammsLevel
 
 		bool FGen1Plant::StanceHeights(const FRammsDriveStance& Stance, FLegValues& OutZ) const
 		{
-			OutZ.Reset();
+			OutZ.clear();
 			const URammsRammpGen1CurbController* CurbPtr = Curb.Get();
 			if (!CurbPtr)
 			{
@@ -663,14 +662,14 @@ namespace RammsLevel
 			{
 				// A lift the stance does not name stays where its baseline is.
 				const FRammsStanceMotorTarget* Target = Stance.MotorTargets.FindByPredicate([&Leg](const FRammsStanceMotorTarget& Of) { return Of.MotorId == Leg.Motor; });
-				OutZ.Add((Target ? Leg.HeightAt(Target->Target) : Leg.BaseHeight) + Leg.RadiusCm);
+				OutZ.push_back((Target ? Leg.HeightAt(Target->Target) : Leg.BaseHeight) + Leg.RadiusCm);
 			}
 			return true;
 		}
 
 		bool FGen1Plant::FoldedHeights(FLegValues& OutZ) const
 		{
-			OutZ.Reset();
+			OutZ.clear();
 			if (!bFoldRemembered)
 			{
 				return false;
@@ -679,17 +678,17 @@ namespace RammsLevel
 			{
 				if (!Leg.bFolded)
 				{
-					OutZ.Reset();
+					OutZ.clear();
 					return false;
 				}
-				OutZ.Add(Leg.HeightAt(Leg.PreFoldBaseline) + Leg.RadiusCm);
+				OutZ.push_back(Leg.HeightAt(Leg.PreFoldBaseline) + Leg.RadiusCm);
 			}
 			return true;
 		}
 
 		bool FGen1Plant::RebaseLegs(TConstArrayView<double> BaseZ, FLegValues& OutDz)
 		{
-			OutDz.Reset();
+			OutDz.clear();
 			URammsRobotBaseComponent* BasePtr = Base.Get();
 			const UObject*			  LayerPtr = Layer.Get();
 			if (!BasePtr || !LayerPtr || BaseZ.Num() != Legs.Num())
@@ -726,7 +725,7 @@ namespace RammsLevel
 				FLiftLeg& Leg = Legs[Index];
 				float	  Baseline = 0.0f;
 				BasePtr->GetMotorCommand(Leg.Motor, Baseline);
-				OutDz.Add(Leg.HeightAt(Told[Index]) - Leg.HeightAt(Baseline));
+				OutDz.push_back(Leg.HeightAt(Told[Index]) - Leg.HeightAt(Baseline));
 				// The offsets it now has are the ones it is meant to carry.
 				Leg.bHasBaseline = true;
 				Leg.bOffsetOn = true;
@@ -812,7 +811,7 @@ namespace RammsLevel
 
 	void WheelLoadsByPlace(const FRammsGroundSupport& Support, TConstArrayView<FVector> Centres, TConstArrayView<double> RadiiCm, FLegValues& OutN)
 	{
-		OutN.Init(0.0, Centres.Num());
+		OutN.assign(Centres.Num(), 0.0);
 		const auto Take = [&](const FRammsWheelGround& Body) {
 			// (What the ground carries of it: a wheel pushed against a kerb's face or a wall bears on no ground.)
 			const double LoadN = GroundLoadN(Body);

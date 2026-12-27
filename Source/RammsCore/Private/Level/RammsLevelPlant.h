@@ -3,7 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "Level/RammsLevelTypes.h"
+#include "Level/RammsLevelLaw.h"
 #include "Templates/UniquePtr.h"
 
 class URammsCurbNegotiationController;
@@ -16,7 +16,7 @@ struct FRammsWheelGround;
 /**
  * The robot as the level assist's law sees it: a set of legs, each with a
  * height, a travel and a rate, and the motors those heights are made with.
- * The law (FLaw::Step) works in leg heights only; a plant turns the robot's
+ * The law (rammp::level::Law::step) works in leg heights only; a plant turns the robot's
  * joints into those heights and the law's height offsets back into motor
  * command offsets (URammsRobotBaseComponent::SetMotorCommandOffset). One kind
  * of plant per kind of robot; the level assist's component picks the kind by
@@ -31,7 +31,7 @@ namespace RammsLevel
 	using FPlantLegs = TArray<FLegReach, TInlineAllocator<8>>;
 	using FPlantPoints = TArray<FClearancePoint, TInlineAllocator<8>>;
 
-	/** A leg's load (FLegReach::LoadN) is asked of the robot's backend as its
+	/** A leg's load (FLegReach::load_n) is asked of the robot's backend as its
 	 *  mean over this long (s of the physics): one step's contact force is as
 	 *  much the solver's as the ground's. */
 	constexpr float LegLoadWindowSeconds = 0.1f;
@@ -63,7 +63,7 @@ namespace RammsLevel
 	 * too steep for that -- a kerb's face, a wall, a door a raised wheel is
 	 * pushed against is not ground under it, and no ride height clears it.
 	 * Where the backend does not say what surface it is (a zero normal), all
-	 * of its force. A leg's FLegReach::LoadN is made of this.
+	 * of its force. A leg's FLegReach::load_n is made of this.
 	 */
 	double GroundLoadN(const FRammsWheelGround& Body);
 
@@ -137,8 +137,8 @@ namespace RammsLevel
 		 * The legs now, in a fixed order: each one's place, its height at its
 		 * baseline command and as its joints measure it, its travel and its
 		 * rate, and the load the ground bears on its wheels where the robot's
-		 * backend says what it stands on (LoadN; else left as "cannot say")
-		 * (bSupport, BaselineClearanceCm and GroundRiseCm are the law's to
+		 * backend says what it stands on (load_n; else left as "cannot say")
+		 * (support, baseline_clearance_cm and ground_rise_cm are the law's to
 		 * fill). Also
 		 * notes each motor's baseline, for FoldOrZero. False when a leg's
 		 * joints cannot be turned into a height (its linkage does not close):
@@ -147,7 +147,7 @@ namespace RammsLevel
 		virtual bool MeasureLegs(FPlantLegs& OutLegs) = 0;
 
 		/**
-		 * Where the flat ground lies under each leg (FLegReach::StanceGroundZ
+		 * Where the flat ground lies under each leg (FLegReach::stance_ground_z
 		 * of Legs, the legs of the last MeasureLegs in its order) with the
 		 * legs at the heights Z (cm) in place of their baselines: for judging
 		 * who stands in a stance the legs are not in (a hand-back's, which is
@@ -161,10 +161,10 @@ namespace RammsLevel
 
 		/**
 		 * Where the robot's weight is, as of the last MeasureLegs, for a plant
-		 * that worked the legs' StanceGroundZ out from it (StanceGround): the
+		 * that worked the legs' stance_ground_z out from it (rammp::level::stance_ground): the
 		 * centre of mass on the chassis (cm). The law then holds a carried leg
 		 * clear of a stance ground that rises under it and works that ground
-		 * out again with the leg where it is held (FInputs::bStanceCentre).
+		 * out again with the leg where it is held (FInputs::stance_centre).
 		 * False for a plant that does not, or whose legs are pairs.
 		 */
 		virtual bool StanceCentre(FVector2D& OutXY) const { return false; }
@@ -218,7 +218,7 @@ namespace RammsLevel
 
 		// ---- adopting a pose after a take-over ----
 		// A taker hands the legs back in a pose of its own. The part of that
-		// pose that is levelling (PlanAdoption: the plane by which it differs
+		// pose that is levelling (rammp::level::plan_adoption: the plane by which it differs
 		// from the stance the legs go to next) is taken back out of the
 		// baselines and becomes the offsets, the motors told nothing; the three
 		// below are the plant's part of that. When any of them cannot, the

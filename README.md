@@ -99,6 +99,16 @@ executor from this source as a command-line program, runs their automation
 tests, and plans and dry-runs a crossing per core. Every pull request that
 touches the source runs those tests there.
 
+### The self-levelling law
+
+What keeps the base level is a library of its own, [rammp-mobility](https://github.com/rammp-org/rammp-mobility): plain C++ that runs the same in Unreal, in a parallel simulation and on a robot's microcontroller. RammsCore has a copy of it, in `Source/RammsCore/Private/ThirdParty/rammp-mobility`, that is not to be edited here. A change to the law is made and tested there; then, in this repository:
+
+```sh
+python Scripts/sync_rammp_mobility.py --rammp-mobility main
+```
+
+What is RammsCore's own is all around it: `URammsLevelAssistComponent` (the switch, the claims on the motors, hand-overs), the plants that make a robot's joints into the law's legs, and the attitude sources (`Private/Level`).
+
 ## Components
 
 ### Mobility

@@ -13,9 +13,12 @@
 
 class URammsRobotBaseComponent;
 struct FRammsDriveStance;
+namespace rammp::level
+{
+	struct Adoption;
+} // namespace rammp::level
 namespace RammsLevel
 {
-	struct FAdoption;
 	struct FAssistRuntime;
 } // namespace RammsLevel
 
@@ -30,8 +33,9 @@ namespace RammsLevel
  * (ClaimCommandOffsetLayer / SetMotorCommandOffset), which it alone holds, and
  * the base tells each leg motor baseline plus offset once a frame.
  *
- * This component is a thin shell. The law is plain C++ in Private/Level
- * (RammsLevel::FLaw::Step, with its state machine RammsLevel::FArbiter): each
+ * This component is a thin shell. The law is a library of its own, plain C++
+ * (rammp-mobility, in Private/ThirdParty: rammp::level::Law::step, with its
+ * state machine rammp::level::Arbiter): each
  * tick the shell reads the chassis' attitude and the legs (a plant,
  * RammsLevel::IPlant, picked by which sibling describes the robot: the Gen2
  * curb controller's legs, or the Gen1 curb controller's lifts -- two drive
@@ -327,13 +331,13 @@ private:
 	 *  plane a hand-back took back out of the legs' commands (AdoptPose);
 	 *  HandingBack: the taker making a hand-back in this call, whose own
 	 *  drive mode, still the active one, is no reason to let go or stand by. */
-	void StepLaw(double Dt, bool bYield, bool bResume, const RammsLevel::FAdoption* Adoption = nullptr, const UObject* HandingBack = nullptr);
+	void StepLaw(double Dt, bool bYield, bool bResume, const rammp::level::Adoption* Adoption = nullptr, const UObject* HandingBack = nullptr);
 
 	/** A hand-back's plane, taken back out of the legs' commands: against
 	 *  NextStance, or with none against the commands the last fold remembered.
 	 *  False, with nothing changed, when there is none to take (switched off,
 	 *  not standing by, the legs' offsets not held) or it cannot be worked out. */
-	bool AdoptPose(const FRammsDriveStance* NextStance, RammsLevel::FAdoption& OutAdoption);
+	bool AdoptPose(const FRammsDriveStance* NextStance, rammp::level::Adoption& OutAdoption);
 
 	/** A seat trim that was folded into the seat tilt's command for a taker
 	 *  that never wrote the tilt after all, taken back out as the seat's

@@ -4,3 +4,5 @@ repos:
     hooks:
     -   id: clang-format
         types_or: [c++, c]
+        # A copy of another repository's files (Scripts/sync_rammp_mobility.py), as they are there.
+        exclude: ^Source/RammsCore/Private/ThirdParty/rammp-mobility/
