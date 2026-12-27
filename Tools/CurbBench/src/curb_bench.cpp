@@ -12,10 +12,10 @@
 #include "HAL/PlatformTime.h"
 #include "planner_input.h"
 
+#include <cctype>
 #include <condition_variable>
 #include <iostream>
 #include <map>
-#include <sstream>
 #include <stdexcept>
 #include <thread>
 
@@ -104,15 +104,37 @@ namespace
 	public:
 		explicit FCase(const std::string& Line)
 		{
-			std::stringstream In(Line);
-			for (std::string Word; In >> Word;)
+			// Words apart by spaces, but for what is in quotes: robot="C:/Unreal Projects/a.planin".
+			std::string Word;
+			bool		bQuoted = false;
+			for (const char C : Line + " ")
 			{
-				const std::size_t At = Word.find('=');
-				if (At == std::string::npos)
+				if (C == '"')
 				{
-					throw std::runtime_error("'" + Word + "' is not key=value");
+					bQuoted = !bQuoted;
 				}
-				Values[Word.substr(0, At)] = Word.substr(At + 1);
+				else if (bQuoted || !std::isspace(static_cast<unsigned char>(C)))
+				{
+					Word += C;
+				}
+				else if (!Word.empty())
+				{
+					const std::size_t At = Word.find('=');
+					if (At == std::string::npos)
+					{
+						throw std::runtime_error("'" + Word + "' is not key=value");
+					}
+					const std::string Key = Word.substr(0, At);
+					if (At + 1 == Word.size() || !Values.emplace(Key, Word.substr(At + 1)).second)
+					{
+						throw std::runtime_error("'" + Key + (At + 1 == Word.size() ? "=' has no value" : "' is given twice"));
+					}
+					Word.clear();
+				}
+			}
+			if (bQuoted)
+			{
+				throw std::runtime_error("a quote is not closed");
 			}
 		}
 		bool		Has(const char* Key) const { return Values.count(Key) != 0; }
@@ -136,7 +158,7 @@ namespace
 			}
 			char*		 End = nullptr;
 			const double N = std::strtod(V.c_str(), &End);
-			if (*End)
+			if (*End || !std::isfinite(N))
 			{
 				throw std::runtime_error(std::string(Key) + "=" + V + " is not a number");
 			}
@@ -177,38 +199,21 @@ namespace
 		return FMath::DegreesToRadians(Deg);
 	}
 
-	/** Stand the robot, as it stood on its own near surface, on a curb of the case's: at the world's origin, heading +X. */
+	/** The curb of the case, with the robot standing before it. */
 	void Place(FCase& C, FPlannerInput& In)
 	{
-		const double	Step = C.Number("step"), A = Rad(C.Number("approach"));
-		const FVector2D N(std::cos(A), std::sin(A)), E(-N.Y, N.X);
-		const double	Height = In.OriginZ - In.Terrain.Near.HeightAt(In.Origin);
-		const FVector2D NearG = N * std::tan(Rad(C.Number("near_rise"))) + E * std::tan(Rad(C.Number("near_side")));
-		const FVector2D FarG = N * std::tan(Rad(C.Number("far_rise"))) + E * std::tan(Rad(C.Number("far_side")));
-		const FVector2D At(C.Number("gap", 120.0), 0.0);
-
-		FRammsCurbTerrain T;
-		T.bValid = true;
-		T.EdgeNormal = N;
-		T.EdgeDirection = E;
-		T.ApproachAngleDeg = static_cast<float>(FMath::RadiansToDegrees(A));
-		T.Near.Gradient = NearG;
-		T.EdgePoint = FVector(At, T.Near.HeightAt(At));
-		T.Far.Origin = FVector(At, T.EdgePoint.Z + Step);
-		T.Far.Gradient = FarG;
-		T.StepHeightCm = static_cast<float>(Step);
-		const double Half = 45.0; // the stretch of edge under the robot, either side
-		T.StepHeightRangeCm = FVector2D(FMath::Min(T.StepAt(-Half), T.StepAt(Half)), FMath::Max(T.StepAt(-Half), T.StepAt(Half)));
-		T.FarDepthCm = static_cast<float>(C.Number("far_depth", 300.0));
-		In.Terrain = T;
-
-		In.Origin = FVector2D::ZeroVector;
-		In.Heading = FVector2D(1.0, 0.0);
-		In.OriginZ = Height * std::sqrt(1.0 + NearG.SizeSquared()); // as far from the plane as it was, its legs as they were
-		In.AttitudeDeg = FVector2D(FMath::RadiansToDegrees(std::atan(NearG.X)),
-			FMath::RadiansToDegrees(std::atan2(NearG.Y, std::sqrt(1.0 + NearG.X * NearG.X))));
-		In.EntrySpeedCmS = 0.0;
-		In.bOnTheMove = false;
+		CurbBench::FCurb Curb;
+		Curb.StepCm = C.Number("step");
+		Curb.ApproachDeg = C.Number("approach");
+		Curb.GapCm = C.Number("gap", Curb.GapCm);
+		Curb.FarDepthCm = C.Number("far_depth", Curb.FarDepthCm);
+		Curb.NearDeg = FVector2D(C.Number("near_rise"), C.Number("near_side"));
+		Curb.FarDeg = FVector2D(C.Number("far_rise"), C.Number("far_side"));
+		if (std::fabs(Curb.GapCm) > 2000.0 || std::fabs(Curb.StepCm) > 200.0)
+		{
+			throw std::runtime_error("a curb this far off, or this high, is none to plan for (gap=, step=: cm)");
+		}
+		CurbBench::StandBefore(Curb, In);
 	}
 
 	/** What the case has otherwise than the recording. */
@@ -225,7 +230,7 @@ namespace
 		}
 		for (const auto& [Name, Value] : C.Prefixed("T."))
 		{
-			if (!CurbBench::SetTuning(In.Tuning, Name, Value))
+			if (Value.find("inf") != std::string::npos || !CurbBench::SetTuning(In.Tuning, Name, Value))
 			{
 				throw std::runtime_error("no tuning T." + Name + "=" + Value);
 			}
@@ -372,12 +377,11 @@ int main(int argc, char** argv)
 		}
 		const std::size_t At = Value.find('=');
 		IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Value.substr(0, At).c_str());
-		if (!Var || At == std::string::npos)
+		if (!Var || At == std::string::npos || !Var->SetText(Value.c_str() + At + 1))
 		{
-			std::fprintf(stderr, "no console variable %s\n", Value.c_str());
+			std::fprintf(stderr, Var ? "%s is no value for it\n" : "no console variable %s\n", Value.c_str());
 			return 2;
 		}
-		Var->Set(std::strtod(Value.c_str() + At + 1, nullptr));
 	}
 
 	std::vector<std::string>			 Cases;
@@ -411,11 +415,13 @@ int main(int argc, char** argv)
 	std::atomic<std::size_t> Next{ 0 };
 	std::mutex				 Lock;
 	std::size_t				 Written = 0;
+	bool					 bWrong = false;
 	auto					 Work = [&]() {
 		for (std::size_t i = Next++; i < Cases.size(); i = Next++)
 		{
 			std::string					R = Run(Cases[i], Robots);
 			std::lock_guard<std::mutex> Held(Lock);
+			bWrong |= R.find("\"error\":") != std::string::npos;
 			Results[i] = std::move(R);
 			Done[i] = 1;
 			for (; Written < Cases.size() && Done[Written]; ++Written)
@@ -436,5 +442,5 @@ int main(int argc, char** argv)
 	{
 		T.join();
 	}
-	return 0;
+	return bWrong ? 3 : 0; // (3: all told, some of them errors)
 }

@@ -13,7 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cassert>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdarg>
@@ -29,6 +29,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -37,6 +38,15 @@
 #include <vector>
 
 // --- What Unreal's build and its header tool take care of ---------------------
+
+/** What Unreal stops the editor on (a check, an index out of an array) is an exception here, in every build: a crossing that runs into
+ *  one ends as an error of its own, and never goes on with what it read. */
+[[noreturn]] inline void ShimWrong(const char* What, const char* File, int Line)
+{
+	const std::string Path(File);
+	throw std::logic_error("check failed: " + std::string(What) + " (" + Path.substr(Path.find_last_of("/\\") + 1) + ":" + std::to_string(Line) + ")");
+}
+#define SHIM_CHECK(X) ((X) ? static_cast<void>(0) : ShimWrong(#X, __FILE__, __LINE__))
 
 #define WITH_DEV_AUTOMATION_TESTS 1
 #define WITH_EDITOR 0
@@ -51,17 +61,44 @@
 #define UPROPERTY(...)
 #define UFUNCTION(...)
 #define UMETA(...)
-#define GENERATED_BODY(...)
+#define SHIM_BODY_(A, B, C, D) A##B##C##D
+#define SHIM_BODY(A, B, C, D) SHIM_BODY_(A, B, C, D)
+#define GENERATED_BODY(...) SHIM_BODY(CURRENT_FILE_ID, _, __LINE__, _GENERATED_BODY)
+#define GENERATED_UCLASS_BODY(...) GENERATED_BODY()
 
 #define FORCEINLINE inline
 #define FORCENOINLINE
 #define TEXT(X) X
-#define check(X) assert(X)
-#define checkf(X, ...) assert(X)
+#define check(X) SHIM_CHECK(X)
+#define checkf(X, ...) SHIM_CHECK(X)
 #define ensure(X) (!!(X))
 #define ensureMsgf(X, ...) (!!(X))
+#define UTF8_TO_TCHAR(S) (S)
+#define TCHAR_TO_UTF8(S) (S)
+#define TCHAR_TO_ANSI(S) (S)
+#define ANSI_TO_TCHAR(S) (S)
+#define THIRD_PARTY_INCLUDES_START
+#define THIRD_PARTY_INCLUDES_END
 #define UE_ARRAY_COUNT(A) (sizeof(A) / sizeof((A)[0]))
-#define UE_LOG(...)
+/** What is logged goes to stderr, as far as GShimLog lets it: 0 nothing, 1 errors, 2 warnings, 3 display, 4 all. */
+#define UE_LOG(Category, Verbosity, Format, ...)                                        \
+	do                                                                                  \
+	{                                                                                   \
+		if (ShimLogLevel::Verbosity <= GShimLog)                                        \
+		{                                                                               \
+			ShimLogLine(#Category, FString::Printf(Format __VA_OPT__(, ) __VA_ARGS__)); \
+		}                                                                               \
+	}                                                                                   \
+	while (false)
+#define UE_CLOG(When, Category, Verbosity, Format, ...)         \
+	do                                                          \
+	{                                                           \
+		if (When)                                               \
+		{                                                       \
+			UE_LOG(Category, Verbosity, Format, ##__VA_ARGS__); \
+		}                                                       \
+	}                                                           \
+	while (false)
 #define DEFINE_LOG_CATEGORY_STATIC(...) static_assert(true)
 #define DECLARE_LOG_CATEGORY_EXTERN(...) static_assert(true)
 #define UE_PI (3.1415926535897932)
@@ -75,6 +112,8 @@
 #define UE_KINDA_SMALL_NUMBER (1.e-4f)
 #define UE_DOUBLE_SMALL_NUMBER (1.e-8)
 #define UE_DOUBLE_KINDA_SMALL_NUMBER (1.e-4)
+#define UE_BIG_NUMBER (3.4e+38f)
+#define BIG_NUMBER UE_BIG_NUMBER
 #define SMALL_NUMBER UE_SMALL_NUMBER
 #define KINDA_SMALL_NUMBER UE_KINDA_SMALL_NUMBER
 #define PI UE_PI
@@ -91,7 +130,10 @@ using uint64 = unsigned long long;
 using SIZE_T = std::size_t;
 using TCHAR = char;
 
-constexpr int32 INDEX_NONE = -1;
+constexpr int32	 INDEX_NONE = -1;
+constexpr uint64 MAX_uint64 = ~0ull;
+constexpr uint32 MAX_uint32 = ~0u;
+constexpr int32	 MAX_int32 = 0x7fffffff;
 
 enum class EAllowShrinking : uint8
 {
@@ -154,6 +196,7 @@ struct FMemory
 
 // --- Numbers --------------------------------------------------------------------
 
+struct FVector2D;
 struct FMath
 {
 	template <typename A, typename B>
@@ -325,6 +368,64 @@ struct FMath
 		}
 		return A;
 	}
+	static double UnwindDegrees(double A)
+	{
+		while (A > 180.0)
+		{
+			A -= 360.0;
+		}
+		while (A < -180.0)
+		{
+			A += 360.0;
+		}
+		return A;
+	}
+	static double FindDeltaAngleDegrees(double From, double To)
+	{
+		return UnwindDegrees(To - From);
+	}
+	static double Frac(double X)
+	{
+		return X - std::floor(X);
+	}
+	template <typename T, typename U>
+	static T FInterpTo(T Current, T Target, U DeltaTime, U Speed)
+	{
+		if (Speed <= 0)
+		{
+			return Target;
+		}
+		const T Dist = Target - Current;
+		return Square(Dist) < 1.e-8f ? Target : Current + Dist * Clamp<T>(static_cast<T>(DeltaTime * Speed), T(0), T(1));
+	}
+	template <typename T, typename U>
+	static T FInterpConstantTo(T Current, T Target, U DeltaTime, U Speed)
+	{
+		const T Dist = Target - Current;
+		return Square(Dist) < 1.e-8f ? Target : Current + Clamp<T>(Dist, static_cast<T>(-Speed * DeltaTime), static_cast<T>(Speed * DeltaTime));
+	}
+	static double GetMappedRangeValueClamped(const FVector2D& In, const FVector2D& Out, double V);
+	static bool	  IsWithinInclusive(double X, double Lo, double Hi)
+	{
+		return X >= Lo && X <= Hi;
+	}
+	static int32 CountBits(uint64 V)
+	{
+		return static_cast<int32>(std::popcount(static_cast<std::uint64_t>(V)));
+	}
+	static double SmoothStep(double A, double B, double X)
+	{
+		if (X < A)
+		{
+			return 0.0;
+		}
+		if (X >= B)
+		{
+			return 1.0;
+		}
+		const double U = (X - A) / (B - A);
+		return U * U * (3.0 - 2.0 * U);
+	}
 	static double FindDeltaAngleRadians(double From, double To)
 	{
 		return UnwindRadians(To - From);
@@ -441,6 +542,10 @@ struct FVector
 	static constexpr double	 DotProduct(const FVector& A, const FVector& B) { return A | B; }
 	static constexpr FVector CrossProduct(const FVector& A, const FVector& B) { return A ^ B; }
 	static double			 Distance(const FVector& A, const FVector& B) { return (A - B).Size(); }
+	static double			 Dist(const FVector& A, const FVector& B) { return (A - B).Size(); }
+	static double			 Dist2D(const FVector& A, const FVector& B) { return (A - B).Size2D(); }
+	static double			 DistSquared(const FVector& A, const FVector& B) { return (A - B).SizeSquared(); }
+	static FVector			 VectorPlaneProject(const FVector& V, const FVector& N) { return V - N * (V | N); }
 
 	constexpr double SizeSquared() const { return X * X + Y * Y + Z * Z; }
 	double			 Size() const { return std::sqrt(SizeSquared()); }
@@ -455,6 +560,29 @@ struct FVector
 		const double Sq = SizeSquared();
 		return Sq == 1.0 ? *this : (Sq < Tolerance ? FVector() : *this * (1.0 / std::sqrt(Sq)));
 	}
+	bool Normalize(double Tolerance = 1e-8)
+	{
+		const double Sq = SizeSquared();
+		if (Sq > Tolerance)
+		{
+			*this = *this * (1.0 / std::sqrt(Sq));
+			return true;
+		}
+		return false;
+	}
+	/** Turned about Axis (a unit vector) by Degrees. */
+	FVector RotateAngleAxis(double Degrees, const FVector& Axis) const
+	{
+		const double S = std::sin(Degrees * UE_DOUBLE_PI / 180.0), C = std::cos(Degrees * UE_DOUBLE_PI / 180.0);
+		const double XX = Axis.X * Axis.X, YY = Axis.Y * Axis.Y, ZZ = Axis.Z * Axis.Z, XY = Axis.X * Axis.Y, YZ = Axis.Y * Axis.Z, ZX = Axis.Z * Axis.X;
+		const double XS = Axis.X * S, YS = Axis.Y * S, ZS = Axis.Z * S, OMC = 1.0 - C;
+		return FVector((OMC * XX + C) * X + (OMC * XY - ZS) * Y + (OMC * ZX + YS) * Z, (OMC * XY + ZS) * X + (OMC * YY + C) * Y + (OMC * YZ - XS) * Z,
+			(OMC * ZX - YS) * X + (OMC * YZ + XS) * Y + (OMC * ZZ + C) * Z);
+	}
+	FVector		  GetSafeNormal2D(double Tolerance = 1e-8) const { return FVector(X, Y, 0.0).GetSafeNormal(Tolerance); }
+	double		  SizeSquared2D() const { return X * X + Y * Y; }
+	double		  GetAbsMax() const { return FMath::Max(FMath::Max(std::fabs(X), std::fabs(Y)), std::fabs(Z)); }
+	class FString ToString() const;
 };
 inline constexpr FVector operator*(double S, const FVector& V)
 {
@@ -462,6 +590,30 @@ inline constexpr FVector operator*(double S, const FVector& V)
 }
 inline FVector2D::FVector2D(const FVector& V)
 	: X(V.X), Y(V.Y) {}
+struct FVector2f
+{
+	float X = 0.0f;
+	float Y = 0.0f;
+	constexpr FVector2f() = default;
+	constexpr FVector2f(float InX, float InY)
+		: X(InX), Y(InY) {}
+	explicit FVector2f(const FVector2D& V)
+		: X(static_cast<float>(V.X)), Y(static_cast<float>(V.Y)) {}
+	FVector2f operator+(const FVector2f& V) const { return { X + V.X, Y + V.Y }; }
+	FVector2f operator-(const FVector2f& V) const { return { X - V.X, Y - V.Y }; }
+	FVector2f operator*(float S) const { return { X * S, Y * S }; }
+};
+struct FVector3f
+{
+	float X = 0.0f;
+	float Y = 0.0f;
+	float Z = 0.0f;
+	constexpr FVector3f() = default;
+	constexpr FVector3f(float InX, float InY, float InZ)
+		: X(InX), Y(InY), Z(InZ) {}
+	explicit FVector3f(const FVector& V)
+		: X(static_cast<float>(V.X)), Y(static_cast<float>(V.Y)), Z(static_cast<float>(V.Z)) {}
+};
 inline const FVector FVector::ZeroVector{ 0.0, 0.0, 0.0 };
 inline const FVector FVector::UpVector{ 0.0, 0.0, 1.0 };
 inline const FVector FVector::ForwardVector{ 1.0, 0.0, 0.0 };
@@ -508,6 +660,19 @@ struct FQuat
 	}
 	constexpr FVector UnrotateVector(const FVector& V) const { return Inverse().RotateVector(V); }
 	constexpr FVector operator*(const FVector& V) const { return RotateVector(V); }
+	FVector			  GetForwardVector() const { return RotateVector(FVector(1.0, 0.0, 0.0)); }
+	FVector			  GetRightVector() const { return RotateVector(FVector(0.0, 1.0, 0.0)); }
+	FVector			  GetUpVector() const { return RotateVector(FVector(0.0, 0.0, 1.0)); }
+	FVector			  GetAxisX() const { return GetForwardVector(); }
+	FVector			  GetAxisY() const { return GetRightVector(); }
+	FVector			  GetAxisZ() const { return GetUpVector(); }
+	FQuat			  GetNormalized() const
+	{
+		FQuat Q(*this);
+		Q.Normalize();
+		return Q;
+	}
+	struct FRotator Rotator() const; // Math/Transform.h
 };
 inline const FQuat FQuat::Identity{ 0.0, 0.0, 0.0, 1.0 };
 
@@ -541,6 +706,16 @@ struct TFixedAllocator
 
 template <typename T>
 class TArrayView;
+template <typename T>
+struct TObjectPtr;
+template <typename T>
+struct TShimPointer : std::is_pointer<T>
+{
+};
+template <typename T>
+struct TShimPointer<TObjectPtr<T>> : std::true_type
+{
+};
 
 /** An array; the first few of a TInlineAllocator's are in it. */
 template <typename T, typename Allocator = FDefaultAllocator>
@@ -614,12 +789,12 @@ public:
 	const T* GetData() const { return Data; }
 	T&		 operator[](int32 i)
 	{
-		assert(IsValidIndex(i));
+		SHIM_CHECK(IsValidIndex(i));
 		return Data[i];
 	}
 	const T& operator[](int32 i) const
 	{
-		assert(IsValidIndex(i));
+		SHIM_CHECK(IsValidIndex(i));
 		return Data[i];
 	}
 	T&		 Last(int32 Back = 0) { return (*this)[Count - 1 - Back]; }
@@ -739,17 +914,20 @@ public:
 	void Empty(int32 N = 0) { Reset(N); }
 	void Insert(const T& V, int32 At)
 	{
+		SHIM_CHECK(At >= 0 && At <= Count);
 		Add(V);
 		std::rotate(Data + At, Data + Count - 1, Data + Count);
 	}
 	void RemoveAt(int32 At, EAllowShrinking) { RemoveAt(At); }
 	void RemoveAt(int32 At, int32 N = 1, EAllowShrinking = EAllowShrinking::No)
 	{
+		SHIM_CHECK(At >= 0 && N >= 0 && At + N <= Count);
 		std::move(Data + At + N, Data + Count, Data + At);
 		Cut(Count - N);
 	}
 	void RemoveAtSwap(int32 At)
 	{
+		SHIM_CHECK(IsValidIndex(At));
 		if (At != Count - 1)
 		{
 			Data[At] = MoveTemp(Data[Count - 1]);
@@ -833,6 +1011,17 @@ public:
 	{
 		return Find(V) != INDEX_NONE;
 	}
+	template <typename U>
+	int32 IndexOfByKey(const U& V) const
+	{
+		return Find(V);
+	}
+	template <typename U>
+	T* FindByKey(const U& V)
+	{
+		const int32 i = Find(V);
+		return i == INDEX_NONE ? nullptr : Data + i;
+	}
 	template <typename Pred>
 	int32 IndexOfByPredicate(Pred P) const
 	{
@@ -893,7 +1082,7 @@ public:
 			return;
 		}
 		auto IsLess = [&L](const T& A, const T& B) {
-			if constexpr (std::is_pointer_v<T>)
+			if constexpr (TShimPointer<T>::value)
 			{
 				return L(*A, *B);
 			}
@@ -916,7 +1105,7 @@ public:
 	template <typename Less>
 	void StableSort(Less L)
 	{
-		if constexpr (std::is_pointer_v<T>)
+		if constexpr (TShimPointer<T>::value)
 		{
 			std::stable_sort(begin(), end(), [&L](const T& A, const T& B) { return L(*A, *B); });
 		}
@@ -1073,13 +1262,17 @@ public:
 	T*	  GetData() const { return Data; }
 	T&	  operator[](int32 i) const
 	{
-		assert(IsValidIndex(i));
+		SHIM_CHECK(IsValidIndex(i));
 		return Data[i];
 	}
 	T&		   Last(int32 Back = 0) const { return (*this)[Count - 1 - Back]; }
 	T*		   begin() const { return Data; }
 	T*		   end() const { return Data + Count; }
-	TArrayView Slice(int32 At, int32 N) const { return TArrayView(Data + At, N); }
+	TArrayView Slice(int32 At, int32 N) const
+	{
+		SHIM_CHECK(At >= 0 && N >= 0 && At + N <= Count);
+		return TArrayView(Data + At, N);
+	}
 	TArrayView Left(int32 N) const { return TArrayView(Data, FMath::Min(N, Count)); }
 	template <typename U>
 	bool Contains(const U& V) const
@@ -1156,42 +1349,101 @@ template <typename K, typename V>
 class TMap
 {
 public:
+	using FPair = TPair<K, V>;
+	TMap() = default;
+	TMap(std::initializer_list<FPair> L)
+	{
+		for (const FPair& P : L)
+		{
+			Add(P.Key, P.Value);
+		}
+	}
 	V& Add(const K& Key, const V& Value)
 	{
-		auto [It, bNew] = At.try_emplace(Key, static_cast<int32>(Pairs.size()));
-		if (bNew)
-		{
-			Pairs.emplace_back(Key, Value);
-		}
-		else
-		{
-			Pairs[It->second].Value = Value;
-		}
-		return Pairs[It->second].Value;
+		V& Slot = SlotOf(Key);
+		Slot = Value;
+		return Slot;
 	}
-	V& Add(const K& Key) { return Add(Key, V()); }
+	V& Add(const K& Key, V&& Value)
+	{
+		V& Slot = SlotOf(Key);
+		Slot = static_cast<V&&>(Value);
+		return Slot;
+	}
+	V& Add(const K& Key)
+	{
+		V& Slot = SlotOf(Key);
+		Slot = V();
+		return Slot;
+	}
+	template <typename... Args>
+	V& Emplace(const K& Key, Args&&... A)
+	{
+		V& Slot = SlotOf(Key);
+		Slot = V(static_cast<Args&&>(A)...);
+		return Slot;
+	}
 	V* Find(const K& Key)
 	{
 		auto It = At.find(Key);
 		return It == At.end() ? nullptr : &Pairs[It->second].Value;
 	}
 	const V* Find(const K& Key) const { return const_cast<TMap*>(this)->Find(Key); }
-	V&		 FindOrAdd(const K& Key)
+	V&		 FindChecked(const K& Key)
+	{
+		V* There = Find(Key);
+		SHIM_CHECK(There);
+		return *There;
+	}
+	const V& FindChecked(const K& Key) const
+	{
+		const V* There = Find(Key);
+		SHIM_CHECK(There);
+		return *There;
+	}
+	V& FindOrAdd(const K& Key) { return SlotOf(Key); }
+	V& FindOrAdd(const K& Key, const V& Else)
 	{
 		V* Found = Find(Key);
-		return Found ? *Found : Add(Key, V());
+		return Found ? *Found : Add(Key, Else);
 	}
 	V FindRef(const K& Key) const
 	{
 		const V* Found = Find(Key);
 		return Found ? *Found : V();
 	}
-	V&		 operator[](const K& Key) { return *Find(Key); }
-	const V& operator[](const K& Key) const { return *Find(Key); }
+	V FindRef(const K& Key, V Else) const
+	{
+		const V* Found = Find(Key);
+		return Found ? *Found : Else;
+	}
+	V&		 operator[](const K& Key) { return FindChecked(Key); }
+	const V& operator[](const K& Key) const { return FindChecked(Key); }
 	bool	 Contains(const K& Key) const { return At.count(Key) != 0; }
 	int32	 Num() const { return static_cast<int32>(Pairs.size()); }
 	bool	 IsEmpty() const { return Pairs.empty(); }
-	void	 Reset()
+	int32	 Remove(const K& Key)
+	{
+		auto It = At.find(Key);
+		if (It == At.end())
+		{
+			return 0;
+		}
+		Drop(It->second);
+		return 1;
+	}
+	bool RemoveAndCopyValue(const K& Key, V& Out)
+	{
+		V* Found = Find(Key);
+		if (!Found)
+		{
+			return false;
+		}
+		Out = MoveTemp(*Found);
+		Remove(Key);
+		return true;
+	}
+	void Reset()
 	{
 		At.clear();
 		Pairs.clear();
@@ -1204,33 +1456,195 @@ public:
 	}
 	void Append(const TMap& O)
 	{
-		for (const TPair<K, V>& P : O.Pairs)
+		for (const FPair& P : O.Pairs)
 		{
 			Add(P.Key, P.Value);
 		}
+	}
+	template <typename A>
+	int32 GetKeys(A& Out) const
+	{
+		Out.Reset();
+		for (const FPair& P : Pairs)
+		{
+			Out.Add(P.Key);
+		}
+		return Num();
+	}
+	template <typename A>
+	void GenerateKeyArray(A& Out) const
+	{
+		GetKeys(Out);
+	}
+	template <typename A>
+	void GenerateValueArray(A& Out) const
+	{
+		Out.Reset();
+		for (const FPair& P : Pairs)
+		{
+			Out.Add(P.Value);
+		}
+	}
+	template <typename F>
+	void KeySort(F&& Less)
+	{
+		std::stable_sort(Pairs.begin(), Pairs.end(), [&](const FPair& A, const FPair& B) { return Less(A.Key, B.Key); });
+		Index();
 	}
 	auto begin() { return Pairs.begin(); }
 	auto end() { return Pairs.end(); }
 	auto begin() const { return Pairs.begin(); }
 	auto end() const { return Pairs.end(); }
 
-private:
-	std::unordered_map<K, int32, TShimHash<K>> At;
-	std::vector<TPair<K, V>>				   Pairs;
-};
+	template <typename M, typename P>
+	class TIteratorOf
+	{
+	public:
+		explicit TIteratorOf(M& InMap)
+			: Map(InMap) {}
+		explicit	 operator bool() const { return i < Map.Num(); }
+		TIteratorOf& operator++()
+		{
+			++i;
+			return *this;
+		}
+		const K& Key() const { return Map.Pairs[i].Key; }
+		auto&	 Value() const { return Map.Pairs[i].Value; }
+		P&		 operator*() const { return Map.Pairs[i]; }
+		P*		 operator->() const { return &Map.Pairs[i]; }
+		void	 RemoveCurrent()
+		{
+			Map.Drop(i);
+			--i;
+		}
 
+	private:
+		M&	  Map;
+		int32 i = 0;
+	};
+	using TIterator = TIteratorOf<TMap, FPair>;
+	using TConstIterator = TIteratorOf<const TMap, const FPair>;
+	TIterator	   CreateIterator() { return TIterator(*this); }
+	TConstIterator CreateConstIterator() const { return TConstIterator(*this); }
+
+private:
+	V& SlotOf(const K& Key)
+	{
+		auto [It, bNew] = At.try_emplace(Key, static_cast<int32>(Pairs.size()));
+		if (bNew)
+		{
+			Pairs.emplace_back(Key, V());
+		}
+		return Pairs[It->second].Value;
+	}
+	void Drop(int32 i)
+	{
+		Pairs.erase(Pairs.begin() + i);
+		Index();
+	}
+	void Index()
+	{
+		At.clear();
+		for (int32 i = 0; i < Num(); ++i)
+		{
+			At[Pairs[i].Key] = i;
+		}
+	}
+	std::unordered_map<K, int32, TShimHash<K>> At;
+	std::vector<FPair>						   Pairs;
+};
+/** A set, walked likewise. */
 template <typename K>
 class TSet
 {
 public:
-	void  Add(const K& Key) { Keys.insert(Key); }
-	bool  Contains(const K& Key) const { return Keys.count(Key) != 0; }
-	int32 Num() const { return static_cast<int32>(Keys.size()); }
-	bool  IsEmpty() const { return Keys.empty(); }
-	void  Reset() { Keys.clear(); }
+	TSet() = default;
+	TSet(std::initializer_list<K> L)
+	{
+		for (const K& X : L)
+		{
+			Add(X);
+		}
+	}
+	template <typename A>
+	explicit TSet(const TArray<K, A>& L)
+	{
+		for (const K& X : L)
+		{
+			Add(X);
+		}
+	}
+	void Add(const K& Key, bool* bWas = nullptr)
+	{
+		const bool bIn = Map.Contains(Key);
+		if (bWas)
+		{
+			*bWas = bIn;
+		}
+		Map.FindOrAdd(Key);
+	}
+	template <typename A>
+	void Append(const A& L)
+	{
+		for (const K& X : L)
+		{
+			Add(X);
+		}
+	}
+	int32	 Remove(const K& Key) { return Map.Remove(Key); }
+	bool	 Contains(const K& Key) const { return Map.Contains(Key); }
+	const K* Find(const K& Key) const
+	{
+		const auto It = Map.At.find(Key);
+		return It == Map.At.end() ? nullptr : &Map.Pairs[It->second].Key;
+	}
+	int32	  Num() const { return Map.Num(); }
+	bool	  IsEmpty() const { return Map.IsEmpty(); }
+	void	  Reset() { Map.Reset(); }
+	void	  Empty(int32 = 0) { Map.Reset(); }
+	void	  Reserve(int32 N) { Map.Reserve(N); }
+	TArray<K> Array() const
+	{
+		TArray<K> Out;
+		Map.GetKeys(Out);
+		return Out;
+	}
+	class TIt
+	{
+	public:
+		typename std::vector<TPair<K, char>>::const_iterator It;
+		const K&											 operator*() const { return It->Key; }
+		TIt&												 operator++()
+		{
+			++It;
+			return *this;
+		}
+		bool operator!=(const TIt& O) const { return It != O.It; }
+	};
+	class TIterator
+	{
+	public:
+		explicit TIterator(TMap<K, char>& M)
+			: It(M.CreateIterator()) {}
+		explicit   operator bool() const { return static_cast<bool>(It); }
+		TIterator& operator++()
+		{
+			++It;
+			return *this;
+		}
+		const K& operator*() const { return It.Key(); }
+		const K* operator->() const { return &It.Key(); }
+		void	 RemoveCurrent() { It.RemoveCurrent(); }
+
+	private:
+		typename TMap<K, char>::TIterator It;
+	};
+	TIterator CreateIterator() { return TIterator(Map); }
+	TIt		  begin() const { return TIt{ Map.begin() }; }
+	TIt		  end() const { return TIt{ Map.end() }; }
 
 private:
-	std::unordered_set<K, TShimHash<K>> Keys;
+	TMap<K, char> Map;
 };
 
 template <typename A = FDefaultAllocator>
@@ -1240,11 +1654,19 @@ public:
 	void		   Init(bool bValue, int32 N) { Bits.assign(N, bValue ? 1 : 0); }
 	int32		   Num() const { return static_cast<int32>(Bits.size()); }
 	bool		   IsValidIndex(int32 i) const { return i >= 0 && i < Num(); }
-	unsigned char& operator[](int32 i) { return Bits[i]; }
-	bool		   operator[](int32 i) const { return Bits[i] != 0; }
-	void		   Reset() { Bits.clear(); }
-	void		   Empty() { Bits.clear(); }
-	int32		   CountSetBits() const { return static_cast<int32>(std::count(Bits.begin(), Bits.end(), 1)); }
+	unsigned char& operator[](int32 i)
+	{
+		SHIM_CHECK(IsValidIndex(i));
+		return Bits[i];
+	}
+	bool operator[](int32 i) const
+	{
+		SHIM_CHECK(IsValidIndex(i));
+		return Bits[i] != 0;
+	}
+	void  Reset() { Bits.clear(); }
+	void  Empty() { Bits.clear(); }
+	int32 CountSetBits() const { return static_cast<int32>(std::count(Bits.begin(), Bits.end(), 1)); }
 
 private:
 	std::vector<unsigned char> Bits;
@@ -1290,13 +1712,21 @@ public:
 		: Value(MoveTemp(V)) {}
 	bool	 IsSet() const { return Value.has_value(); }
 	explicit operator bool() const { return IsSet(); }
-	T&		 GetValue() { return *Value; }
-	const T& GetValue() const { return *Value; }
+	T&		 GetValue()
+	{
+		SHIM_CHECK(IsSet());
+		return *Value;
+	}
+	const T& GetValue() const
+	{
+		SHIM_CHECK(IsSet());
+		return *Value;
+	}
 	T		 Get(const T& Default) const { return Value ? *Value : Default; }
-	T&		 operator*() { return *Value; }
-	const T& operator*() const { return *Value; }
-	T*		 operator->() { return &*Value; }
-	const T* operator->() const { return &*Value; }
+	T&		 operator*() { return GetValue(); }
+	const T& operator*() const { return GetValue(); }
+	T*		 operator->() { return &GetValue(); }
+	const T* operator->() const { return &GetValue(); }
 	void	 Reset() { Value.reset(); }
 	template <typename... Args>
 	T& Emplace(Args&&... A)
@@ -1317,6 +1747,12 @@ public:
 	explicit TUniquePtr(T* P)
 		: Ptr(P) {}
 	TUniquePtr(TUniquePtr&&) = default;
+	template <typename U, typename = std::enable_if_t<std::is_convertible_v<U*, T*>>>
+	TUniquePtr(TUniquePtr<U>&& O)
+		: Ptr(O.Release())
+	{
+	}
+	T*			Release() { return Ptr.release(); }
 	TUniquePtr& operator=(TUniquePtr&&) = default;
 	TUniquePtr& operator=(std::nullptr_t)
 	{
@@ -1351,13 +1787,37 @@ public:
 	TSharedPtr() = default;
 	TSharedPtr(std::shared_ptr<T> P)
 		: Ptr(MoveTemp(P)) {}
-	bool IsValid() const { return Ptr != nullptr; }
-	T*	 Get() const { return Ptr.get(); }
-	T&	 operator*() const { return *Ptr; }
-	T*	 operator->() const { return Ptr.get(); }
+	TSharedPtr(std::nullptr_t) {}
+	template <typename U, typename = std::enable_if_t<std::is_convertible_v<U*, T*>>>
+	TSharedPtr(const TSharedPtr<U, Mode>& P)
+		: Ptr(P.Std())
+	{
+	}
+	bool					  IsValid() const { return Ptr != nullptr; }
+	explicit				  operator bool() const { return IsValid(); }
+	T*						  Get() const { return Ptr.get(); }
+	T&						  operator*() const { return *Ptr; }
+	T*						  operator->() const { return Ptr.get(); }
+	void					  Reset() { Ptr.reset(); }
+	TSharedPtr				  ToSharedRef() const { return *this; }
+	const std::shared_ptr<T>& Std() const { return Ptr; }
 
 private:
 	std::shared_ptr<T> Ptr;
+};
+template <typename T, ESPMode Mode = ESPMode::ThreadSafe>
+class TWeakPtr
+{
+public:
+	TWeakPtr() = default;
+	TWeakPtr(const TSharedPtr<T, Mode>& P)
+		: Ptr(P.Std()) {}
+	TSharedPtr<T, Mode> Pin() const { return TSharedPtr<T, Mode>(Ptr.lock()); }
+	bool				IsValid() const { return !Ptr.expired(); }
+	void				Reset() { Ptr.reset(); }
+
+private:
+	std::weak_ptr<T> Ptr;
 };
 template <typename T, ESPMode Mode = ESPMode::ThreadSafe>
 using TSharedRef = TSharedPtr<T, Mode>;
@@ -1410,6 +1870,7 @@ inline int ShimCompareNoCase(const char* A, const char* B)
 	}
 }
 
+inline std::size_t ShimHashNoCase(const FString& S);
 struct FCString
 {
 	static int32  Strcmp(const char* A, const char* B) { return std::strcmp(A, B); }
@@ -1512,6 +1973,99 @@ public:
 		return Case == ESearchCase::CaseSensitive ? Text.compare(0, S.Text.size(), S.Text) == 0
 												  : Lower(Text).compare(0, S.Text.size(), Lower(S.Text)) == 0;
 	}
+	bool EndsWith(const FString& S, ESearchCase::Type Case = ESearchCase::IgnoreCase) const
+	{
+		return Text.size() >= S.Text.size() && FString(Text.substr(Text.size() - S.Text.size())).StartsWith(S, Case);
+	}
+	FString ToLower() const { return FString(Lower(Text)); }
+	FString ToUpper() const
+	{
+		std::string S = Text;
+		for (char& C : S)
+		{
+			C = static_cast<char>(std::toupper(static_cast<unsigned char>(C)));
+		}
+		return FString(S);
+	}
+	FString TrimStartAndEnd() const
+	{
+		const std::size_t A = Text.find_first_not_of(" \t\r\n"), B = Text.find_last_not_of(" \t\r\n");
+		return A == std::string::npos ? FString() : FString(Text.substr(A, B - A + 1));
+	}
+	int32 Find(const FString& S, ESearchCase::Type Case = ESearchCase::IgnoreCase) const
+	{
+		const std::size_t At = Case == ESearchCase::CaseSensitive ? Text.find(S.Text) : Lower(Text).find(Lower(S.Text));
+		return At == std::string::npos ? INDEX_NONE : static_cast<int32>(At);
+	}
+	bool FindChar(char C, int32& At) const
+	{
+		const std::size_t F = Text.find(C);
+		At = F == std::string::npos ? INDEX_NONE : static_cast<int32>(F);
+		return F != std::string::npos;
+	}
+	bool FindLastChar(char C, int32& At) const
+	{
+		const std::size_t F = Text.rfind(C);
+		At = F == std::string::npos ? INDEX_NONE : static_cast<int32>(F);
+		return F != std::string::npos;
+	}
+	template <typename A>
+	int32 ParseIntoArray(TArray<FString, A>& Out, const char* By, bool bCull = true) const
+	{
+		Out.Reset();
+		const std::string D(By);
+		for (std::size_t At = 0; At <= Text.size();)
+		{
+			std::size_t End = Text.find(D, At);
+			End = End == std::string::npos ? Text.size() : End;
+			if (End > At || !bCull)
+			{
+				Out.Add(FString(Text.substr(At, End - At)));
+			}
+			At = End + D.size();
+		}
+		return Out.Num();
+	}
+	static FString FromInt(int32 V) { return Printf("%d", V); }
+	static FString SanitizeFloat(double V) { return Printf("%g", V); }
+	template <typename... Args>
+	void Appendf(const char* Fmt, Args... A)
+	{
+		*this += Printf(Fmt, A...);
+	}
+	void Append(const FString& S) { *this += S; }
+	void RemoveFromEnd(const FString& S) { Text = EndsWith(S) ? Text.substr(0, Text.size() - S.Text.size()) : Text; }
+	bool RemoveFromStart(const FString& S)
+	{
+		const bool b = StartsWith(S);
+		Text = b ? Text.substr(S.Text.size()) : Text;
+		return b;
+	}
+	char	operator[](int32 i) const { return Text[i]; }
+	FString Right(int32 N) const { return FString(N >= Len() ? Text : Text.substr(Text.size() - N)); }
+	FString LeftChop(int32 N) const { return Left(FMath::Max(0, Len() - N)); }
+	FString RightChop(int32 N) const { return Mid(N); }
+	bool	IsNumeric() const
+	{
+		char* End = nullptr;
+		std::strtod(Text.c_str(), &End);
+		return !Text.empty() && End && *End == 0;
+	}
+	int32 ReplaceInline(const char* What, const char* With, ESearchCase::Type = ESearchCase::IgnoreCase)
+	{
+		*this = Replace(What, With);
+		return 1;
+	}
+	FString Replace(const char* What, const char* With) const
+	{
+		std::string		  Out = Text;
+		const std::string A(What), B(With);
+		for (std::size_t At = A.empty() ? std::string::npos : Out.find(A); At != std::string::npos; At = Out.find(A, At + B.size()))
+		{
+			Out.replace(At, A.size(), B);
+		}
+		return FString(Out);
+	}
 	FString			   Left(int32 N) const { return FString(Text.substr(0, N)); }
 	FString			   Mid(int32 At, int32 N = std::numeric_limits<int32>::max()) const { return At >= Len() ? FString() : FString(Text.substr(At, N)); }
 	const std::string& Str() const { return Text; }
@@ -1539,13 +2093,27 @@ private:
 	std::string Text;
 };
 
+inline std::size_t ShimHashNoCase(const FString& S)
+{
+	std::size_t H = 1469598103934665603ull;
+	for (const char* C = *S; *C; ++C)
+	{
+		H = (H ^ static_cast<std::size_t>(std::tolower(static_cast<unsigned char>(*C)))) * 1099511628211ull;
+	}
+	return H;
+}
+
 class FName
 {
 public:
 	FName() = default;
 	FName(const char* S)
 		: Text(S && ShimCompareNoCase(S, "None") ? S : "") {}
+	explicit FName(const FString& S)
+		: FName(*S) {}
 	bool	IsNone() const { return Text.empty(); }
+	bool	IsValid() const { return true; }
+	bool	LexicalLess(const FName& O) const { return ShimCompareNoCase(Text.c_str(), O.Text.c_str()) < 0; }
 	FString ToString() const { return IsNone() ? FString("None") : FString(Text); }
 	bool	operator==(const FName& O) const { return ShimCompareNoCase(Text.c_str(), O.Text.c_str()) == 0; }
 	bool	operator!=(const FName& O) const { return !(*this == O); }
@@ -1554,6 +2122,19 @@ private:
 	std::string Text;
 };
 inline const FName NAME_None;
+template <>
+struct TShimHash<FString>
+{
+	std::size_t operator()(const FString& S) const { return ShimHashNoCase(S); }
+};
+template <>
+struct TShimHash<FName>
+{
+	std::size_t operator()(const FName& N) const { return ShimHashNoCase(N.ToString()); }
+};
+enum ENameNoneShim
+{
+};
 
 // --- Archives -------------------------------------------------------------------
 
@@ -1657,4 +2238,29 @@ FArchive& operator<<(FArchive& Ar, TBitArray<A>& V)
 	return Ar;
 }
 
+// --- The log ----------------------------------------------------------------------
+
+namespace ShimLogLevel
+{
+	enum
+	{
+		Fatal = 0,
+		Error = 1,
+		Warning = 2,
+		Display = 3,
+		Log = 4,
+		Verbose = 5,
+		VeryVerbose = 6
+	};
+} // namespace ShimLogLevel
+inline int	GShimLog = 1;
+inline void ShimLogLine(const char* Category, const FString& Line)
+{
+	std::fprintf(stderr, "%s: %s\n", Category, *Line);
+}
+
+#include "HAL/PlatformTime.h"
 #include "ShimEngine.h"
+#include "Math/Transform.h"
+#include "ShimImport.h"
+#include "ShimTable.h"

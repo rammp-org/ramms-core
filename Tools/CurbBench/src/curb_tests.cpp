@@ -29,6 +29,17 @@ int main(int argc, char** argv)
 			Parts.push_back(argv[i]);
 		}
 	}
+	// (A name that is none's: the tests asked for are not all there.)
+	bool bLost = false;
+	for (const std::string& P : Parts)
+	{
+		const auto& All = FAutomationTestBase::All();
+		if (std::none_of(All.begin(), All.end(), [&](const FAutomationTestBase* T) { return T->Name.find(P) != std::string::npos; }))
+		{
+			std::printf("no test is called %s\n", P.c_str());
+			bLost = true;
+		}
+	}
 	int Ran = 0, Failed = 0;
 	for (FAutomationTestBase* T : FAutomationTestBase::All())
 	{
@@ -42,7 +53,15 @@ int main(int argc, char** argv)
 			continue;
 		}
 		const double Began = FPlatformTime::Seconds();
-		const bool	 bOk = T->RunTest(FString()) && T->Errors.empty();
+		bool		 bOk = false;
+		try
+		{
+			bOk = T->RunTest(FString()) && T->Errors.empty();
+		}
+		catch (const std::exception& Wrong) // what Unreal would have stopped on
+		{
+			T->Errors.push_back(Wrong.what());
+		}
 		++Ran;
 		Failed += bOk ? 0 : 1;
 		std::printf("%s  %-70s %6.2f s\n", bOk ? "ok  " : "FAIL", T->Name.c_str(), FPlatformTime::Seconds() - Began);
@@ -60,5 +79,5 @@ int main(int argc, char** argv)
 		std::fflush(stdout);
 	}
 	std::printf("%d of %d tests passed\n", Ran - Failed, Ran);
-	return Failed ? 1 : 0;
+	return Failed || bLost || At == 0 ? 1 : 0;
 }

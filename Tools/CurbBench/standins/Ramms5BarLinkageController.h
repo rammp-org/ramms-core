@@ -2,7 +2,7 @@
 #pragma once
 #include "CoreMinimal.h"
 #include "Ramms5BarLinkageSpec.h"
-struct FShimDataTable
+struct FShimNoTable
 {
 	template <typename Row>
 	const Row* FindRow(const FName&, const FString&, bool) const
@@ -14,6 +14,6 @@ class URamms5BarLinkageController
 {
 public:
 	FRamms5BarLinkageSpec Linkage;
-	const FShimDataTable* KinematicTable = nullptr;
+	const FShimNoTable*	  KinematicTable = nullptr;
 	FName				  LinkageRow;
 };

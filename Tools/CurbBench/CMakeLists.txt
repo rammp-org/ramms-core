@@ -12,21 +12,23 @@ endif()
 
 set(CORE ${CMAKE_CURRENT_SOURCE_DIR}/../../Source/RammsCore)
 
-# Unreal's header tool writes a .generated.h for each header with reflected types. Nothing here needs what is in them.
-file(GLOB HEADERS ${CORE}/Public/*.h)
-foreach(H ${HEADERS})
-  get_filename_component(NAME ${H} NAME_WE)
-  file(WRITE ${CMAKE_BINARY_DIR}/generated/${NAME}.generated.h "#pragma once\n")
-endforeach()
+# What Unreal's header tool writes for each header with reflected types, as far as it is needed here (tools/reflect.py).
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/reflect.py ${CMAKE_BINARY_DIR}/generated ${CORE}/Public
+  COMMAND_ERROR_IS_FATAL ANY)
+file(GLOB REFLECTED CONFIGURE_DEPENDS ${CORE}/Public/*.h)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/reflect.py ${REFLECTED})
 
 set(PARTS Planner PlanTask Executor DryRun TerrainFit SpeedLaw RobotModel Seat Level LoadShare RunStats Safety Stick)
 list(TRANSFORM PARTS PREPEND ${CORE}/Private/Curb/RammsCurb OUTPUT_VARIABLE CURB_SOURCES)
 list(TRANSFORM CURB_SOURCES APPEND .cpp)
 add_library(ramms_curb STATIC ${CURB_SOURCES}
   ${CORE}/Private/Ramms4BarKinematics.cpp ${CORE}/Private/Ramms5BarKinematics.cpp ${CORE}/Private/RammsMotionProfile.cpp)
-# shim/ first: a few of RammsCore's own headers have a stand-in there too.
-target_include_directories(ramms_curb PUBLIC shim ${CORE}/Private ${CORE}/Public ${CMAKE_BINARY_DIR}/generated)
-if(NOT MSVC)
+# standins/ first: what the planner's files name of RammsCore's components, without the components.
+target_include_directories(ramms_curb PUBLIC standins shim ${CORE}/Private ${CORE}/Public ${CMAKE_BINARY_DIR}/generated)
+if(MSVC)
+  target_compile_options(ramms_curb PUBLIC /Zc:preprocessor /bigobj /utf-8 /W0)
+else()
   target_compile_options(ramms_curb PUBLIC -w -ffp-contract=off) # no fused multiply-adds: the same numbers on every processor
 endif()
 
@@ -50,13 +52,22 @@ find_package(Threads REQUIRED)
 add_executable(curb_bench src/curb_bench.cpp src/planner_input.cpp)
 target_link_libraries(curb_bench PRIVATE ramms_curb Threads::Threads)
 
-set(TESTS Planner Level LoadShare RunStats Safety Seat SpeedLaw Stability Terrain WalkShape)
-list(TRANSFORM TESTS PREPEND ${CORE}/Private/Tests/RammsCurb OUTPUT_VARIABLE TEST_SOURCES)
-list(TRANSFORM TEST_SOURCES APPEND Tests.cpp)
+# Every file of the curb's tests but those of what is not built here: the components that drive it, what is drawn, the editor's settings.
+# (A new one is built, or breaks the build.)
+file(GLOB TEST_SOURCES CONFIGURE_DEPENDS ${CORE}/Private/Tests/RammsCurb*.cpp)
+list(FILTER TEST_SOURCES EXCLUDE REGEX "RammsCurb(Assist|DebugView|Preferences|Stick|WheelFollow)Tests\\.cpp$")
 add_executable(curb_tests src/curb_tests.cpp ${TEST_SOURCES})
 target_link_libraries(curb_tests PRIVATE ramms_curb)
 
+# The stand-in itself, all of it (robot_host in ramms-sim builds on what the planner does not need), and the bench's curbs.
+add_executable(shim_tests src/shim_tests.cpp)
+target_link_libraries(shim_tests PRIVATE ramms_curb)
+add_executable(input_tests src/input_tests.cpp src/planner_input.cpp)
+target_link_libraries(input_tests PRIVATE ramms_curb)
+
 enable_testing()
+add_test(NAME shim_tests COMMAND shim_tests)
+add_test(NAME input_tests COMMAND input_tests)
 # In parts, for ctest -j: five minutes of work, most of it the planner's.
 foreach(PART RANGE 1 8)
   add_test(NAME curb_tests_${PART} COMMAND curb_tests -p ${PART}/8)

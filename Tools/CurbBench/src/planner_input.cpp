@@ -18,7 +18,7 @@ namespace CurbBench
 		{
 			char* End = nullptr;
 			Out = std::strtod(S.c_str(), &End);
-			return End != S.c_str() && *End == 0;
+			return End != S.c_str() && *End == 0 && !std::isnan(Out);
 		}
 		std::vector<double> Numbers(const std::string& S)
 		{
@@ -44,8 +44,14 @@ namespace CurbBench
 		}
 		bool SetField(bool& F, const std::string& S)
 		{
-			F = S == "1" || S == "true";
-			return F || S == "0" || S == "false";
+			double V = 0.0;
+			if (Parse(V, S))
+			{
+				F = V != 0.0;
+				return true;
+			}
+			F = S == "true" || S == "True";
+			return F || S == "false" || S == "False";
 		}
 		bool SetField(FVector2D& F, const std::string& S)
 		{
@@ -62,7 +68,7 @@ namespace CurbBench
 		bool SetField(ERammsCurbGait& F, const std::string& S)
 		{
 			F = S.find("PerAxle") != std::string::npos ? ERammsCurbGait::PerAxle : ERammsCurbGait::PerWheel;
-			return true;
+			return F == ERammsCurbGait::PerAxle || S.find("PerWheel") != std::string::npos;
 		}
 
 		const FField Fields[] = {
@@ -347,6 +353,53 @@ namespace CurbBench
 			return false;
 		}
 		return true;
+	}
+
+	namespace
+	{
+		double Rad(double Deg)
+		{
+			return FMath::DegreesToRadians(Deg);
+		}
+		/** The attitude (deg: X pitch, Y roll) of a base standing flat on a surface, heading that way. */
+		FVector2D FlatOn(const FVector2D& Gradient, const FVector2D& Heading)
+		{
+			const double Ahead = FVector2D::DotProduct(Gradient, Heading), Right = FVector2D::DotProduct(Gradient, FVector2D(-Heading.Y, Heading.X));
+			return FVector2D(FMath::RadiansToDegrees(std::atan(Ahead)), FMath::RadiansToDegrees(std::atan2(Right, std::sqrt(1.0 + Ahead * Ahead))));
+		}
+	} // namespace
+
+	void StandBefore(const FCurb& Curb, RammsCurb::FPlannerInput& In)
+	{
+		const double	A = Rad(Curb.ApproachDeg);
+		const FVector2D N(std::cos(A), std::sin(A)), E(-N.Y, N.X);
+		const double	Height = (In.OriginZ - In.Terrain.Near.HeightAt(In.Origin)) / std::sqrt(1.0 + In.Terrain.Near.Gradient.SizeSquared()); // off the plane
+		const FVector2D Off = In.AttitudeDeg - FlatOn(In.Terrain.Near.Gradient, In.Heading.GetSafeNormal());
+		const FVector2D NearG = N * std::tan(Rad(Curb.NearDeg.X)) + E * std::tan(Rad(Curb.NearDeg.Y));
+		const FVector2D FarG = N * std::tan(Rad(Curb.FarDeg.X)) + E * std::tan(Rad(Curb.FarDeg.Y));
+		const FVector2D At(Curb.GapCm, 0.0);
+
+		FRammsCurbTerrain T;
+		T.bValid = true;
+		T.EdgeNormal = N;
+		T.EdgeDirection = E;
+		T.ApproachAngleDeg = static_cast<float>(FMath::RadiansToDegrees(A));
+		T.Near.Gradient = NearG;
+		T.EdgePoint = FVector(At, T.Near.HeightAt(At));
+		T.Far.Origin = FVector(At, T.EdgePoint.Z + Curb.StepCm);
+		T.Far.Gradient = FarG;
+		T.StepHeightCm = static_cast<float>(Curb.StepCm);
+		const double Half = 45.0; // the stretch of edge under the robot, either side
+		T.StepHeightRangeCm = FVector2D(FMath::Min(T.StepAt(-Half), T.StepAt(Half)), FMath::Max(T.StepAt(-Half), T.StepAt(Half)));
+		T.FarDepthCm = static_cast<float>(Curb.FarDepthCm);
+		In.Terrain = T;
+
+		In.Origin = FVector2D::ZeroVector;
+		In.Heading = FVector2D(1.0, 0.0);
+		In.OriginZ = Height * std::sqrt(1.0 + NearG.SizeSquared()); // as far off it, its legs as they were
+		In.AttitudeDeg = FlatOn(NearG, In.Heading) + Off;
+		In.EntrySpeedCmS = 0.0;
+		In.bOnTheMove = false;
 	}
 
 	RammsCurb::FPlannerInput MadeUpRobot()
