@@ -289,6 +289,13 @@ namespace RammsCurb
 	/** A wheel down short of its window: its hard cap stops it this far (cm)
 	 *  short, so a stop braked onto the window's edge lands outside it. */
 	constexpr double StopShortCm = 0.1;
+	/** A robot standing this near (cm) short of a lift's position, braked to wait
+	 *  for that lift, begins it: the wheel's braking cap (StopShortCm, and
+	 *  TouchMarginCm for its walk) may stop it so with nothing left to wait for. */
+	constexpr double HeldShortCm = 1.0;
+	/** The traces on a surface, at least, for one of them to say that a wheel
+	 *  stands on something that the surface is not (FExecutor::IsOnBump). */
+	constexpr int32 MinProbesForBump = 4;
 	/** A walking centre wheel's room for its braking cap is looked for this far
 	 *  (cm of travel) past where the wheel would meet its window 1:1. */
 	constexpr double WalkedSearchCm = 40.0;
@@ -1128,6 +1135,9 @@ namespace RammsCurb
 		 *  centre wheel, or a lifting one still on the ground (ToCm: the room is
 		 *  to there past the edge -- its unloading room -- not to its window). */
 		double WalkedDistance(int32 Leg, const FExecMeasure& Measure, double OneToOneCm, double ToCm = TNumericLimits<double>::Max()) const;
+		/** Whether the trace under a wheel finds it on something: its surface there
+		 *  TerrainSeenCm and more above what the traces find of the rest of it. */
+		bool IsOnBump(int32 Leg, TConstArrayView<FTerrainProbe> Probes, const FTerrainCheck& Check) const;
 		/** Centre wheel Leg's fore/aft (chassis frame, cm; + forward) AheadCm
 		 *  more travel on, less where it is now -- at most what it can be, so the
 		 *  wheel is taken to reach any point ahead no later than it can: the walk
@@ -1652,6 +1662,8 @@ namespace RammsCurb
 		 *  (LandingToleranceCm over its surface), for this long (s). */
 		double FalseLoadN = 0.0;
 		double FalseLoadSeconds = 0.0;
+		/** ...and from the start of its way down, however high that is. */
+		bool bFalseLoadHigh = false;
 		/** The seat's platform measures this far (deg) nose-up of where it is
 		 *  held -- a linkage sagged under its load -- so the rider's mass
 		 *  stands aft of where the plan has it. */

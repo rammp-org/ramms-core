@@ -2465,14 +2465,35 @@ namespace RammsCurb
 			FMath::Max(0.1, M->NormalShare()), OneToOneCm, [&](double A) { return WalkAhead(Leg, Measure, A); });
 	}
 
+	bool FExecutor::IsOnBump(int32 Leg, TConstArrayView<FTerrainProbe> Probes, const FTerrainCheck& Check) const
+	{
+		const int32				 Plane = Wheels[Leg].Plane;
+		const FRammsCurbTerrain& Terrain = M->GetTerrain();
+		const auto&				 Surface = Plane == 1 ? Terrain.Far : Terrain.Near;
+		for (const FTerrainProbe& P : Probes)
+		{
+			if (P.Leg == Leg && P.bHit && FMath::Abs(P.AheadCm) < 1e-6 && Check.Probes[Plane] >= MinProbesForBump
+				&& P.Z - Surface.HeightAt(P.XY) > Check.MedianCm[Plane] + TerrainSeenCm)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
 	double WalkedRoomCm(double PastEdgeCm, double WindowCm, double Cos, double OneToOneCm, TFunctionRef<double(double)> Walk)
 	{
 		const double Most = OneToOneCm + WalkedSearchCm;
+		// The room taken 1:1 is the least there is, where it does not walk forward
+		// into its window within that. (TouchMarginCm less than a step past it
+		// was less: a robot braked to rest on that stood short of where the
+		// wheel lifts, and waited there for it to lift.)
+		const double Least = PastEdgeCm + (OneToOneCm + Walk(OneToOneCm)) * Cos <= WindowCm + 1e-6 ? OneToOneCm : 0.0;
 		for (double A = 0.0; A <= Most; A += TouchStepCm)
 		{
 			if (PastEdgeCm + (A + Walk(A)) * Cos >= WindowCm)
 			{
-				return FMath::Max(0.0, A - (A > OneToOneCm ? TouchMarginCm : 0.0));
+				return FMath::Max(Least, A - (A > OneToOneCm ? TouchMarginCm : 0.0));
 			}
 		}
 		return Most;
@@ -2662,6 +2683,22 @@ namespace RammsCurb
 		VHat = Measure.bSpeedValid ? FMath::Max(0.0, Measure.SpeedCmS) : VCmd;
 		const double V = FMath::Max(VHat, VCmd);
 
+		// What the traces make of the surfaces.
+		// (A landing wheel's own probes are the landing check's: it is set
+		// down where they look. The probes behind a wheel are swing
+		// clearance's, over a lip it has left: the terrain behind the robot
+		// -- a curb it has just climbed -- is none of the crossing's.)
+		TArray<FTerrainProbe, TInlineAllocator<48>> Probes;
+		for (const FTerrainProbe& Pr : Measure.Probes)
+		{
+			const ERammsCurbWheelState St = Wheels.IsValidIndex(Pr.Leg) ? Wheels[Pr.Leg].State : ERammsCurbWheelState::Planted;
+			if (Pr.AheadCm >= 0.0 && St != ERammsCurbWheelState::Planting && St != ERammsCurbWheelState::Loading)
+			{
+				Probes.Add(Pr);
+			}
+		}
+		const FTerrainCheck TC = CheckTerrain(Terrain, Probes, FVector2D::ZeroVector);
+
 		// Each wheel against the edge and the surface it follows; the biases.
 		// A surface's planted wheels' lowest bottom over its plane, whatever it
 		// is (the bias takes those near it), says how far above it they all
@@ -2684,7 +2721,10 @@ namespace RammsCurb
 			{
 				(W.Plane == 1 ? FarRes : NearRes).Add(static_cast<float>(W.RawBottomCm));
 			}
-			bAllCarry[W.Plane] = bAllCarry[W.Plane] && Measure.Legs[i].bLoad && CarryN > 0.0 && Measure.Legs[i].LoadN > CarryN;
+			// (Not a wheel that stands on something: where the trace under it finds
+			// it higher than the rest of its surface, that is not where the
+			// surface is.)
+			bAllCarry[W.Plane] = bAllCarry[W.Plane] && Measure.Legs[i].bLoad && CarryN > 0.0 && Measure.Legs[i].LoadN > CarryN && !IsOnBump(i, Probes, TC);
 			LowestRaw[W.Plane] = FMath::Min(LowestRaw[W.Plane], W.RawBottomCm);
 			++Standing[W.Plane];
 		}
@@ -2703,19 +2743,6 @@ namespace RammsCurb
 		// to cross, one off by more than ReplanTerrainCm is re-fitted and
 		// re-planned.
 		{
-			// (A landing wheel's own probes are the landing check's: it is set
-			// down where they look. The probes behind a wheel are swing
-			// clearance's, over a lip it has left: the terrain behind the robot
-			// -- a curb it has just climbed -- is none of the crossing's.)
-			TArray<FTerrainProbe, TInlineAllocator<48>> Probes;
-			for (const FTerrainProbe& Pr : Measure.Probes)
-			{
-				const ERammsCurbWheelState St = Wheels.IsValidIndex(Pr.Leg) ? Wheels[Pr.Leg].State : ERammsCurbWheelState::Planted;
-				if (Pr.AheadCm >= 0.0 && St != ERammsCurbWheelState::Planting && St != ERammsCurbWheelState::Loading)
-				{
-					Probes.Add(Pr);
-				}
-			}
 			// Once a wheel has begun to cross no re-plan is possible: a surface
 			// further off than a plane's bias takes up cannot be crossed on this
 			// plan either.
@@ -2723,7 +2750,6 @@ namespace RammsCurb
 			const double		Allowed = bBegun ? FMath::Min(static_cast<double>(T.TerrainMismatchCm), static_cast<double>(MaxPlaneBiasCm))
 												 : static_cast<double>(T.TerrainMismatchCm);
 			const double		Limit = Allowed + TerrainToleranceCm;
-			const FTerrainCheck TC = CheckTerrain(Terrain, Probes, FVector2D::ZeroVector);
 			if (TC.WorstLeg != INDEX_NONE && FMath::Abs(TC.WorstCm) > FMath::Abs(Counts.TerrainOffCm))
 			{
 				Counts.TerrainOffCm = TC.WorstCm;
@@ -3195,7 +3221,12 @@ namespace RammsCurb
 					// that its permit refuses waits, unblocked, as one on time does.
 					const bool bOnTick = !bOnPosition && S + TickLeadCm() >= P.SLiftStart;
 					const bool bOnTime = Level.bLevelled && VHat > 1.0 && SecondsTo(S + ToWindow) <= P.TLift;
-					if (!bOnPosition && !bOnTick && !bOnTime)
+					// Or the robot stands, braked to wait for this very lift, a little
+					// short of the plan's position (HeldShortCm): it comes no nearer
+					// with the wheel down, so the lift would wait on the travel and the
+					// travel on the lift.
+					const bool bHeldShort = !bOnPosition && bHolding && Diag.BrakingLeg == i && Diag.Braking < HoldSpeedCmS && S + HeldShortCm >= P.SLiftStart;
+					if (!bOnPosition && !bOnTick && !bOnTime && !bHeldShort)
 					{
 						break;
 					}
@@ -3210,10 +3241,11 @@ namespace RammsCurb
 						W.bBlocked = false;
 						W.BlockedWhy.Reset();
 						W.BlockedMarginSet = 0;
-						++(bOnPosition || bOnTick ? Counts.LiftsOnPosition : Counts.LiftsOnTime);
+						++(bOnPosition || bOnTick || bHeldShort ? Counts.LiftsOnPosition : Counts.LiftsOnTime);
 						SetState(i, ERammsCurbWheelState::Lifting,
-							bOnPosition	  ? FString::Printf(TEXT("on the plan's position (%.1f)"), P.SLiftStart)
-								: bOnTick ? FString::Printf(TEXT("on the plan's position (%.1f), the tick short of it"), P.SLiftStart)
+							bOnPosition		 ? FString::Printf(TEXT("on the plan's position (%.1f)"), P.SLiftStart)
+								: bOnTick	 ? FString::Printf(TEXT("on the plan's position (%.1f), the tick short of it"), P.SLiftStart)
+								: bHeldShort ? FString::Printf(TEXT("the robot standing for it, short of the plan's position (%.1f)"), P.SLiftStart)
 										  : FString::Printf(TEXT("ahead of the plan's position (%.1f): %.2f s to its window"), P.SLiftStart,
 												SecondsTo(S + ToWindow)));
 					}
@@ -5274,7 +5306,7 @@ namespace RammsCurb
 				  L.bLoad = Options.LoadNPerCm > 0.0;
 				  L.LoadN = Options.LoadNPerCm * FMath::Max(0.0, Shown[i] - LagZ[i]);
 				  if (Options.FalseLoadN != 0.0 && E.GetWheels().Num() == N && E.GetWheels()[i].State == ERammsCurbWheelState::Planting
-					  && E.GetWheels()[i].BottomCm <= T.LandingToleranceCm + TerrainToleranceCm)
+					  && (Options.bFalseLoadHigh || E.GetWheels()[i].BottomCm <= T.LandingToleranceCm + TerrainToleranceCm))
 				  {
 					  FalseLoadFor[i] += Dt;
 					  L.LoadN = FalseLoadFor[i] <= Options.FalseLoadSeconds ? Options.FalseLoadN : L.LoadN;
