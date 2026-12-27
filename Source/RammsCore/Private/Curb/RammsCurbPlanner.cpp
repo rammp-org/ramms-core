@@ -123,10 +123,11 @@ namespace
 		return FMath::Max(0.0, static_cast<double>(CVarCurbLandingApproach.GetValueOnAnyThread()));
 	}
 
-	TAutoConsoleVariable<float> CVarCurbTouchdownBand(TEXT("Ramms.Curb.TouchdownBandCm"), 0.0f,
-		TEXT("A wheel being set down comes through this band (cm) over the ground at TouchdownSpeed itself, rather than closing on "
-			 "the ground faster until it is there (0, the default): the leg's height is a frame old when its command goes out, so a "
-			 "command closing at speed when the wheel meets the ground presses it in at once. The planner times the landings with it."),
+	TAutoConsoleVariable<float> CVarCurbTouchdownBand(TEXT("Ramms.Curb.TouchdownBandCm"), 1.0f,
+		TEXT("A wheel being set down comes through this band (cm, 1 the default) over the ground at TouchdownSpeed itself, rather than "
+			 "closing on the ground faster until it is there (0, as before): the leg's height is a frame old when its command goes out, "
+			 "so a command closing at speed when the wheel meets the ground presses it in at once, and lifts the robot off its other "
+			 "wheels just as the rear ones are to come up. The planner times the landings with it."),
 		ECVF_Default);
 
 	TAutoConsoleVariable<float> CVarCurbPlantedWalkShare(TEXT("Ramms.Curb.PlantedWalkFloorShare"), 0.85f,

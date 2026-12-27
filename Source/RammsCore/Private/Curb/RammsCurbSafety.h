@@ -248,6 +248,15 @@ namespace RammsCurb
 	 */
 	FTerrainCheck CheckTerrain(const FRammsCurbTerrain& Terrain, TConstArrayView<FTerrainProbe> Probes, const FVector2D& BiasCm);
 
+	/** The probes on a surface, at least, for one of them to say that a wheel
+	 *  stands on something that the surface is not. */
+	constexpr int32 MinProbesForBump = 4;
+	/** Whether the probe under a wheel that stands on a surface (0 near, 1 far)
+	 *  finds it on something: the ground there more than TerrainSeenCm above
+	 *  what the probes make of the rest of the surface (CheckTerrain of the same
+	 *  probes, with no bias). */
+	bool IsOnBump(int32 Leg, int32 Plane, const FRammsCurbTerrain& Terrain, TConstArrayView<FTerrainProbe> Probes, const FTerrainCheck& Check);
+
 	/**
 	 * A lifted wheel's rim over the terrain the probes found under it (cm;
 	 * negative into it): its centre at CentreWorld, radius RadiusCm, rolling

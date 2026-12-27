@@ -75,6 +75,23 @@ namespace RammsCurb
 		return Out;
 	}
 
+	bool IsOnBump(int32 Leg, int32 Plane, const FRammsCurbTerrain& Terrain, TConstArrayView<FTerrainProbe> Probes, const FTerrainCheck& Check)
+	{
+		if (Check.Probes[Plane] < MinProbesForBump)
+		{
+			return false;
+		}
+		for (const FTerrainProbe& P : Probes)
+		{
+			if (P.Leg == Leg && P.bHit && FMath::Abs(P.AheadCm) < 1e-6
+				&& P.Z - (Plane == 1 ? Terrain.Far : Terrain.Near).HeightAt(P.XY) > Check.MedianCm[Plane] + TerrainSeenCm)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
 	double RimGap(int32 Leg, const FVector& CentreWorld, double RadiusCm, const FVector2D& RollDirection, double TyreWidthCm,
 		TConstArrayView<FTerrainProbe> Probes)
 	{

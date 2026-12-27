@@ -229,6 +229,9 @@ namespace RammsCurb
 	 *  their start (FExecutor::LegStartSeconds): until then a leg not yet
 	 *  descending is not one held up by something under its wheel. */
 	constexpr double PlantBegunCm = 0.4;
+	/** The load of a wheel being set down says that it is down (Ramms.Curb.LoadTouchN) once it has been there for this long (s): a
+	 *  frame of the curb runner's, three at 60 a second. A jolt of the leg, read as load for less, is not the ground. */
+	constexpr double LoadTouchSeconds = 0.05;
 	/** How fast the executor's running tick time (FExecutor::TickDt) follows
 	 *  each tick's: the share of the difference taken per tick. */
 	constexpr double TickDtSmoothing = 0.25;
@@ -286,6 +289,10 @@ namespace RammsCurb
 	/** A wheel down short of its window: its hard cap stops it this far (cm)
 	 *  short, so a stop braked onto the window's edge lands outside it. */
 	constexpr double StopShortCm = 0.1;
+	/** A robot standing this near (cm) short of a lift's position, braked to wait
+	 *  for that lift, begins it: the wheel's braking cap (StopShortCm, and
+	 *  TouchMarginCm for its walk) may stop it so with nothing left to wait for. */
+	constexpr double HeldShortCm = 1.0;
 	/** A walking centre wheel's room for its braking cap is looked for this far
 	 *  (cm of travel) past where the wheel would meet its window 1:1. */
 	constexpr double WalkedSearchCm = 40.0;
@@ -406,6 +413,14 @@ namespace RammsCurb
 	 *  WindowCm (Cos the heading's share along the edge normal); TouchMarginCm
 	 *  less where that is past OneToOneCm (the room taken 1:1). */
 	double WalkedRoomCm(double PastEdgeCm, double WindowCm, double Cos, double OneToOneCm, TFunctionRef<double(double)> Walk);
+
+	/** Whether a robot held at rest at travel S (cm) waits for a lift planned at
+	 *  LiftS that it comes no nearer to: within HeldShortCm of it, and what
+	 *  stops it that wheel's own braking cap (bItsCap, CapCmS). */
+	inline bool IsHeldShortOfLift(double S, double LiftS, bool bItsCap, double CapCmS)
+	{
+		return bItsCap && CapCmS < HoldSpeedCmS && S < LiftS && S + HeldShortCm >= LiftS;
+	}
 
 	/** Where the executor is: the controller's phase. */
 	enum class EExecPhase : uint8
@@ -699,6 +714,7 @@ namespace RammsCurb
 		FPersist	SwingLow;
 		FPersist	LandHigh;
 		FPersist	NoGround;
+		FPersist	LoadTouch;
 		FPressWatch Press;
 		double		PlantingFor = 0.0;
 		bool		bLateLogged = false;
@@ -1641,6 +1657,15 @@ namespace RammsCurb
 		/** The executor works out the load caps (FExecutor::SetLoadCaps); the
 		 *  kinematic robot takes no notice of them. */
 		bool bLoadCaps = false;
+		/** The legs' loads read (FExecLeg::LoadN): this much (N) for each cm the
+		 *  ground holds a leg above where its servos have it. 0: not read. */
+		double LoadNPerCm = 0.0;
+		/** A load read that is not there (N): of every wheel being set down, from where it could be taken for the ground
+		 *  (LandingToleranceCm over its surface), for this long (s). */
+		double FalseLoadN = 0.0;
+		double FalseLoadSeconds = 0.0;
+		/** ...and from the start of its way down, however high that is. */
+		bool bFalseLoadHigh = false;
 		/** The seat's platform measures this far (deg) nose-up of where it is
 		 *  held -- a linkage sagged under its load -- so the rider's mass
 		 *  stands aft of where the plan has it. */

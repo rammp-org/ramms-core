@@ -61,7 +61,8 @@ namespace RammsCurb
 	/** A surface's bias moves only while at least this many wheels stand on
 	 *  it: two corner wheels alone may both be carrying nothing, floating a
 	 *  few millimetres up, and a bias that followed them would lift their
-	 *  legs' targets and float them further. */
+	 *  legs' targets and float them further. (Fewer do where their legs' loads
+	 *  say that they carry: Ramms.Curb.BiasLoadedWheels.) */
 	constexpr int32 MinWheelsForBias = 3;
 
 	/** The attitude loop reads the measured attitude low-passed over this (s). */
@@ -122,7 +123,7 @@ namespace RammsCurb
 	 * planted wheels see it: the lowest of their bottoms' heights off it,
 	 * each taken within PlaneBiasSampleCm, followed with time constant
 	 * PlaneBiasSeconds and kept within MaxPlaneBiasCm. Held while fewer than
-	 * MinWheelsForBias wheels stand on it. The lowest, not a middle: six stiff legs share
+	 * Least wheels stand on it. The lowest, not a middle: six stiff legs share
 	 * the load by millimetres, and a wheel carrying little floats a few
 	 * millimetres over its surface -- never under it.
 	 */
@@ -130,7 +131,7 @@ namespace RammsCurb
 	{
 	public:
 		void Reset() { Bias = 0.0f; }
-		void Tick(TConstArrayView<float> ResidualsCm, float Dt);
+		void Tick(TConstArrayView<float> ResidualsCm, float Dt, int32 Least = MinWheelsForBias);
 		/** While too few wheels stand on the surface to say (Tick holds), how
 		 *  far the terrain traces find it off its plane (cm), followed with time
 		 *  constant PlaneBiasFollowSeconds and kept within MaxPlaneBiasCm. */

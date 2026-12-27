@@ -58,9 +58,9 @@ namespace RammsCurb
 		}
 	}
 
-	void FPlaneBias::Tick(TConstArrayView<float> ResidualsCm, float Dt)
+	void FPlaneBias::Tick(TConstArrayView<float> ResidualsCm, float Dt, int32 Least)
 	{
-		if (ResidualsCm.Num() < MinWheelsForBias || Dt <= 0.0f)
+		if (ResidualsCm.Num() < FMath::Max(1, Least) || Dt <= 0.0f)
 		{
 			return;
 		}
