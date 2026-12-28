@@ -62,8 +62,8 @@ namespace RammsCurb
 		Out.bCentreOfMass = true;
 		Out.CentreOfMass = CentreOf.CentreOfMass;
 		Out.MassKg = Mass;
-		Out.Margin.CenterOfMass = Out.CentreOfMass;
-		const double Least = PhysicsBearShare * Mass * GravityCmS2 / 100.0;
+		Out.Margin.center_of_mass = ToLib(Out.CentreOfMass);
+		const double Least = PhysicsBearShare * Mass * rammp::curb::kGravityCmS2 / 100.0;
 		const auto	 Take = [&](const FRammsWheelGround& G, int32 Wheel) {
 			  if (G.bBearing && G.NormalForceN >= Least)
 			  {
@@ -79,11 +79,11 @@ namespace RammsCurb
 		{
 			Take(Other, INDEX_NONE);
 		}
-		Out.Margin.Support = Out.Points.Num();
+		Out.Margin.support = Out.Points.Num();
 		if (Out.Points.Num() == 0)
 		{
 			// (No figure: nothing to measure a margin against.)
-			Out.Margin.StaticCm = Out.Margin.DynamicCm = TNumericLimits<double>::Lowest();
+			Out.Margin.static_cm = Out.Margin.dynamic_cm = TNumericLimits<double>::Lowest();
 			return false;
 		}
 		TArray<FVector2D, TInlineAllocator<16>> Flat;
@@ -93,19 +93,20 @@ namespace RammsCurb
 			Flat.Add(FVector2D(P.X, P.Y));
 			Ground += P.Z;
 		}
-		const FSupportHull Hull(Flat);
-		const FVector2D	   C(Out.CentreOfMass.X, Out.CentreOfMass.Y);
-		Out.Margin.HeightCm = Out.CentreOfMass.Z - Ground / Out.Points.Num();
-		Out.Margin.StaticCm = Hull.Margin(C);
-		Out.Margin.DynamicCm = DynamicMargin(Hull, C, Out.Margin.HeightCm, Heading, Acceleration, Deceleration);
+		const auto					   FlatPoints = ToLib(Flat);
+		const rammp::curb::SupportHull Hull(FlatPoints);
+		const rammp::Vec2d			   C(Out.CentreOfMass.X, Out.CentreOfMass.Y);
+		Out.Margin.height_cm = Out.CentreOfMass.Z - Ground / Out.Points.Num();
+		Out.Margin.static_cm = Hull.margin(C);
+		Out.Margin.dynamic_cm = rammp::curb::dynamic_margin(Hull, C, Out.Margin.height_cm, ToLib(Heading), Acceleration, Deceleration);
 		Out.bValid = true;
 		return true;
 	}
 
-	FVector ToChassis(const FChassisFrame& Frame, const FVector& World)
+	FVector ToChassis(const rammp::curb::ChassisFrame& Frame, const FVector& World)
 	{
-		const FVector D = World - Frame.Origin;
-		return FVector(FVector::DotProduct(D, Frame.X), FVector::DotProduct(D, Frame.Y), FVector::DotProduct(D, Frame.Z));
+		const FVector D = World - FromLib(Frame.origin);
+		return FVector(FVector::DotProduct(D, FromLib(Frame.x)), FVector::DotProduct(D, FromLib(Frame.y)), FVector::DotProduct(D, FromLib(Frame.z)));
 	}
 
 	FString StabilityTracePath()
@@ -168,16 +169,16 @@ namespace RammsCurb
 		return FString::Printf(TEXT("[%.2f,%.2f,%.2f]"), V.X, V.Y, V.Z);
 	}
 
-	FString TraceFrame(const FChassisFrame& Frame)
+	FString TraceFrame(const rammp::curb::ChassisFrame& Frame)
 	{
-		return FString::Printf(TEXT("{\"o\":%s,\"x\":[%.5f,%.5f,%.5f],\"y\":[%.5f,%.5f,%.5f],\"z\":[%.5f,%.5f,%.5f]}"), *TraceVector(Frame.Origin),
-			Frame.X.X, Frame.X.Y, Frame.X.Z, Frame.Y.X, Frame.Y.Y, Frame.Y.Z, Frame.Z.X, Frame.Z.Y, Frame.Z.Z);
+		return FString::Printf(TEXT("{\"o\":%s,\"x\":[%.5f,%.5f,%.5f],\"y\":[%.5f,%.5f,%.5f],\"z\":[%.5f,%.5f,%.5f]}"), *TraceVector(FromLib(Frame.origin)),
+			Frame.x.x(), Frame.x.y(), Frame.x.z(), Frame.y.x(), Frame.y.y(), Frame.y.z(), Frame.z.x(), Frame.z.y(), Frame.z.z());
 	}
 
-	FString TraceMargin(const FPoseMargin& M)
+	FString TraceMargin(const rammp::curb::PoseMargin& M)
 	{
-		const auto Num = [&M](double V) { return M.Support > 0 && V > -1e8 ? FString::Printf(TEXT("%.2f"), V) : FString(TEXT("null")); };
-		return FString::Printf(TEXT("{\"com\":%s,\"h\":%s,\"static\":%s,\"dynamic\":%s,\"n\":%d}"), *TraceVector(M.CenterOfMass), *Num(M.HeightCm),
-			*Num(M.StaticCm), *Num(M.DynamicCm), M.Support);
+		const auto Num = [&M](double V) { return M.support > 0 && V > -1e8 ? FString::Printf(TEXT("%.2f"), V) : FString(TEXT("null")); };
+		return FString::Printf(TEXT("{\"com\":%s,\"h\":%s,\"static\":%s,\"dynamic\":%s,\"n\":%d}"), *TraceVector(FromLib(M.center_of_mass)), *Num(M.height_cm),
+			*Num(M.static_cm), *Num(M.dynamic_cm), M.support);
 	}
 } // namespace RammsCurb

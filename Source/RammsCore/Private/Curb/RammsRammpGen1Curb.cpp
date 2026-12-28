@@ -2,7 +2,7 @@
 
 #include "Curb/RammsRammpGen1Curb.h"
 
-#include "Curb/RammsCurbRobotModel.h"
+#include "Curb/RammsCurbLibrary.h"
 
 namespace RammsRammpGen1Curb
 {
@@ -275,7 +275,7 @@ namespace RammsRammpGen1Curb
 
 	float SupportMarginCm(TConstArrayView<FVector2D> Contacts, const FVector2D& ComXY)
 	{
-		return Contacts.Num() > 0 ? static_cast<float>(RammsCurb::HullMargin(Contacts, ComXY)) : NoSupportMarginCm;
+		return Contacts.Num() > 0 ? static_cast<float>(rammp::curb::hull_margin(RammsCurb::ToLib(Contacts), RammsCurb::ToLib(ComXY))) : NoSupportMarginCm;
 	}
 
 	FEdgeFrame EdgeFrame(const FVector& Heading, float LeftDistCm, float RightDistCm, float HalfTrackCm)

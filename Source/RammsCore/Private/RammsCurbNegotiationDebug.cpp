@@ -10,14 +10,8 @@
 #include "RammsCurbNegotiationController.h"
 
 #include "Curb/RammsCurbDebugView.h"
-#include "Curb/RammsCurbExecutor.h"
-#include "Curb/RammsCurbLevel.h"
-#include "Curb/RammsCurbPlanner.h"
+#include "Curb/RammsCurbLibrary.h"
 #include "Curb/RammsCurbPreferences.h"
-#include "Curb/RammsCurbRobotModel.h"
-#include "Curb/RammsCurbRunStats.h"
-#include "Curb/RammsCurbSafety.h"
-#include "Curb/RammsCurbSchedule.h"
 #include "Curb/RammsCurbStabilityView.h"
 #include "Curb/RammsCurbScope.h"
 #include "DrawDebugHelpers.h"
@@ -45,7 +39,7 @@ namespace RammsCurb
 		const bool	 bOnFar = FMath::Abs(Sample.Z - Terrain.Far.HeightAt(Sample.XY)) <= ResidualCm;
 		// The edge is a line fitted through the lanes' edges: within a few cm of
 		// it a sample may sit on either plane.
-		const bool bAtEdge = FMath::Abs(D) <= NearShortOfEdgeCm;
+		const bool bAtEdge = FMath::Abs(D) <= rammp::curb::kNearShortOfEdgeCm;
 		if (D < 0.0)
 		{
 			return bOnNear ? EScanSampleKind::Near : (bOnFar && bAtEdge ? EScanSampleKind::Far : EScanSampleKind::Off);
@@ -188,7 +182,7 @@ namespace
 
 // --- per tick -----------------------------------------------------------------------
 
-void URammsCurbNegotiationController::RecordDebugProbes(const RammsCurb::FExecMeasure& Measure)
+void URammsCurbNegotiationController::RecordDebugProbes(const rammp::curb::ExecMeasure& Measure)
 {
 	if (!DebugState || DebugView.Sensing == ERammsCurbSensingView::Off)
 	{
@@ -196,21 +190,21 @@ void URammsCurbNegotiationController::RecordDebugProbes(const RammsCurb::FExecMe
 	}
 	const UWorld*				World = GetWorld();
 	const double				Now = World ? World->GetTimeSeconds() : 0.0;
-	const FVector2D				Bias = Level ? Level->GetBias() : FVector2D::ZeroVector;
+	const FVector2D				Bias = Level ? RammsCurb::FromLib(Level->get_bias()) : FVector2D::ZeroVector;
 	RammsCurb::FDebugViewState& S = *DebugState;
 	S.Probes.Reset();
-	for (const RammsCurb::FTerrainProbe& P : Measure.Probes)
+	for (const rammp::curb::TerrainProbe& P : Measure.probes)
 	{
 		RammsCurb::FDebugProbe& D = S.Probes.AddDefaulted_GetRef();
-		D.Leg = P.Leg;
-		D.XY = P.XY;
-		D.TopZ = P.AboveZ;
-		D.BottomZ = P.BelowZ;
-		D.Z = P.Z;
-		D.bHit = P.bHit;
-		D.ErrorCm = ActiveTerrain.bValid ? RammsCurb::ProbeErrorCm(ActiveTerrain, Bias, P.XY, P.bHit, P.Z, P.BelowZ) : 0.0;
+		D.Leg = P.leg;
+		D.XY = RammsCurb::FromLib(P.xy);
+		D.TopZ = P.above_z;
+		D.BottomZ = P.below_z;
+		D.Z = P.z;
+		D.bHit = P.hit;
+		D.ErrorCm = ActiveTerrain.bValid ? RammsCurb::ProbeErrorCm(ActiveTerrain, Bias, RammsCurb::FromLib(P.xy), P.hit, P.z, P.below_z) : 0.0;
 		D.Time = Now;
-		if (DebugView.Sensing == ERammsCurbSensingView::Trail && P.bHit)
+		if (DebugView.Sensing == ERammsCurbSensingView::Trail && P.hit)
 		{
 			S.Trail.Add(D);
 		}
@@ -258,29 +252,29 @@ void URammsCurbNegotiationController::WriteStabilityTrace(const FString& Path) c
 	const RammsCurb::FStabilityReading& R = DebugState->Stability;
 	const RammsCurb::FPhysicsStability& P = DebugState->Physics;
 	const URammsRobotBaseComponent*		Base = EnsureBase();
-	const bool							bRunning = bPerWheelCrossing && Executor && Executor->IsRunning();
+	const bool							bRunning = bPerWheelCrossing && Executor && Executor->is_running();
 	FString								Line = FString::Printf(TEXT("{\"robot\":\"%s\",\"kind\":\"gen2\",\"t\":%.4f,\"phase\":\"%s\",\"crossing\":%s,\"live\":%.3f"),
 									*GetNameSafe(GetOwner()), Base ? Base->GetSimulationTime() : -1.0, *StaticEnum<ERammsCurbPhase>()->GetNameStringByValue(static_cast<int64>(Phase)),
 		R.bCrossing ? TEXT("true") : TEXT("false"), LiveMarginCm);
 	if (bRunning)
 	{
-		const RammsCurb::FExecDiag& D = Executor->GetDiag();
-		Line += FString::Printf(TEXT(",\"plan\":%s"), D.bPlanMargin ? *FString::Printf(TEXT("%.3f"), D.PlanMarginCm) : TEXT("null"));
+		const rammp::curb::ExecDiag& D = Executor->get_diag();
+		Line += FString::Printf(TEXT(",\"plan\":%s"), D.plan_margin ? *FString::Printf(TEXT("%.3f"), D.plan_margin_cm) : TEXT("null"));
 	}
 	if (R.bValid)
 	{
 		Line += FString::Printf(TEXT(",\"frame\":%s,\"accel\":[%.1f,%.1f],\"heading\":[%.5f,%.5f]"), *RammsCurb::TraceFrame(R.Frame), R.Acceleration, R.Deceleration,
 			R.Heading.X, R.Heading.Y);
-		if (R.Seat.bValid)
+		if (R.Seat.valid)
 		{
-			Line += FString::Printf(TEXT(",\"seat\":[%.2f,%.2f,%.3f]"), R.Seat.Pivot.X, R.Seat.Pivot.Y, FMath::RadiansToDegrees(R.Seat.PitchRad));
+			Line += FString::Printf(TEXT(",\"seat\":[%.2f,%.2f,%.3f]"), R.Seat.pivot.x(), R.Seat.pivot.y(), FMath::RadiansToDegrees(R.Seat.pitch_rad));
 		}
 		Line += FString::Printf(TEXT(",\"model\":%s,\"model_seat0\":%s"), *RammsCurb::TraceMargin(R.Margin), *RammsCurb::TraceMargin(R.MarginSeatAtZero));
 		FString Support, Contacts;
-		for (int32 i = 0; i < R.Support.Num() && i < R.Contacts.Num(); ++i)
+		for (int32 i = 0; i < R.Support.Num() && i < R.Contacts.size(); ++i)
 		{
 			Support += FString::Printf(TEXT("%s%d"), i ? TEXT(",") : TEXT(""), R.Support[i] ? 1 : 0);
-			Contacts += FString::Printf(TEXT("%s%s"), i ? TEXT(",") : TEXT(""), *RammsCurb::TraceVector(R.Contacts[i]));
+			Contacts += FString::Printf(TEXT("%s%s"), i ? TEXT(",") : TEXT(""), *RammsCurb::TraceVector(RammsCurb::FromLib(R.Contacts[i])));
 		}
 		Line += FString::Printf(TEXT(",\"support\":[%s],\"contacts\":[%s]"), *Support, *Contacts);
 	}
@@ -371,21 +365,21 @@ void URammsCurbNegotiationController::TickDebugView(float DeltaTime)
 		using RammsCurb::EGraphSeries;
 		RammsCurb::FDebugGraphSample G;
 		G.T = T;
-		if (Telemetry && Telemetry->Motion.IsFull())
+		if (Telemetry && Telemetry->motion.is_full())
 		{
-			G.Set(EGraphSeries::Speed, Telemetry->Motion.GetSpeed());
+			G.Set(EGraphSeries::Speed, Telemetry->motion.get_speed());
 		}
-		if (Telemetry && Telemetry->Rider.IsFull())
+		if (Telemetry && Telemetry->rider.is_full())
 		{
-			G.Set(EGraphSeries::RiderSpeed, Telemetry->Rider.GetSpeed());
+			G.Set(EGraphSeries::RiderSpeed, Telemetry->rider.get_speed());
 		}
 		const bool bCrossing = IsNegotiating() && bDriveModeActive;
-		const bool bRunning = bPerWheelCrossing && Executor && Executor->IsRunning();
+		const bool bRunning = bPerWheelCrossing && Executor && Executor->is_running();
 		if (bCrossing || bStopping)
 		{
 			G.Set(EGraphSeries::SpeedCommand, DriveSpeed);
 		}
-		G.Set(EGraphSeries::SpeedFloor, bRunning && Executor->GetPlan().IsValid() ? static_cast<float>(Executor->GetPlan().VFloor) : Tuning.MinSpeedFraction * Tuning.DriveSpeed);
+		G.Set(EGraphSeries::SpeedFloor, bRunning && Executor->get_plan().is_valid() ? static_cast<float>(Executor->get_plan().v_floor) : Tuning.MinSpeedFraction * Tuning.DriveSpeed);
 		FVector2D PitchRoll(MeasuredPitchDeg, MeasuredRollDeg);
 		if (bCrossing || MeasureDebugAttitude(PitchRoll))
 		{
@@ -393,23 +387,23 @@ void URammsCurbNegotiationController::TickDebugView(float DeltaTime)
 		}
 		if (bRunning)
 		{
-			const FVector2D Planned = Executor->GetPlannedAttitude();
+			const FVector2D Planned = RammsCurb::FromLib(Executor->get_planned_attitude());
 			G.Set(EGraphSeries::TiltPlanned, static_cast<float>(Inclination(Planned.X, Planned.Y)));
 			// (None in the level-in: the plan's samples there are the drive stance's, not planned poses.)
-			if (Executor->GetDiag().bPlanMargin)
+			if (Executor->get_diag().plan_margin)
 			{
-				G.Set(EGraphSeries::MarginPlanned, static_cast<float>(Executor->GetDiag().PlanMarginCm));
+				G.Set(EGraphSeries::MarginPlanned, static_cast<float>(Executor->get_diag().plan_margin_cm));
 			}
 		}
 		// The margin the crossing measures while one runs (GetStabilityMargin's), the same measured afresh while none
 		// does; the physics' own beside it where asked for -- each braking or speeding up as the plan's is.
 		if (S.Stability.bValid)
 		{
-			G.Set(EGraphSeries::Margin, static_cast<float>(S.Stability.Margin.DynamicCm));
+			G.Set(EGraphSeries::Margin, static_cast<float>(S.Stability.Margin.dynamic_cm));
 		}
 		if (S.Physics.bValid && RammsCurb::WantsPhysicsCentreOfMass())
 		{
-			G.Set(EGraphSeries::MarginPhysics, static_cast<float>(S.Physics.Margin.DynamicCm));
+			G.Set(EGraphSeries::MarginPhysics, static_cast<float>(S.Physics.Margin.dynamic_cm));
 		}
 		RammsCurb::AddGraphSample(S.Graph, G, DebugView.GraphSeconds);
 	}
@@ -519,15 +513,15 @@ void URammsCurbNegotiationController::DrawDebugSensing(const UWorld* World) cons
 		// Where each scan lane found the edge: those the edge line went through
 		// bright, any it left out dim.
 		const FVector2D Right(-Scan.Heading.Y, Scan.Heading.X);
-		for (const RammsCurb::FTerrainLane& Lane : Scan.Lanes)
+		for (const rammp::curb::TerrainLane& Lane : Scan.Lanes)
 		{
-			if (!Lane.bEdge)
+			if (!Lane.edge)
 			{
 				continue;
 			}
-			const FVector2D XY = Scan.Origin + Scan.Heading * Lane.EdgeAtCm + Right * Lane.OffsetCm;
+			const FVector2D XY = Scan.Origin + Scan.Heading * Lane.edge_at_cm + Right * Lane.offset_cm;
 			const double	Z = T.bValid ? FMath::Max(T.Near.HeightAt(XY), T.Far.HeightAt(XY)) : S.Scan.Terrain.EdgePoint.Z;
-			DrawDebugPoint(World, FVector(XY, Z + 1.0), 11.0f, Lane.bUsed ? EdgeColour : FColor(130, 115, 30), false, -1.0f,
+			DrawDebugPoint(World, FVector(XY, Z + 1.0), 11.0f, Lane.used ? EdgeColour : FColor(130, 115, 30), false, -1.0f,
 				OnTop);
 		}
 		if (DebugView.bLabels)
@@ -650,7 +644,7 @@ void URammsCurbNegotiationController::DrawDebugTerrain(const UWorld* World) cons
 			FarColour);
 		if ((IsNegotiating() || bStopping) && Level)
 		{
-			const FVector2D Bias = Level->GetBias();
+			const FVector2D Bias = RammsCurb::FromLib(Level->get_bias());
 			Label(*DebugState, Top + FVector(0.0, 0.0, 40.0),
 				FString::Printf(TEXT("re-fit by the probes: near %+.1f cm, far %+.1f cm"), Bias.X, Bias.Y));
 		}
@@ -659,7 +653,7 @@ void URammsCurbNegotiationController::DrawDebugTerrain(const UWorld* World) cons
 
 void URammsCurbNegotiationController::DrawDebugPlan(const UWorld* World) const
 {
-	const bool bRunning = bPerWheelCrossing && Executor && Executor->IsRunning();
+	const bool bRunning = bPerWheelCrossing && Executor && Executor->is_running();
 	if (!bRunning)
 	{
 		if (DebugView.bLabels && IsNegotiating())
@@ -671,56 +665,56 @@ void URammsCurbNegotiationController::DrawDebugPlan(const UWorld* World) const
 		}
 		return;
 	}
-	const RammsCurb::FCurbSchedule&		 Plan = Executor->GetPlan();
-	const FRammsCurbTerrain&			 T = ActiveTerrain.bValid ? ActiveTerrain : Plan.Terrain;
-	const double						 SNow = Executor->GetS();
-	const FVector2D						 H = Plan.Heading;
-	const TArray<RammsCurb::FExecWheel>& Wheels = Executor->GetWheels();
-	auto								 OriginAt = [&Plan, &H](double S) { return Plan.Origin + H * S; };
+	const rammp::curb::CurbSchedule&		   Plan = Executor->get_plan();
+	const FRammsCurbTerrain					   T = ActiveTerrain.bValid ? ActiveTerrain : RammsCurb::FromLib(Plan.terrain);
+	const double							   SNow = Executor->get_s();
+	const FVector2D							   H = RammsCurb::FromLib(Plan.heading);
+	const std::vector<rammp::curb::ExecWheel>& Wheels = Executor->get_wheels();
+	auto									   OriginAt = [&Plan, &H](double S) { return RammsCurb::FromLib(Plan.origin) + H * S; };
 
 	// The chassis origin's planned path, coloured by the speed planned along it
 	// against the floor; a planned stop as a post.
-	const float						  Floor = static_cast<float>(FMath::Max(Plan.VFloor, 0.1));
-	const RammsCurb::FScheduleSample* Prev = nullptr;
-	for (int32 k = 0; k < Plan.Samples.Num(); k += 4)
+	const float						   Floor = static_cast<float>(FMath::Max(Plan.v_floor, 0.1));
+	const rammp::curb::ScheduleSample* Prev = nullptr;
+	for (int32 k = 0; k < Plan.samples.size(); k += 4)
 	{
-		const RammsCurb::FScheduleSample& Smp = Plan.Samples[k];
+		const rammp::curb::ScheduleSample& Smp = Plan.samples[k];
 		if (Prev)
 		{
-			const FColor Colour = Smp.bStop || Smp.V < 0.01 ? BadColour
-				: Smp.V < Floor - 0.01						? WarnColour
-				: Smp.V < 1.5f * Floor						? EdgeColour
-															: GoodColour;
-			DrawDebugLine(World, FVector(OriginAt(Prev->S), Prev->B), FVector(OriginAt(Smp.S), Smp.B), Colour, false, -1.0f, OnTop, 2.5f);
+			const FColor Colour = Smp.stop || Smp.v < 0.01 ? BadColour
+				: Smp.v < Floor - 0.01					   ? WarnColour
+				: Smp.v < 1.5f * Floor					   ? EdgeColour
+														   : GoodColour;
+			DrawDebugLine(World, FVector(OriginAt(Prev->s), Prev->b), FVector(OriginAt(Smp.s), Smp.b), Colour, false, -1.0f, OnTop, 2.5f);
 		}
-		if (Smp.bStop)
+		if (Smp.stop)
 		{
-			DrawDebugLine(World, FVector(OriginAt(Smp.S), Smp.B), FVector(OriginAt(Smp.S), Smp.B + 25.0), BadColour, false, -1.0f, OnTop, 3.0f);
+			DrawDebugLine(World, FVector(OriginAt(Smp.s), Smp.b), FVector(OriginAt(Smp.s), Smp.b + 25.0), BadColour, false, -1.0f, OnTop, 3.0f);
 			if (DebugView.bLabels)
 			{
-				Label(*DebugState, FVector(OriginAt(Smp.S), Smp.B + 30.0), FString::Printf(TEXT("stop %.1f s"), Smp.DwellSeconds), BadColour);
+				Label(*DebugState, FVector(OriginAt(Smp.s), Smp.b + 30.0), FString::Printf(TEXT("stop %.1f s"), Smp.dwell_seconds), BadColour);
 			}
 		}
 		Prev = &Smp;
 	}
-	if (const RammsCurb::FScheduleSample* Here = Plan.SampleAt(SNow))
+	if (const rammp::curb::ScheduleSample* Here = Plan.sample_at(SNow))
 	{
-		DrawDebugSphere(World, FVector(OriginAt(SNow), Here->B), 3.0f, 8, FColor::White, false, -1.0f, OnTop, 1.0f);
+		DrawDebugSphere(World, FVector(OriginAt(SNow), Here->b), 3.0f, 8, FColor::White, false, -1.0f, OnTop, 1.0f);
 	}
 	// Where the plan tilts the base: a band over the path.
-	if (Plan.TiltRangeCm.Y > Plan.TiltRangeCm.X)
+	if (Plan.tilt_range_cm.y() > Plan.tilt_range_cm.x())
 	{
-		const RammsCurb::FScheduleSample* A = Plan.SampleAt(Plan.TiltRangeCm.X);
-		const RammsCurb::FScheduleSample* B = Plan.SampleAt(Plan.TiltRangeCm.Y);
+		const rammp::curb::ScheduleSample* A = Plan.sample_at(Plan.tilt_range_cm.x());
+		const rammp::curb::ScheduleSample* B = Plan.sample_at(Plan.tilt_range_cm.y());
 		if (A && B)
 		{
-			const FVector PA(OriginAt(A->S), A->B + 12.0), PB(OriginAt(B->S), B->B + 12.0);
+			const FVector PA(OriginAt(A->s), A->b + 12.0), PB(OriginAt(B->s), B->b + 12.0);
 			DrawDebugLine(World, PA, PB, PlannedColour, false, -1.0f, OnTop, 4.0f);
 			if (DebugView.bLabels)
 			{
 				Label(*DebugState, 0.5 * (PA + PB) + FVector(0.0, 0.0, 10.0),
-					FString::Printf(TEXT("planned tilt: pitch %.1f, roll %.1f deg (at most %.1f)"), Plan.PlannedTiltDeg.X,
-						Plan.PlannedTiltDeg.Y, Plan.PlannedMaxTiltDeg),
+					FString::Printf(TEXT("planned tilt: pitch %.1f, roll %.1f deg (at most %.1f)"), Plan.planned_tilt_deg.x(),
+						Plan.planned_tilt_deg.y(), Plan.planned_max_tilt_deg),
 					PlannedColour);
 			}
 		}
@@ -730,9 +724,9 @@ void URammsCurbNegotiationController::DrawDebugPlan(const UWorld* World) const
 	// touch), drawn on the terrain along its track, the height it is carried
 	// over it at, and where it lifts and lands.
 	const double CosA = FVector2D::DotProduct(H, T.EdgeNormal);
-	for (const RammsCurb::FWheelPlan& W : Plan.Wheels)
+	for (const rammp::curb::WheelPlan& W : Plan.wheels)
 	{
-		const int32 i = W.Leg;
+		const int32 i = W.leg;
 		if (!Legs.IsValidIndex(i) || !LegState.IsValidIndex(i) || !LegState[i].bHasWorld || CosA < 0.2)
 		{
 			continue;
@@ -745,23 +739,23 @@ void URammsCurbNegotiationController::DrawDebugPlan(const UWorld* World) const
 			   const FVector2D XY = TrackAt(D);
 			   return FVector(XY, T.SurfaceAt(XY) + Lift);
 		};
-		const double DUp = FMath::Min(W.DUp, 0.0), DDown = FMath::Max(W.DDown, 0.0);
+		const double DUp = FMath::Min(W.d_up, 0.0), DDown = FMath::Max(W.d_down, 0.0);
 		DrawDebugLine(World, Ground(DUp, 1.0), FVector(TrackAt(0.0), T.Near.HeightAt(TrackAt(0.0)) + 1.0), Colour, false, -1.0f, OnTop, 3.0f);
 		DrawDebugLine(World, FVector(TrackAt(0.0), T.Near.HeightAt(TrackAt(0.0)) + 1.0), FVector(TrackAt(0.0), T.Far.HeightAt(TrackAt(0.0)) + 1.0),
 			Colour, false, -1.0f, OnTop, 3.0f);
 		DrawDebugLine(World, FVector(TrackAt(0.0), T.Far.HeightAt(TrackAt(0.0)) + 1.0), Ground(DDown, 1.0), Colour, false, -1.0f, OnTop, 3.0f);
-		if (Wheels.IsValidIndex(i) && Wheels[i].ZTop > 0.0)
+		if (rammp::has(Wheels, i) && Wheels[i].z_top > 0.0)
 		{
 			// The tyre's bottom at the height the lifted wheel is carried to.
-			const double  Bottom = Wheels[i].ZTop - Legs[i].WheelRadiusCm;
+			const double  Bottom = Wheels[i].z_top - Legs[i].WheelRadiusCm;
 			const FVector A(TrackAt(DUp), Bottom), B(TrackAt(DDown), Bottom);
 			DrawDebugLine(World, A, B, Colour, false, -1.0f, WorldDepth, 1.0f);
 			DrawDebugLine(World, A, Ground(DUp, 1.0), Colour, false, -1.0f, WorldDepth, 0.0f);
 			DrawDebugLine(World, B, Ground(DDown, 1.0), Colour, false, -1.0f, WorldDepth, 0.0f);
 		}
 		// Lift and landing, where the chassis' travel puts this wheel then.
-		const FVector2D Lift = P0 + H * (W.SLiftStart - SNow);
-		const FVector2D Land = P0 + H * (W.SLand - SNow);
+		const FVector2D Lift = P0 + H * (W.s_lift_start - SNow);
+		const FVector2D Land = P0 + H * (W.s_land - SNow);
 		const double	ZLift = T.SurfaceAt(Lift), ZLand = T.SurfaceAt(Land);
 		DrawDebugDirectionalArrow(World, FVector(Lift, ZLift + 1.0), FVector(Lift, ZLift + 16.0), 6.0f, Colour, false, -1.0f, OnTop, 2.0f);
 		DrawDebugDirectionalArrow(World, FVector(Land, ZLand + 16.0), FVector(Land, ZLand + 1.0), 6.0f, Colour, false, -1.0f, OnTop, 2.0f);
@@ -777,8 +771,8 @@ void URammsCurbNegotiationController::DrawDebugPlan(const UWorld* World) const
 	{
 		Label(*DebugState, ChassisOriginWorld + FVector(0.0, 0.0, 135.0),
 			FString::Printf(TEXT("plan: %s, %.1f s, floor %.1f cm/s, %d planned stop%s, margin at least %.1f cm"),
-				RammsCurb::PlanClassName(Plan.Class), Plan.PlannedCrossingSeconds, Plan.VFloor, Plan.PlannedStops,
-				Plan.PlannedStops == 1 ? TEXT("") : TEXT("s"), Plan.MinMargin));
+				*RammsCurb::FromLib(rammp::curb::plan_class_name(Plan.plan_class)), Plan.planned_crossing_seconds, Plan.v_floor, Plan.planned_stops,
+				Plan.planned_stops == 1 ? TEXT("") : TEXT("s"), Plan.min_margin));
 	}
 }
 
@@ -789,9 +783,9 @@ void URammsCurbNegotiationController::DrawDebugRobot(const UWorld* World) const
 	{
 		return;
 	}
-	const bool					   bRunning = bPerWheelCrossing && Executor && Executor->IsRunning() && Executor->GetWheels().Num() == Legs.Num();
+	const bool						bRunning = bPerWheelCrossing && Executor && Executor->is_running() && Executor->get_wheels().size() == Legs.Num();
 	const bool					   bFresh = (IsNegotiating() || bStopping) && LegState.Num() == Legs.Num();
-	const RammsCurb::FChassisFrame Frame{ ChassisOriginWorld, ChassisAxisX, ChassisAxisY, ChassisAxisZ };
+	const rammp::curb::ChassisFrame Frame{ RammsCurb::ToLib(ChassisOriginWorld), RammsCurb::ToLib(ChassisAxisX), RammsCurb::ToLib(ChassisAxisY), RammsCurb::ToLib(ChassisAxisZ) };
 
 	// The chassis: where it is and which way it faces, crossing or not.
 	FVector	  Centre = FVector::ZeroVector;
@@ -842,12 +836,12 @@ void URammsCurbNegotiationController::DrawDebugRobot(const UWorld* World) const
 		FString		  Text = ShortLegName(Leg.Name);
 		if (bRunning)
 		{
-			const RammsCurb::FExecWheel& W = Executor->GetWheels()[i];
-			Colour = StateColour(W.State);
-			Text += FString::Printf(TEXT(" %s  d %+.1f  gap %.1f cm"), RammsCurb::WheelStateName(W.State), W.PastEdgeCm, W.BottomCm);
-			if (W.bBlocked && !W.BlockedWhy.IsEmpty())
+			const rammp::curb::ExecWheel& W = Executor->get_wheels()[i];
+			Colour = StateColour(RammsCurb::FromLib(W.state));
+			Text += FString::Printf(TEXT(" %s  d %+.1f  gap %.1f cm"), *RammsCurb::FromLib(rammp::curb::wheel_state_name(W.state)), W.past_edge_cm, W.bottom_cm);
+			if (W.blocked && !W.blocked_why.empty())
 			{
-				Text += FString::Printf(TEXT("\nwaits: %s"), *W.BlockedWhy);
+				Text += FString::Printf(TEXT("\nwaits: %s"), *RammsCurb::FromLib(W.blocked_why));
 			}
 		}
 		const FVector Axle = FVector::CrossProduct(FVector::UpVector, Forward.GetSafeNormal2D());
@@ -858,7 +852,7 @@ void URammsCurbNegotiationController::DrawDebugRobot(const UWorld* World) const
 		{
 			const FLegState& L = LegState[i];
 			const float		 X = L.FiveBar ? L.CmdX : L.ModelX;
-			const FVector	 Cmd = Frame.ToWorld(FVector(X, Leg.Wheel.Position.Y, L.CmdZ));
+			const FVector	 Cmd = RammsCurb::FromLib(Frame.to_world(RammsCurb::ToLib(FVector(X, Leg.Wheel.Position.Y, L.CmdZ))));
 			DrawDebugPoint(World, Cmd, 7.0f, FColor::White, false, -1.0f, OnTop);
 			DrawDebugLine(World, Cmd, Wheel, FColor::White, false, -1.0f, OnTop, 1.0f);
 		}
@@ -873,7 +867,7 @@ void URammsCurbNegotiationController::DrawDebugRobot(const UWorld* World) const
 	// (seat and rider where the seat is), or measured afresh while none runs
 	// (ReadDebugStability); and, where asked, the physics' own beside them.
 	const RammsCurb::FStabilityReading& R = DebugState->Stability;
-	if (R.bValid && R.Contacts.Num() == Legs.Num() && R.Support.Num() == Legs.Num())
+	if (R.bValid && R.Contacts.size() == Legs.Num() && R.Support.Num() == Legs.Num())
 	{
 		TArray<FVector>	  Contacts;
 		TArray<FVector2D> Flat;
@@ -882,9 +876,9 @@ void URammsCurbNegotiationController::DrawDebugRobot(const UWorld* World) const
 		{
 			if (R.Support[i])
 			{
-				Contacts.Add(R.Contacts[i]);
-				Flat.Add(FVector2D(R.Contacts[i].X, R.Contacts[i].Y));
-				MeanZ += R.Contacts[i].Z;
+				Contacts.Add(RammsCurb::FromLib(R.Contacts[i]));
+				Flat.Add(FVector2D(R.Contacts[i].x(), R.Contacts[i].y()));
+				MeanZ += R.Contacts[i].z();
 			}
 		}
 		MeanZ /= FMath::Max(1, Contacts.Num());
@@ -899,22 +893,22 @@ void URammsCurbNegotiationController::DrawDebugRobot(const UWorld* World) const
 		{
 			DrawDebugPoint(World, C + FVector(0, 0, 1), 8.0f, FColor::White, false, -1.0f, OnTop);
 		}
-		const RammsCurb::FPoseMargin& M = R.Margin;
-		const float					  Margin = static_cast<float>(M.DynamicCm);
+		const rammp::curb::PoseMargin& M = R.Margin;
+		const float					   Margin = static_cast<float>(M.dynamic_cm);
 		const FColor				  MarginColour = Margin > 5.0f ? GoodColour : (Margin > 0.0f ? WarnColour : BadColour);
-		const FVector				  Com = M.CenterOfMass;
+		const FVector				   Com = RammsCurb::FromLib(M.center_of_mass);
 		DrawDebugSphere(World, Com, 4.0f, 10, MarginColour, false, -1.0f, OnTop, 1.5f);
 		DrawDebugLine(World, Com, FVector(Com.X, Com.Y, MeanZ + 1.0), MarginColour, false, -1.0f, OnTop, 1.0f);
 		DrawDebugPoint(World, FVector(Com.X, Com.Y, MeanZ + 1.0), 10.0f, MarginColour, false, -1.0f, OnTop);
 		if (DebugView.bLabels)
 		{
-			const RammsCurb::FExecDiag* D = bRunning ? &Executor->GetDiag() : nullptr;
-			FString						Text = FString::Printf(TEXT("centre of mass (model%s): margin %.1f cm standing, %.1f braking or speeding up at %.0f / %.0f cm/s^2"),
-				R.Seat.bValid ? *FString::Printf(TEXT(", seat at %+.0f, %.0f cm"), R.Seat.Pivot.X, R.Seat.Pivot.Y) : TEXT(""), M.StaticCm, M.DynamicCm,
-									R.Deceleration, R.Acceleration);
+			const rammp::curb::ExecDiag* D = bRunning ? &Executor->get_diag() : nullptr;
+			FString						 Text = FString::Printf(TEXT("centre of mass (model%s): margin %.1f cm standing, %.1f braking or speeding up at %.0f / %.0f cm/s^2"),
+				 R.Seat.valid ? *FString::Printf(TEXT(", seat at %+.0f, %.0f cm"), R.Seat.pivot.x(), R.Seat.pivot.y()) : TEXT(""), M.static_cm, M.dynamic_cm,
+									 R.Deceleration, R.Acceleration);
 			if (D)
 			{
-				Text += D->bPlanMargin ? FString::Printf(TEXT(" (plan %.1f)"), D->PlanMarginCm) : FString(TEXT(" (plan: none in the level-in)"));
+				Text += D->plan_margin ? FString::Printf(TEXT(" (plan %.1f)"), D->plan_margin_cm) : FString(TEXT(" (plan: none in the level-in)"));
 			}
 			Label(*DebugState, Com + FVector(0.0, 0.0, 18.0), Text, MarginColour);
 		}
@@ -957,12 +951,12 @@ void URammsCurbNegotiationController::DrawDebugRobot(const UWorld* World) const
 		if (DebugView.bLabels)
 		{
 			FString Text = P.bValid ? FString::Printf(TEXT("centre of mass (physics, %.0f kg): margin %.1f cm standing, %.1f braking or speeding up, over %d bearing"), P.MassKg,
-										  P.Margin.StaticCm, P.Margin.DynamicCm, P.Margin.Support)
+							   P.Margin.static_cm, P.Margin.dynamic_cm, P.Margin.support)
 									: FString::Printf(TEXT("centre of mass (physics, %.0f kg): margin none, nothing bears %.0f%% of the weight"), P.MassKg,
-										  100.0 * RammsCurb::PhysicsBearShare);
+										100.0 * RammsCurb::PhysicsBearShare);
 			if (R.bValid)
 			{
-				const FVector Off = RammsCurb::ToChassis(R.Frame, R.Margin.CenterOfMass) - RammsCurb::ToChassis(R.Frame, Com);
+				const FVector Off = RammsCurb::ToChassis(R.Frame, RammsCurb::FromLib(R.Margin.center_of_mass)) - RammsCurb::ToChassis(R.Frame, Com);
 				Text += FString::Printf(TEXT("\nthe model's is %+.1f fore, %+.1f right, %+.1f up of it (cm)"), Off.X, Off.Y, Off.Z);
 			}
 			Label(*DebugState, Com - FVector(0.0, 0.0, 14.0), Text, PhysicsColour);
@@ -977,7 +971,7 @@ void URammsCurbNegotiationController::DrawDebugRobot(const UWorld* World) const
 	FString Attitude = FString::Printf(TEXT("pitch %+.1f  roll %+.1f deg"), PitchRoll.X, PitchRoll.Y);
 	if (bRunning)
 	{
-		const FVector2D Planned = Executor->GetPlannedAttitude();
+		const FVector2D Planned = RammsCurb::FromLib(Executor->get_planned_attitude());
 		DrawDebugDirectionalArrow(World, Up0, Up0 + UpFor(Forward, Planned.X, Planned.Y) * 60.0, 8.0f, PlannedColour, false, -1.0f, OnTop, 2.0f);
 		Attitude += FString::Printf(TEXT("  (plan %+.1f, %+.1f)"), Planned.X, Planned.Y);
 	}
@@ -987,11 +981,11 @@ void URammsCurbNegotiationController::DrawDebugRobot(const UWorld* World) const
 		FString Lines = FString::Printf(TEXT("curb: %s"), *Status);
 		if (bRunning)
 		{
-			const RammsCurb::FExecDiag& D = Executor->GetDiag();
-			Lines += FString::Printf(TEXT("\n%s  S %.0f cm  %.1f s"), RammsCurb::ExecPhaseName(Executor->GetPhase()), Executor->GetS(),
-				Executor->GetElapsed());
+			const rammp::curb::ExecDiag& D = Executor->get_diag();
+			Lines += FString::Printf(TEXT("\n%s  S %.0f cm  %.1f s"), *RammsCurb::FromLib(rammp::curb::exec_phase_name(Executor->get_phase())), Executor->get_s(),
+				Executor->get_elapsed());
 			Lines += FString::Printf(TEXT("\nspeed %.1f / %.1f cm/s, set by %s"),
-				Telemetry && Telemetry->Motion.IsFull() ? Telemetry->Motion.GetSpeed() : 0.0f, DriveSpeed, RammsCurb::ExecTermName(D.TargetBy));
+				Telemetry && Telemetry->motion.is_full() ? Telemetry->motion.get_speed() : 0.0f, DriveSpeed, *RammsCurb::FromLib(rammp::curb::exec_term_name(D.target_by)));
 		}
 		Lines += TEXT("\n") + Attitude;
 		Label(*DebugState, Up0 + FVector(0.0, 0.0, 75.0), Lines);

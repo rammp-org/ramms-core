@@ -10,7 +10,7 @@
 #include "CoreMinimal.h"
 #include "Misc/AutomationTest.h"
 
-#include "Curb/RammsCurbSeat.h"
+#include "Curb/RammsCurbLibrary.h"
 #include "RammsDifferentialDriveController.h"
 #include "RammsHolonomicDriveController.h"
 #include "RammsRobotBaseComponent.h"
@@ -174,7 +174,7 @@ namespace RammsSeatModeLimitTests
 		{
 			FRammsCurbSeat Mechanism;
 			Mechanism.Linkage = ToyFiveBar();
-			return RammsCurb::SeatSolve(Mechanism, P, FVector2D::ZeroVector, OutAngles);
+			return rammp::curb::seat_solve(RammsCurb::GeometryToLib(Mechanism), RammsCurb::ToLib(P), rammp::Vec2d{}, RammsCurb::LibOut(OutAngles));
 		}
 
 		/** The seat's two motors commanded straight (as a drive stance or a crossing commands them), the seat

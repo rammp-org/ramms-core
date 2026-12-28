@@ -11,7 +11,7 @@
 // rocks. A real robot base drives the wheels through an actuation backend
 // that is this plant, stepped at a physics rate between ticks of a small
 // crossing controller that commands the wheels as the curb controller does
-// (RammsCurb::WheelLegPart, FWheelFeed, RammsDrive::GravityTurnForces /
+// (rammp::curb::wheel_leg_part, WheelFeed, RammsDrive::GravityTurnForces /
 // GravityWheelForces).
 //
 // What it shows: told its leg's motion once a tick, from what was measured
@@ -29,7 +29,7 @@
 #include "Misc/AutomationTest.h"
 #include "UObject/Package.h"
 
-#include "Curb/RammsCurbSpeedLaw.h"
+#include "Curb/RammsCurbLibrary.h"
 #include "RammsActuationBackend.h"
 #include "RammsActuationBackendRegistry.h"
 #include "RammsDriveHandOver.h"
@@ -323,7 +323,7 @@ namespace RammsCurbWheelFollowTests
 		double						  PhysicsStep = 0.001;
 
 		// --- the controller's own state: each leg's feed as the curb controller keeps it ---
-		RammsCurb::FWheelFeed Feed[2];
+		rammp::curb::WheelFeed Feed[2];
 		double				  Lag[2] = { 0.0, 0.0 }, LastLag[2] = { 0.0, 0.0 }, LastLink[2] = { 0.0, 0.0 };
 		bool				  bMeasured = false;
 		/** The legs' servo lag as the controller's model has it (s). */
@@ -418,7 +418,7 @@ namespace RammsCurbWheelFollowTests
 			for (int32 i = 0; i < 2; ++i)
 			{
 				const float Carrier = bMeasured ? static_cast<float>((R.Link[i] - LastLink[i]) / Dt) : 0.0f;
-				Feed[i].Measure(DtF, FVector2D(100.0 * R.Hub[i], 0.0), Carrier, FVector2D(100.0 * (Lag[i] - LastLag[i]) / Dt, 0.0));
+				Feed[i].measure(DtF, RammsCurb::ToLib(FVector2D(100.0 * R.Hub[i], 0.0)), Carrier, RammsCurb::ToLib(FVector2D(100.0 * (Lag[i] - LastLag[i]) / Dt, 0.0)));
 				LastLink[i] = R.Link[i];
 				LastLag[i] = Lag[i];
 			}
@@ -427,8 +427,8 @@ namespace RammsCurbWheelFollowTests
 			for (int32 i = 0; i < 2; ++i)
 			{
 				R.LegCommand[i] = LegCommandM[i];
-				const double Next = RammsCurb::LagStep(static_cast<float>(Lag[i]), static_cast<float>(LegCommandM[i]), DtF, static_cast<float>(ModelLagSeconds));
-				Feed[i].Predict(FVector2D(100.0 * (Next - Lag[i]) / Dt, 0.0));
+				const double Next = rammp::curb::lag_step(static_cast<float>(Lag[i]), static_cast<float>(LegCommandM[i]), DtF, static_cast<float>(ModelLagSeconds));
+				Feed[i].predict(RammsCurb::ToLib(FVector2D(100.0 * (Next - Lag[i]) / Dt, 0.0)));
 				Lag[i] = Next;
 			}
 			// The slope's pull on the wheels that roll straight ahead, by what the robot stands on.
@@ -470,9 +470,9 @@ namespace RammsCurbWheelFollowTests
 			{
 				const FName					   Motor = i == 0 ? LeftMotor : RightMotor;
 				const bool					   bFollowed = bFollow && Base->CanFollowMotorLeg(Motor);
-				const RammsCurb::FWheelLegPart Part = RammsCurb::WheelLegPart(&Feed[i], 0, true, bFollowed);
-				const double				   Ground = 100.0 * SpeedMS + Part.LegXRate - YawAsk * 100.0 * FWalker::SideOf(i) * R.Track;
-				const double				   Rate = Ground / (100.0 * R.Radius) - Part.CarrierRate;
+				const rammp::curb::WheelLegPart Part = rammp::curb::wheel_leg_part(&Feed[i], 0, true, bFollowed);
+				const double					Ground = 100.0 * SpeedMS + Part.leg_x_rate - YawAsk * 100.0 * FWalker::SideOf(i) * R.Track;
+				const double					Rate = Ground / (100.0 * R.Radius) - Part.carrier_rate;
 				Base->SetMotorVelocityCommand(Motor, static_cast<float>(Rate));
 				if (bFollowed)
 				{
@@ -561,22 +561,22 @@ bool FRammsCurbWheelFollowRate::RunTest(const FString& Parameters)
 	TestTrue(TEXT("an axle that stands upright rolls nowhere"), FMath::IsNearlyEqual(Rate(0.7, FVector(0.3, 0.0, 0.0), Up), -0.7, 1e-12));
 
 	// The leg's part of a command: out of the feed where the controller sends it, nothing where the loop follows.
-	RammsCurb::FWheelFeed Feed;
+	rammp::curb::WheelFeed Feed;
 	for (int32 k = 0; k < 8; ++k)
 	{
 		// A leg walking aft at 20 cm/s, its link turning -0.05 rad per cm.
-		Feed.Measure(0.05f, FVector2D(-1.0 * k, 0.0), k > 0 ? 1.0f : 0.0f, FVector2D(k > 0 ? -20.0 : 0.0, 0.0));
-		Feed.Predict(FVector2D(-20.0, 0.0));
+		Feed.measure(0.05f, RammsCurb::ToLib(FVector2D(-1.0 * k, 0.0)), k > 0 ? 1.0f : 0.0f, RammsCurb::ToLib(FVector2D(k > 0 ? -20.0 : 0.0, 0.0)));
+		Feed.predict(RammsCurb::ToLib(FVector2D(-20.0, 0.0)));
 	}
-	const RammsCurb::FWheelLegPart Sent = RammsCurb::WheelLegPart(&Feed, 0, true, false);
-	TestTrue(FString::Printf(TEXT("sent, the leg's rate and its link's turn are in the command (%.1f cm/s, %.2f rad/s)"), Sent.LegXRate, Sent.CarrierRate),
-		FMath::IsNearlyEqual(Sent.LegXRate, -20.0f, 0.01f) && FMath::IsNearlyEqual(Sent.CarrierRate, 1.0f, 0.01f));
-	const RammsCurb::FWheelLegPart NoCarrier = RammsCurb::WheelLegPart(&Feed, 0, false, false);
-	TestTrue(TEXT("...the link's turn only where the carrier term is on"), FMath::IsNearlyEqual(NoCarrier.LegXRate, -20.0f, 0.01f) && NoCarrier.CarrierRate == 0.0f);
-	const RammsCurb::FWheelLegPart Followed = RammsCurb::WheelLegPart(&Feed, 0, true, true);
-	TestTrue(TEXT("followed, the command carries nothing for the leg: sent as well it would be counted twice"), Followed.LegXRate == 0.0f && Followed.CarrierRate == 0.0f);
-	const RammsCurb::FWheelLegPart None = RammsCurb::WheelLegPart(nullptr, 1, true, false);
-	TestTrue(TEXT("no feed, nothing"), None.LegXRate == 0.0f && None.CarrierRate == 0.0f);
+	const rammp::curb::WheelLegPart Sent = rammp::curb::wheel_leg_part(&Feed, 0, true, false);
+	TestTrue(FString::Printf(TEXT("sent, the leg's rate and its link's turn are in the command (%.1f cm/s, %.2f rad/s)"), Sent.leg_x_rate, Sent.carrier_rate),
+		FMath::IsNearlyEqual(Sent.leg_x_rate, -20.0f, 0.01f) && FMath::IsNearlyEqual(Sent.carrier_rate, 1.0f, 0.01f));
+	const rammp::curb::WheelLegPart NoCarrier = rammp::curb::wheel_leg_part(&Feed, 0, false, false);
+	TestTrue(TEXT("...the link's turn only where the carrier term is on"), FMath::IsNearlyEqual(NoCarrier.leg_x_rate, -20.0f, 0.01f) && NoCarrier.carrier_rate == 0.0f);
+	const rammp::curb::WheelLegPart Followed = rammp::curb::wheel_leg_part(&Feed, 0, true, true);
+	TestTrue(TEXT("followed, the command carries nothing for the leg: sent as well it would be counted twice"), Followed.leg_x_rate == 0.0f && Followed.carrier_rate == 0.0f);
+	const rammp::curb::WheelLegPart None = rammp::curb::wheel_leg_part(nullptr, 1, true, false);
+	TestTrue(TEXT("no feed, nothing"), None.leg_x_rate == 0.0f && None.carrier_rate == 0.0f);
 	return true;
 }
 

@@ -2980,7 +2980,7 @@ bool FRammsRammpGen1CurbPhysicsNothingBears::RunTest(const FString& Parameters)
 		R.Curb->DebugView.bGraphs = true;
 		FRammsRammpGen1CurbTestAccess::TickDebugView(*R.Curb, 1.0f / 30.0f);
 		const RammsRammpGen1Curb::FViewState& View = FRammsRammpGen1CurbTestAccess::View(*R.Curb);
-		TestTrue(TEXT("the view's physics: its centre of mass, no margin"), View.Physics.bCentreOfMass && !View.Physics.bValid && View.Physics.Margin.Support == 0);
+		TestTrue(TEXT("the view's physics: its centre of mass, no margin"), View.Physics.bCentreOfMass && !View.Physics.bValid && View.Physics.Margin.support == 0);
 		TestTrue(TEXT("... no margin graphed, its distance ahead of the axle graphed"),
 			View.Graph.Num() > 0 && !View.Graph.Last().Has(EGraphSeries::MarginPhysics) && View.Graph.Last().Has(EGraphSeries::ComAheadOfAxlePhysics));
 		FString Physics;

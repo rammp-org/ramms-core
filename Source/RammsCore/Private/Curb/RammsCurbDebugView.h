@@ -5,7 +5,7 @@
 #include "CoreMinimal.h"
 #include "Curb/RammsCurbScope.h"
 #include "Curb/RammsCurbStabilityView.h"
-#include "Curb/RammsCurbTerrainFit.h"
+#include "Curb/RammsCurbLibrary.h"
 #include "RammsCurbNegotiationTypes.h"
 #include "RammsCurbTerrain.h"
 
@@ -66,7 +66,7 @@ namespace RammsCurb
 		FVector2D				 Origin = FVector2D::ZeroVector;
 		FVector2D				 Heading = FVector2D(1.0, 0.0);
 		TArray<FDebugScanSample> Samples;
-		TArray<FTerrainLane>	 Lanes;
+		std::vector<rammp::curb::TerrainLane> Lanes;
 		float					 TrackHalfWidthCm = 0.0f;
 		/** How long it took (ms, game thread). */
 		double Ms = 0.0;
@@ -130,7 +130,7 @@ namespace RammsCurb
 		FRammsCurbSeat											  IdleSeat;
 		bool													  bIdleModel = false;
 		FString													  IdleModelWhy;
-		FRobotModel												  IdleModel;
+		rammp::curb::RobotModel									  IdleModel;
 		TArray<TWeakObjectPtr<const URamms5BarLinkageController>> IdleFiveBars;
 		double													  IdleSeatLinkAngle0 = 0.0;
 	};

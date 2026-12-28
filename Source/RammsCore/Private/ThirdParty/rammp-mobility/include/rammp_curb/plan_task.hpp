@@ -1,0 +1,78 @@
+#pragma once
+
+#include "rammp_curb/planner.hpp"
+#include "rammp_curb/schedule.hpp"
+#include "rammp_math/math.hpp"
+#include "rammp_support/workers.hpp"
+
+/**
+ * A per-wheel plan made in the background. A plan takes tens to a few hundred milliseconds (the
+ * plan lines say how long), too long for a tick, so a re-plan -- the terrain refined on the
+ * approach, the robot slowed or nudged -- runs on the program's Workers on a copy of its input; the
+ * control loop polls for it and swaps the schedule in when it is done.
+ *
+ * In the background only where the program has given Workers that have one (rammp::Workers::use, as
+ * with rammp::Threads). In a program that has given none, the plan is made on the control loop's
+ * own thread by the first is_ready(), which it holds up for as long as the plan takes.
+ */
+namespace rammp::curb {
+
+class PlanTask {
+public:
+  PlanTask() = default;
+  /** A plan under way is waited for; one that nobody has begun is dropped. */
+  ~PlanTask();
+
+  PlanTask(const PlanTask &) = delete;
+  PlanTask &operator=(const PlanTask &) = delete;
+
+  /**
+   * Plan a copy of In on a task: in the background, or, with Curb.PlanInStep 1, waited for here
+   * (the caller held until it is done, so is_ready() is true on return). A plan already under way
+   * is left to finish and its result dropped: only the latest counts.
+   */
+  void launch(const PlannerInput &in);
+
+  /** Launched and not yet taken (running or done). */
+  bool is_pending() const { return pending_; }
+
+  /** Done and not yet taken. (Without Workers of the program's: made here.) */
+  bool is_ready() const;
+
+  /** The finished schedule (moved out); false while it is still running or nothing is pending. */
+  bool take(CurbSchedule &out);
+
+  /** Wait until the pending plan is done (tests; shutdown). */
+  void wait() const;
+
+  /**
+   * A plan already made, pending and done as if launched and planned here
+   * (tests: the controller's take of a plan it did not have to make).
+   */
+  void put_done(CurbSchedule made);
+
+  /** Seconds from launch to now (or to when it was taken). */
+  double pending_seconds() const;
+
+  /**
+   * How long Launch held the caller for the copy and the hand-off (s).
+   * Not the wait under Curb.PlanInStep: pending_seconds has that.
+   */
+  double launch_seconds() const { return last_launch_seconds_; }
+
+  /**
+   * How long Launch held the caller for the plan itself, with Curb.PlanInStep 1 (s); 0: it did not.
+   * Worth a line in the log: left on by mistake, the robot rolls on with nothing ticking meanwhile.
+   */
+  double held_seconds() const { return last_held_seconds_; }
+
+private:
+  rammp::Task<CurbSchedule> task_;
+  bool pending_ = false;
+  double launched_at_ = 0.0;
+  double taken_at_ = 0.0;
+  double last_launch_seconds_ = 0.0;
+  double last_held_seconds_ = 0.0;
+};
+
+} // namespace rammp::curb

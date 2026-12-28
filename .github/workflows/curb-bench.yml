@@ -1,6 +1,6 @@
 name: curb bench
 
-# The curb planner's and executor's own tests, without Unreal (Tools/CurbBench).
+# The curb bench (Tools/CurbBench), its stand-in for Unreal, and the copy of rammp-mobility, whose own tests are run there.
 
 on:
   pull_request:
@@ -30,13 +30,12 @@ jobs:
         run: |
           cmake -S Tools/CurbBench -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.compiler }}
           cmake --build build -j "$(nproc)"
-      - name: The planner's own tests
-        run: ctest --test-dir build -j "$(nproc)" --output-on-failure
+      - name: The bench's own tests, and the stand-in's
+        run: ctest --test-dir build --output-on-failure
       - name: A crossing up and one down
         run: printf 'id=up step=15.24\nid=down step=-15.24\n' | build/curb_bench | tee out.jsonl && [ "$(grep -c '"exec":{"done":true' out.jsonl)" = 2 ]
 
-  # The same with every read and write watched, and what C++ leaves undefined. (Without the planner's own tests: five minutes of work are
-  # half an hour so. The crossings plan too.)
+  # The same with every read and write watched, and what C++ leaves undefined.
   sanitizers:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -46,12 +45,12 @@ jobs:
         run: |
           cmake -S Tools/CurbBench -B build -DCMAKE_BUILD_TYPE=None -DCMAKE_CXX_COMPILER=g++ "-DCMAKE_CXX_FLAGS=-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"
           cmake --build build -j "$(nproc)"
-      - name: The tests of all but the planner
-        run: build/shim_tests && build/input_tests && build/curb_tests Level LoadShare RunStats Safety Seat SpeedLaw Stability Terrain WalkShape Executor.Load
+      - name: The tests
+        run: build/shim_tests && build/input_tests
       - name: Crossings, two of them disturbed
         run: printf 'id=1 step=15.24\nid=2 step=-15.24\nid=3 step=12 approach=20 true_far=0.8\nid=4 step=-18 approach=-15 kick_at=3 kick_pitch=2\n' | build/curb_bench > out.jsonl && [ "$(wc -l < out.jsonl)" = 4 ]
 
-  # The self-levelling law is another repository's: what is here is its files, as they are at the commit VERSIONS.txt names.
+  # The self-levelling law and the curb planner are another repository's: what is here is its files, as they are at the commit VERSIONS.txt names.
   copies:
     runs-on: ubuntu-24.04
     timeout-minutes: 5

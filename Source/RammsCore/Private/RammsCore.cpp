@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "RammsCore.h"
+#include "Curb/RammsCurbLibrary.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/Paths.h"
 #include "RammsChaosImuProvider.h"
@@ -36,6 +37,8 @@ void FRammsCoreModule::StartupModule()
 		UE_LOG(LogTemp, Warning, TEXT("RammsCore: Shader directory not found at: %s"), *PluginShaderDir);
 	}
 
+	RammsCurb::AttachLibrary();
+
 	// Physics-rate IMU data from Chaos (URammsPhysicsImuSubsystem); RammsMujocoSupport registers MuJoCo's.
 	RammsImuProviders::Register(ERammsImuSource::Chaos, FRammsImuProviderFactory::CreateStatic(&MakeRammsChaosImuProvider));
 
@@ -46,6 +49,7 @@ void FRammsCoreModule::StartupModule()
 void FRammsCoreModule::ShutdownModule()
 {
 	RammsImuProviders::Unregister(ERammsImuSource::Chaos);
+	RammsCurb::DetachLibrary();
 }
 
 #undef LOCTEXT_NAMESPACE

@@ -2,7 +2,7 @@
 
 #include "RammsSeatMechanismController.h"
 
-#include "Curb/RammsCurbSeat.h"
+#include "Curb/RammsCurbLibrary.h"
 #include "Engine/DataTable.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
@@ -96,9 +96,9 @@ void URammsSeatMechanismController::BeginPlay()
 	Mechanism.TiltAngleSign = TiltAngleSign < 0.0f ? -1.0f : 1.0f;
 	Mechanism.MaxPitchDeg = MaxTiltDeg;
 
-	const RammsCurb::FSeatPose Zero = RammsCurb::SeatForward(Mechanism, FVector2D::ZeroVector);
-	bResolved = Mechanism.IsSet() && Zero.bValid;
-	LinkAngle0 = Zero.LinkAngle;
+	const rammp::curb::SeatPose Zero = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Mechanism), rammp::Vec2d{});
+	bResolved = Mechanism.IsSet() && Zero.valid;
+	LinkAngle0 = Zero.link_angle;
 	if (!bResolved)
 	{
 		UE_LOG(LogTemp, Warning, TEXT("RammsSeatMechanismController on '%s': the seat's 5-bar is unset or does not close at its zero pose; no seat controls."),
@@ -252,13 +252,13 @@ bool URammsSeatMechanismController::CommandedPose(FVector2D& OutPivot, double& O
 	{
 		return false;
 	}
-	const RammsCurb::FSeatPose Pose = RammsCurb::SeatForward(Mechanism, CommandedAngles());
-	if (!Pose.bValid)
+	const rammp::curb::SeatPose Pose = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Mechanism), RammsCurb::ToLib(CommandedAngles()));
+	if (!Pose.valid)
 	{
 		return false;
 	}
-	OutPivot = Pose.Pivot;
-	OutPitchRad = RammsCurb::SeatPlatformPitch(Mechanism, Pose.LinkAngle, LinkAngle0, CommandOf(Mechanism.TiltMotor));
+	OutPivot = RammsCurb::FromLib(Pose.pivot);
+	OutPitchRad = rammp::curb::seat_platform_pitch(RammsCurb::GeometryToLib(Mechanism), Pose.link_angle, LinkAngle0, CommandOf(Mechanism.TiltMotor));
 	return true;
 }
 
@@ -279,13 +279,16 @@ bool URammsSeatMechanismController::Reachable(FVector2D Target, FVector2D Hint, 
 	{
 		return false;
 	}
-	const auto Within = [this, &OutAngles]() {
-		return WithinRange(Mechanism.Linkage.ProximalMotorA, OutAngles.X) && WithinRange(Mechanism.Linkage.ProximalMotorB, OutAngles.Y);
+	const rammp::curb::SeatSpec Lib = RammsCurb::GeometryToLib(Mechanism);
+	const auto					Solves = [&](const rammp::Vec2d& From) {
+		 rammp::Vec2d Angles = RammsCurb::ToLib(OutAngles);
+		 const bool	  bSolved = rammp::curb::seat_solve(Lib, RammsCurb::ToLib(Target), From, Angles);
+		 OutAngles = RammsCurb::FromLib(Angles);
+		 return bSolved && WithinRange(Mechanism.Linkage.ProximalMotorA, OutAngles.X) && WithinRange(Mechanism.Linkage.ProximalMotorB, OutAngles.Y);
 	};
 	// From the hint (the mechanism's own branch), else from the zero pose for
 	// a target too far for Newton to walk to from where the seat is.
-	return (RammsCurb::SeatSolve(Mechanism, Target, Hint, OutAngles) && Within())
-		|| (RammsCurb::SeatSolve(Mechanism, Target, FVector2D::ZeroVector, OutAngles) && Within());
+	return Solves(RammsCurb::ToLib(Hint)) || Solves(rammp::Vec2d{});
 }
 
 bool URammsSeatMechanismController::OwnsSeat() const
@@ -397,10 +400,10 @@ FVector2D URammsSeatMechanismController::GetPivot(bool& bValid) const
 	{
 		return FVector2D::ZeroVector;
 	}
-	const RammsCurb::FSeatPose Pose = RammsCurb::SeatForward(Mechanism,
-		FVector2D(Base->GetMotorValue(Mechanism.Linkage.ProximalMotorA), Base->GetMotorValue(Mechanism.Linkage.ProximalMotorB)));
-	bValid = Pose.bValid;
-	return Pose.Pivot;
+	const rammp::curb::SeatPose Pose = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Mechanism),
+		RammsCurb::ToLib(FVector2D(Base->GetMotorValue(Mechanism.Linkage.ProximalMotorA), Base->GetMotorValue(Mechanism.Linkage.ProximalMotorB))));
+	bValid = Pose.valid;
+	return RammsCurb::FromLib(Pose.pivot);
 }
 
 float URammsSeatMechanismController::GetTiltDeg(bool& bValid) const
@@ -411,11 +414,11 @@ float URammsSeatMechanismController::GetTiltDeg(bool& bValid) const
 	{
 		return 0.0f;
 	}
-	const RammsCurb::FSeatPose Pose = RammsCurb::SeatForward(Mechanism,
-		FVector2D(Base->GetMotorValue(Mechanism.Linkage.ProximalMotorA), Base->GetMotorValue(Mechanism.Linkage.ProximalMotorB)));
-	bValid = Pose.bValid;
+	const rammp::curb::SeatPose Pose = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Mechanism),
+		RammsCurb::ToLib(FVector2D(Base->GetMotorValue(Mechanism.Linkage.ProximalMotorA), Base->GetMotorValue(Mechanism.Linkage.ProximalMotorB))));
+	bValid = Pose.valid;
 	const double Tilt = Mechanism.TiltMotor.IsNone() ? 0.0 : static_cast<double>(Base->GetMotorValue(Mechanism.TiltMotor));
-	return static_cast<float>(FMath::RadiansToDegrees(RammsCurb::SeatPlatformPitch(Mechanism, Pose.LinkAngle, LinkAngle0, Tilt)));
+	return static_cast<float>(FMath::RadiansToDegrees(rammp::curb::seat_platform_pitch(RammsCurb::GeometryToLib(Mechanism), Pose.link_angle, LinkAngle0, Tilt)));
 }
 
 void URammsSeatMechanismController::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
@@ -567,9 +570,9 @@ void URammsSeatMechanismController::StepHold(float DeltaTime)
 	// The tilt from the link where it stands, not where it was sent: the
 	// loaded 5-bar sits short of its command, by enough near the top of its
 	// travel to pitch the platform several degrees.
-	const RammsCurb::FSeatPose Measured = RammsCurb::SeatForward(Mechanism,
-		FVector2D(Base->GetMotorValue(Mechanism.Linkage.ProximalMotorA), Base->GetMotorValue(Mechanism.Linkage.ProximalMotorB)));
-	const double			   Link = Measured.bValid ? Measured.LinkAngle : RammsCurb::SeatForward(Mechanism, HeldAngles).LinkAngle;
+	const rammp::curb::SeatPose Measured = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Mechanism),
+		RammsCurb::ToLib(FVector2D(Base->GetMotorValue(Mechanism.Linkage.ProximalMotorA), Base->GetMotorValue(Mechanism.Linkage.ProximalMotorB))));
+	const double				Link = Measured.valid ? Measured.link_angle : rammp::curb::seat_forward(RammsCurb::GeometryToLib(Mechanism), RammsCurb::ToLib(HeldAngles)).link_angle;
 	if (!bLinkFiltered)
 	{
 		FilteredLinkAngle = Link;
@@ -580,7 +583,7 @@ void URammsSeatMechanismController::StepHold(float DeltaTime)
 		const double Alpha = LinkFilterSeconds > 0.0f ? FMath::Clamp(DeltaTime / static_cast<double>(LinkFilterSeconds), 0.0, 1.0) : 1.0;
 		FilteredLinkAngle += FMath::FindDeltaAngleRadians(FilteredLinkAngle, Link) * Alpha;
 	}
-	Base->SetMotorCommand(Mechanism.TiltMotor, static_cast<float>(RammsCurb::SeatTiltFor(Mechanism, FilteredLinkAngle, LinkAngle0, TiltNowRad)));
+	Base->SetMotorCommand(Mechanism.TiltMotor, static_cast<float>(rammp::curb::seat_tilt_for(RammsCurb::GeometryToLib(Mechanism), FilteredLinkAngle, LinkAngle0, TiltNowRad)));
 }
 
 bool URammsSeatMechanismController::MeasureRegion() const
@@ -598,7 +601,7 @@ bool URammsSeatMechanismController::MeasureRegion() const
 	CachedOutline.Reset();
 	CachedRows.Reset();
 	// The image of the motors' ranges, sampled: every pose the 5-bar closes in
-	// with its knees inside their ranges (SeatSolve from the pose itself checks
+	// with its knees inside their ranges (seat_solve from the pose itself checks
 	// them), binned by the pivot's height. Sampling the motors rather than
 	// scanning targets needs no seed and finds every part of the region.
 	auto RangeOf = [Base](FName Motor) {
@@ -608,27 +611,28 @@ bool URammsSeatMechanismController::MeasureRegion() const
 	const FVector2D		   RangeA = RangeOf(Mechanism.Linkage.ProximalMotorA);
 	const FVector2D		   RangeB = RangeOf(Mechanism.Linkage.ProximalMotorB);
 	const int32			   N = FMath::Max(RegionSamples, 8);
+	const rammp::curb::SeatSpec Lib = RammsCurb::GeometryToLib(Mechanism);
 	TMap<int32, FVector2D> Rows; // height (cm, rounded) -> fore/aft min, max
 	for (int32 i = 0; i <= N; ++i)
 	{
 		for (int32 j = 0; j <= N; ++j)
 		{
 			const FVector2D			   Angles(FMath::Lerp(RangeA.X, RangeA.Y, static_cast<double>(i) / N), FMath::Lerp(RangeB.X, RangeB.Y, static_cast<double>(j) / N));
-			const RammsCurb::FSeatPose Pose = RammsCurb::SeatForward(Mechanism, Angles);
-			FVector2D				   Check;
-			if (!Pose.bValid || !RammsCurb::SeatSolve(Mechanism, Pose.Pivot, Angles, Check))
+			const rammp::curb::SeatPose Pose = rammp::curb::seat_forward(Lib, RammsCurb::ToLib(Angles));
+			rammp::Vec2d				Check;
+			if (!Pose.valid || !rammp::curb::seat_solve(Lib, Pose.pivot, RammsCurb::ToLib(Angles), Check))
 			{
 				continue;
 			}
-			const int32 Key = FMath::RoundToInt32(Pose.Pivot.Y);
+			const int32 Key = FMath::RoundToInt32(Pose.pivot.y());
 			if (FVector2D* Row = Rows.Find(Key))
 			{
-				Row->X = FMath::Min(Row->X, Pose.Pivot.X);
-				Row->Y = FMath::Max(Row->Y, Pose.Pivot.X);
+				Row->X = FMath::Min(Row->X, Pose.pivot.x());
+				Row->Y = FMath::Max(Row->Y, Pose.pivot.x());
 			}
 			else
 			{
-				Rows.Add(Key, FVector2D(Pose.Pivot.X, Pose.Pivot.X));
+				Rows.Add(Key, FVector2D(Pose.pivot.x(), Pose.pivot.x()));
 			}
 		}
 	}

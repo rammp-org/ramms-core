@@ -83,4 +83,24 @@ namespace RammsCurb
 		bool   bArmed = true;
 		double ScanLeft = 0.0;
 	};
+
+	/** What a crossing's drive controls are paired with (FRammsControlAxis::
+	 *  PairedAxis), so that a stick's X drives what it drives in the mode the
+	 *  crossing took the robot from. */
+	struct FStickPairs
+	{
+		FName Forward;
+		FName Turn;
+		FName Strafe;
+	};
+	/**
+	 * The pairs for SideAxis, the control that mode pairs drive.forward with:
+	 * drive.strafe (a holonomic drive) pairs drive.forward with drive.strafe and
+	 * the other way round, drive.turn with none; anything else -- drive.turn (a
+	 * differential drive), none -- pairs drive.forward with drive.turn and back,
+	 * drive.strafe with none. A stick held to one side through the take-over
+	 * and the hand-back then drives the same control throughout, and never
+	 * waits for centre on a change of what its X drives.
+	 */
+	FStickPairs StickPairs(FName SideAxis);
 } // namespace RammsCurb

@@ -4,8 +4,7 @@
 
 #include "Curb/RammsCurbAssist.h"
 #include "Curb/RammsCurbScope.h"
-#include "Curb/RammsCurbSpeedLaw.h"
-#include "Curb/RammsCurbStick.h"
+#include "Curb/RammsCurbLibrary.h"
 #include "Curb/RammsRammpGen1Curb.h"
 #include "Curb/RammsRammpGen1CurbMeter.h"
 #include "Curb/RammsRammpGen1CurbView.h"
@@ -1040,9 +1039,9 @@ void URammsRammpGen1CurbController::TakeUpStopped()
 	RearTrimRad = 0.0f;
 	if (!StickGate.IsValid())
 	{
-		StickGate = MakePimpl<RammsCurb::FStickGate>();
+		StickGate = MakePimpl<rammp::curb::StickGate>();
 	}
-	StickGate->Reset();
+	StickGate->reset();
 	bLegsMoved = true;
 	bCancelling = Stopped.bCancelling;
 	CancelWhy = Stopped.CancelWhy;
@@ -1549,9 +1548,9 @@ void URammsRammpGen1CurbController::Begin()
 	bDriveWheelsUp = false;
 	if (!StickGate.IsValid())
 	{
-		StickGate = MakePimpl<RammsCurb::FStickGate>();
+		StickGate = MakePimpl<rammp::curb::StickGate>();
 	}
-	StickGate->Reset();
+	StickGate->reset();
 	bStickPaused = bLegsMoved = bCancelling = false;
 	StickWhy.Reset();
 	CancelWhy.Reset();
@@ -2394,7 +2393,7 @@ void URammsRammpGen1CurbController::StepBlended(float Dt)
 	const float RunCmS = FMath::Max(ChassisRunCmS, BlendV);
 	// Begun on the move, a stop whose wait its lifts will have ended by the time it gets there (ReadySeconds, at least 0;
 	// under 0: not foreseen) is rolled through rather than braked to rest at: no faster than gets it there
-	// Config.RollThroughMarginSeconds after they are due, the chassis' lag allowed for (RammsCurb::ArrivalSpeed) -- and
+	// Config.RollThroughMarginSeconds after they are due, the chassis' lag allowed for (rammp::curb::arrival_speed) -- and
 	// within BlendNearCm of the edge it is at the crawl at most, which is time it takes anyway -- nor than it could still
 	// brake to rest RoomCm past the stop, short of the face or edge, at what it stops at (that bound held hard, every
 	// tick), should what it waits for not come; a stop it would have to crawl to slower than a quarter of the crawl speed to
@@ -2421,7 +2420,7 @@ void URammsRammpGen1CurbController::StepBlended(float Dt)
 			float		Arrive = TNumericLimits<float>::Max();
 			if (Outside <= 0.0f)
 			{
-				Arrive = RammsCurb::ArrivalSpeed(Distance, RunCmS, Due, Config.DriveLagSeconds, BlendBrakeCmS2);
+				Arrive = rammp::curb::arrival_speed(Distance, RunCmS, Due, Config.DriveLagSeconds, BlendBrakeCmS2);
 			}
 			else
 			{
@@ -2429,14 +2428,14 @@ void URammsRammpGen1CurbController::StepBlended(float Dt)
 				for (int32 Pass = 0; Pass < 2; ++Pass)
 				{
 					const float Crawling = FMath::Max(0.0f, Distance - Outside - FMath::Max(0.0f, Enter - Crawl) * Config.DriveLagSeconds) / Crawl;
-					Arrive = Due > Crawling ? RammsCurb::ArrivalSpeed(Outside, RunCmS, Due - Crawling, Config.DriveLagSeconds, BlendBrakeCmS2) : TNumericLimits<float>::Max();
+					Arrive = Due > Crawling ? rammp::curb::arrival_speed(Outside, RunCmS, Due - Crawling, Config.DriveLagSeconds, BlendBrakeCmS2) : TNumericLimits<float>::Max();
 					Enter = FMath::Min(Enter, Arrive);
 				}
 			}
 			if (Arrive >= RammpGen1CurbRollFloorShare * Crawl)
 			{
 				bThrough = true;
-				const float Bound = RammsCurb::BrakingSpeed(RammsCurb::LagBrakingDistance(Distance + RoomCm, RunCmS, Config.DriveLagSeconds), BlendBrakeCmS2);
+				const float Bound = rammp::curb::braking_speed(rammp::curb::lag_braking_distance(Distance + RoomCm, RunCmS, Config.DriveLagSeconds), BlendBrakeCmS2);
 				RollBound = FMath::Min(RollBound, Bound);
 				Cap = FMath::Min(Arrive, Bound);
 			}
@@ -2451,7 +2450,7 @@ void URammsRammpGen1CurbController::StepBlended(float Dt)
 		}
 		if (bBlendSeeded && !bThrough)
 		{
-			BrakeCap = FMath::Min(BrakeCap, RammsCurb::BrakingSpeed(RammsCurb::LagBrakingDistance(Distance, RunCmS, Config.DriveLagSeconds), BlendBrakeCmS2));
+			BrakeCap = FMath::Min(BrakeCap, rammp::curb::braking_speed(rammp::curb::lag_braking_distance(Distance, RunCmS, Config.DriveLagSeconds), BlendBrakeCmS2));
 		}
 	};
 	const auto NotUp = [](EPair P) { return P == EPair::Near || P == EPair::Lifting; };
@@ -2555,7 +2554,7 @@ void URammsRammpGen1CurbController::StepBlended(float Dt)
 	float Toward = Want;
 	if (bBlendSeeded && bApproach && BlendEnd != 3)
 	{
-		const float Ahead = FMath::Max(0.0f, RammsCurb::LagBrakingDistance(FrontNear - Config.BlendNearCm, RunCmS, Config.DriveLagSeconds));
+		const float Ahead = FMath::Max(0.0f, rammp::curb::lag_braking_distance(FrontNear - Config.BlendNearCm, RunCmS, Config.DriveLagSeconds));
 		const float Curve = FMath::Sqrt(FMath::Square(Config.ApproachSpeedCmS) + 2.0f * 3.0f * Config.BlendAccelCmS2 * Ahead);
 		Toward = FMath::Min3(FMath::Max(Want, Curve), StopsCap, BlendV);
 		BlendWantCmS = Toward;
@@ -2821,33 +2820,33 @@ bool URammsRammpGen1CurbController::StepStick(float Dt, bool& bOutPaused)
 	{
 		return true;
 	}
-	RammsCurb::FStickGate& Gate = *StickGate;
-	Gate.Step(Stick, StickInput.X, StickInput.Y, StickInput.Z, Dt);
+	rammp::curb::StickGate& Gate = *StickGate;
+	Gate.step(RammsCurb::ToLib(Stick), StickInput.X, StickInput.Y, StickInput.Z, Dt);
 	// Where the crossing is: nothing moved yet; levelling to the crossing height; at it, driving up to the curb with no
 	// wheel lifted for it or over it (front omni wheels that started up are not lifted for it: until they reach the
 	// edge, going back to the stance lowers them onto the road they left); or crossing, to the end.
 	using EPhase = ERammsRammpGen1CurbPhase;
-	RammsCurb::FStickStage Stage;
-	Stage.bLegsMoved = bLegsMoved;
-	Stage.bLevelled = Phase != EPhase::Level;
-	Stage.bCrossing = Phase == EPhase::FrontUp
+	rammp::curb::StickStage Stage;
+	Stage.legs_moved = bLegsMoved;
+	Stage.levelled = Phase != EPhase::Level;
+	Stage.crossing = Phase == EPhase::FrontUp
 		|| (Phase == EPhase::ToEdge && (!bFrontUp || LeadingAlong(ESupport::Front) + Config.FrontOmniRadiusCm > 0.0f))
 		|| static_cast<uint8>(Phase) >= static_cast<uint8>(EPhase::FrontDown);
 	const float Still = 2.0f / Config.DriveWheelRadiusCm; // rad/s: under 2 cm/s
-	Stage.bAtRest = FMath::IsNearlyZero(DriveCmS) && FMath::Abs(Base->GetMotorVelocity(Config.DriveLeft)) < Still
+	Stage.at_rest = FMath::IsNearlyZero(DriveCmS) && FMath::Abs(Base->GetMotorVelocity(Config.DriveLeft)) < Still
 		&& FMath::Abs(Base->GetMotorVelocity(Config.DriveRight)) < Still;
-	const RammsCurb::FStickDecision Decision = RammsCurb::DecideStick(Stick, Gate, Stage);
-	switch (Decision.Action)
+	const rammp::curb::StickDecision Decision = rammp::curb::decide_stick(RammsCurb::ToLib(Stick), Gate, Stage);
+	switch (Decision.action)
 	{
-		case RammsCurb::EStickAction::Go:
+		case rammp::curb::StickAction::GO:
 			StickWhy.Reset();
 			return true;
-		case RammsCurb::EStickAction::Cancel:
-			CancelByRider(Decision.Why);
+		case rammp::curb::StickAction::CANCEL:
+			CancelByRider(RammsCurb::FromLib(Decision.why));
 			return false;
 		default:
 			bOutPaused = true;
-			StickWhy = Decision.Why;
+			StickWhy = RammsCurb::FromLib(Decision.why);
 			Status = StickWhy;
 			return true;
 	}

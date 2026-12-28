@@ -1,27 +1,40 @@
-// Plans and dry-runs curb crossings, one per core, with RammsCore's own planner and executor, without Unreal.
+// Plans and dry-runs curb crossings, one per core, with the planner and executor RammsCore's controller has (rammp-mobility's, the
+// copy in ThirdParty), without Unreal.
 //
 //     curb_bench [-j THREADS] [--cvar NAME=VALUE ...] < cases > results
 //
 // A case is a line of key=value, a result a line of JSON, in the order asked. README.md has the keys. Nothing but robot= plans
 // the crossing recorded in that file, exactly as ramms.Curb.PlanReplay does in Unreal.
 
-#include "Curb/RammsCurbDryRun.h"
-#include "Curb/RammsCurbExecutor.h"
-#include "Curb/RammsCurbPlanner.h"
-#include "HAL/IConsoleManager.h"
-#include "HAL/PlatformTime.h"
 #include "planner_input.h"
+#include "rammp_curb/executor.hpp"
+#include "rammp_curb/planner.hpp"
+#include "rammp_curb_sim/dry_run.hpp"
+#include "rammp_math/math.hpp"
+#include "rammp_support/clock.hpp"
+#include "rammp_support/setting.hpp"
 
+#include <atomic>
 #include <cctype>
-#include <condition_variable>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <map>
+#include <mutex>
+#include <set>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 namespace
 {
-	using namespace RammsCurb;
+	using rammp::Vec2d;
+	using rammp::Vec3d;
+	using namespace rammp::curb;
 
 	/** One JSON object, written as it is filled. */
 	class FJson
@@ -33,11 +46,10 @@ namespace
 			Quote(V);
 			return *this;
 		}
-		FJson& Add(const char* Key, const FString& V) { return Add(Key, V.Str()); }
 		FJson& Add(const char* Key, const char* V) { return Add(Key, std::string(V)); }
 		FJson& Add(const char* Key, bool V) { return Raw(Key, V ? "true" : "false"); }
-		FJson& Add(const char* Key, int32 V) { return Raw(Key, std::to_string(V)); }
-		FJson& Add(const char* Key, int64 V) { return Raw(Key, std::to_string(V)); }
+		FJson& Add(const char* Key, std::int32_t V) { return Raw(Key, std::to_string(V)); }
+		FJson& Add(const char* Key, std::int64_t V) { return Raw(Key, std::to_string(V)); }
 		/** A number there is none of (never measured) is null. */
 		FJson& Add(const char* Key, double V)
 		{
@@ -45,14 +57,14 @@ namespace
 			std::snprintf(Text, sizeof(Text), "%.7g", V);
 			return Raw(Key, std::isfinite(V) && std::fabs(V) < 1e300 ? Text : "null");
 		}
-		FJson& Add(const char* Key, const TArray<FString>& Lines)
+		FJson& Add(const char* Key, const std::vector<std::string>& Lines)
 		{
 			Name(Key);
 			Text += '[';
-			for (int32 i = 0; i < Lines.Num(); ++i)
+			for (std::size_t i = 0; i < Lines.size(); ++i)
 			{
 				Text += i ? "," : "";
-				Quote(Lines[i].Str());
+				Quote(Lines[i]);
 			}
 			Text += ']';
 			return *this;
@@ -194,21 +206,16 @@ namespace
 		std::map<std::string, std::string> Values;
 	};
 
-	double Rad(double Deg)
-	{
-		return FMath::DegreesToRadians(Deg);
-	}
-
 	/** The curb of the case, with the robot standing before it. */
-	void Place(FCase& C, FPlannerInput& In)
+	void Place(FCase& C, PlannerInput& In)
 	{
 		CurbBench::FCurb Curb;
 		Curb.StepCm = C.Number("step");
 		Curb.ApproachDeg = C.Number("approach");
 		Curb.GapCm = C.Number("gap", Curb.GapCm);
 		Curb.FarDepthCm = C.Number("far_depth", Curb.FarDepthCm);
-		Curb.NearDeg = FVector2D(C.Number("near_rise"), C.Number("near_side"));
-		Curb.FarDeg = FVector2D(C.Number("far_rise"), C.Number("far_side"));
+		Curb.NearDeg = Vec2d(C.Number("near_rise"), C.Number("near_side"));
+		Curb.FarDeg = Vec2d(C.Number("far_rise"), C.Number("far_side"));
 		if (std::fabs(Curb.GapCm) > 2000.0 || std::fabs(Curb.StepCm) > 200.0)
 		{
 			throw std::runtime_error("a curb this far off, or this high, is none to plan for (gap=, step=: cm)");
@@ -217,7 +224,7 @@ namespace
 	}
 
 	/** What the case has otherwise than the recording. */
-	void Change(FCase& C, FPlannerInput& In)
+	void Change(FCase& C, PlannerInput& In)
 	{
 		if (C.Has("step"))
 		{
@@ -225,12 +232,17 @@ namespace
 		}
 		if (C.Has("entry"))
 		{
-			In.EntrySpeedCmS = C.Number("entry");
-			In.bOnTheMove = In.EntrySpeedCmS > 0.0;
+			In.entry_speed_cm_s = C.Number("entry");
+			In.on_the_move = In.entry_speed_cm_s > 0.0;
 		}
+		std::set<std::string> Given;
 		for (const auto& [Name, Value] : C.Prefixed("T."))
 		{
-			if (Value.find("inf") != std::string::npos || !CurbBench::SetTuning(In.Tuning, Name, Value))
+			if (!Given.insert(CurbBench::TuningField(Name)).second)
+			{
+				throw std::runtime_error("T." + Name + " is given twice, under either of its names");
+			}
+			if (Value.find("inf") != std::string::npos || !CurbBench::SetTuning(In.tuning, Name, Value))
 			{
 				throw std::runtime_error("no tuning T." + Name + "=" + Value);
 			}
@@ -239,109 +251,121 @@ namespace
 
 	/** The rider as he is: load= times what the seat is planned for, ahead= and side= of where (cm; side + to the right). False
 	 *  where the case has none of them. */
-	bool ChangeRider(FCase& C, FRobotModel& M)
+	bool ChangeRider(FCase& C, RobotModel& M)
 	{
 		if (!C.Has("load") && !C.Has("ahead") && !C.Has("side"))
 		{
 			return false;
 		}
-		if (!M.Seat.bHas)
+		if (!M.seat.has)
 		{
 			throw std::runtime_error("load=, ahead= and side= need a robot with a seat");
 		}
 		const double Load = C.Number("load", 1.0), Ahead = C.Number("ahead"), Side = C.Number("side");
 		// The model's masses and center of mass are the whole robot's, the rider at the seat's zero pose.
-		const double  Was = M.Seat.PayloadMassKg, Is = Was * Load;
-		const FVector At(M.Seat.ZeroPivot.X + M.Seat.PayloadOffset.X, 0.0, M.Seat.ZeroPivot.Y + M.Seat.PayloadOffset.Y);
-		M.CenterOfMass = (M.CenterOfMass * M.MassKg - At * Was + (At + FVector(Ahead, Side, 0.0)) * Is) / (M.MassKg - Was + Is);
-		M.MassKg += Is - Was;
-		M.Seat.PayloadMassKg = Is;
-		M.Seat.PayloadOffset.X += Ahead;
+		const double Was = M.seat.payload_mass_kg, Is = Was * Load;
+		const Vec3d	 At(M.seat.zero_pivot.x() + M.seat.payload_offset.x(), 0.0, M.seat.zero_pivot.y() + M.seat.payload_offset.y());
+		M.center_of_mass = (M.center_of_mass * M.mass_kg - At * Was + (At + Vec3d(Ahead, Side, 0.0)) * Is) / (M.mass_kg - Was + Is);
+		M.mass_kg += Is - Was;
+		M.seat.payload_mass_kg = Is;
+		M.seat.payload_offset.x(M.seat.payload_offset.x() + Ahead);
 		return true;
 	}
 
-	FExecDryRunOptions Disturb(FCase& C)
+	ExecDryRunOptions Disturb(FCase& C)
 	{
-		FExecDryRunOptions O;
-		O.Dt = C.Number("dt", 1.0 / 60.0);
-		O.LagScale = C.Number("lag_scale", O.LagScale);
-		O.DriveLag = C.Number("drive_lag", O.DriveLag);
-		O.TrueOffsetCm = FVector2D(C.Number("true_near"), C.Number("true_far"));
-		O.RidgeHeightCm = C.Number("ridge");
-		O.RidgePastEdgeCm = C.Number("ridge_past");
-		O.KickAtSeconds = C.Number("kick_at", O.KickAtSeconds);
-		O.KickDeg = FVector2D(C.Number("kick_pitch"), C.Number("kick_roll"));
-		O.SeatPitchOffDeg = C.Number("seat_sag");
-		O.StickScale = C.Number("stick", O.StickScale);
-		O.TraceEvery = static_cast<int32>(C.Number("trace"));
+		ExecDryRunOptions O;
+		O.dt = C.Number("dt", 1.0 / 60.0);
+		O.lag_scale = C.Number("lag_scale", O.lag_scale);
+		O.drive_lag = C.Number("drive_lag", O.drive_lag);
+		O.true_offset_cm = Vec2d(C.Number("true_near"), C.Number("true_far"));
+		O.ridge_height_cm = C.Number("ridge");
+		O.ridge_past_edge_cm = C.Number("ridge_past");
+		O.kick_at_seconds = C.Number("kick_at", O.kick_at_seconds);
+		O.kick_deg = Vec2d(C.Number("kick_pitch"), C.Number("kick_roll"));
+		O.seat_pitch_off_deg = C.Number("seat_sag");
+		O.stick_scale = C.Number("stick", O.stick_scale);
+		O.trace_every = static_cast<std::int32_t>(C.Number("trace"));
 		return O;
 	}
 
-	std::string Run(const std::string& Line, const std::map<std::string, FPlannerInput>& Robots)
+	std::string Run(const std::string& Line, const std::map<std::string, PlannerInput>& Robots)
 	{
 		FJson Out;
 		try
 		{
 			FCase C(Line);
 			Out.Add("id", C.Text("id"));
-			FPlannerInput	   In = Robots.at(C.Text("robot", "made_up"));
-			const bool		   bLines = C.Number("lines") != 0.0;
-			const bool		   bExec = C.Number("exec", 1.0) != 0.0;
-			FExecDryRunOptions Options = Disturb(C);
+			PlannerInput	  In = Robots.at(C.Text("robot", "made_up"));
+			const bool		  bLines = C.Number("lines") != 0.0;
+			const bool		  bExec = C.Number("exec", 1.0) != 0.0;
+			ExecDryRunOptions Options = Disturb(C);
 			Change(C, In);
-			FRobotModel True = In.Model;
-			const bool	bTold = C.Number("told") != 0.0;
+			RobotModel True = In.model;
+			const bool bTold = C.Number("told") != 0.0;
 			if (ChangeRider(C, True))
 			{
-				In.Model = bTold ? True : In.Model;
-				Options.TrueModel = &True;
+				In.model = bTold ? True : In.model;
+				Options.true_model = &True;
 			}
 			C.AllTaken();
 
-			const double		Began = FPlatformTime::Seconds();
-			const FCurbSchedule Plan = PlanCrossing(In);
-			const double		Planned = FPlatformTime::Seconds();
-			Out.Add("class", PlanClassName(Plan.Class)).Add("summary", Plan.Summary).Add("floor", Plan.VFloor).Add("margin", Plan.MinMargin);
-			Out.Add("corridor", Plan.NarrowestCorridorCm).Add("tilt", Plan.PlannedMaxTiltDeg).Add("stops", Plan.PlannedStops);
-			Out.Add("seconds", Plan.PlannedCrossingSeconds).Add("work", Plan.PlanWork).Add("plan_ms", 1000.0 * (Planned - Began));
+			const double	   Began = rammp::clock_seconds();
+			const CurbSchedule Plan = plan_crossing(In);
+			const double	   Planned = rammp::clock_seconds();
+			Out.Add("class", plan_class_name(Plan.plan_class)).Add("summary", Plan.summary).Add("floor", Plan.v_floor).Add("margin", Plan.min_margin);
+			Out.Add("corridor", Plan.narrowest_corridor_cm).Add("tilt", Plan.planned_max_tilt_deg).Add("stops", Plan.planned_stops);
+			Out.Add("seconds", Plan.planned_crossing_seconds).Add("work", Plan.plan_work).Add("plan_ms", 1000.0 * (Planned - Began));
 			if (bLines)
 			{
-				Out.Add("schedule", Plan.Lines);
+				Out.Add("schedule", Plan.lines);
 			}
-			if (Plan.IsValid())
+			if (Plan.is_valid())
 			{
-				const FDryRunResult D = DryRun(In, Plan);
-				FJson				Dry;
-				Dry.Add("done", D.bCompleted).Add("seconds", D.Seconds).Add("clearance", D.MinSwingClearanceCm).Add("margin", D.MinMarginCm);
-				Dry.Add("attitude", D.MaxAttitudeErrorDeg).Add("stops", D.Stops);
-				Dry.Add("broken", D.KeepOffViolations + D.ForbiddenSets + D.KneeViolations).Add("notes", D.Notes);
+				const DryRunResult D = dry_run(In, Plan);
+				FJson			   Dry;
+				Dry.Add("done", D.completed).Add("seconds", D.seconds).Add("clearance", D.min_swing_clearance_cm).Add("margin", D.min_margin_cm);
+				Dry.Add("attitude", D.max_attitude_error_deg).Add("stops", D.stops);
+				Dry.Add("broken", D.keep_off_violations + D.forbidden_sets + D.knee_violations).Add("notes", D.notes);
 				Out.Raw("dry", Dry.Str());
 			}
-			if (Plan.IsValid() && bExec)
+			if (Plan.is_valid() && bExec)
 			{
-				const FExecDryRunResult R = ExecDryRun(In, Plan, Options);
-				FJson					Exec;
-				Exec.Add("done", R.bDone).Add("seconds", R.Seconds).Add("clearance", R.MinSwingClearanceCm).Add("margin", R.MinMarginCm);
-				Exec.Add("tilt", R.MaxTiltDeg).Add("stops", R.Stops).Add("min_speed", R.MinSpeedCmS).Add("holds", R.Counts.Holds);
-				Exec.Add("max_hold", R.MaxHoldSeconds).Add("keep_off", R.KeepOffViolations).Add("into_terrain", R.IntoTerrain);
-				Exec.Add("replans", R.Replans).Add("faulted", R.bFaulted).Add("why", R.FaultWhy).Add("notes", R.Notes);
-				if (!R.bDone && R.Log.Num() > 0) // what it was last at
+				const ExecDryRunResult R = exec_dry_run(In, Plan, Options);
+				FJson				   Exec;
+				Exec.Add("done", R.done).Add("seconds", R.seconds).Add("clearance", R.min_swing_clearance_cm).Add("margin", R.min_margin_cm);
+				Exec.Add("tilt", R.max_tilt_deg).Add("stops", R.stops).Add("min_speed", R.min_speed_cm_s).Add("holds", R.counts.holds);
+				Exec.Add("max_hold", R.max_hold_seconds).Add("keep_off", R.keep_off_violations).Add("into_terrain", R.into_terrain);
+				Exec.Add("replans", R.replans).Add("faulted", R.faulted).Add("why", R.fault_why).Add("notes", R.notes);
+				if (!R.done && !R.log.empty()) // what it was last at
 				{
-					Exec.Add("last", R.Log.Last());
+					Exec.Add("last", R.log.back());
 				}
 				if (bLines)
 				{
-					Exec.Add("log", R.Log).Add("trace", R.Trace);
+					Exec.Add("log", R.log).Add("trace", R.trace);
 				}
 				Out.Raw("exec", Exec.Str());
 			}
-			Out.Add("run_ms", 1000.0 * (FPlatformTime::Seconds() - Planned));
+			Out.Add("run_ms", 1000.0 * (rammp::clock_seconds() - Planned));
 		}
 		catch (const std::exception& Error)
 		{
 			Out.Add("error", Error.what());
 		}
 		return Out.Str();
+	}
+
+	/** The library's setting of a console variable's name: Ramms.Curb.X is Curb.X there, and here either will do. */
+	rammp::AnySetting* FindSetting(const std::string& Name)
+	{
+		constexpr std::string_view Ramms = "ramms.";
+		bool					   bRamms = Name.size() > Ramms.size();
+		for (std::size_t i = 0; bRamms && i < Ramms.size(); ++i)
+		{
+			bRamms = std::tolower(static_cast<unsigned char>(Name[i])) == Ramms[i];
+		}
+		return rammp::AnySetting::find(std::string_view(Name).substr(bRamms ? Ramms.size() : 0));
 	}
 
 	int Usage()
@@ -359,9 +383,9 @@ int main(int argc, char** argv)
 		const std::string Arg = argv[i];
 		if (Arg == "--cvars") // what there is, and what it is
 		{
-			for (const IConsoleVariable* V : IConsoleManager::Get().Variables)
+			for (const rammp::AnySetting* S = rammp::AnySetting::first(); S; S = S->next())
 			{
-				std::printf("%s=%g  %s\n", V->Name.c_str(), V->GetNumber(), V->Help.c_str());
+				std::printf("Ramms.%.*s=%g  %.*s\n", static_cast<int>(S->name().size()), S->name().data(), S->number(), static_cast<int>(S->help().size()), S->help().data());
 			}
 			return 0;
 		}
@@ -375,17 +399,20 @@ int main(int argc, char** argv)
 			Threads = static_cast<unsigned>(std::max(1, std::atoi(Value.c_str())));
 			continue;
 		}
-		const std::size_t At = Value.find('=');
-		IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Value.substr(0, At).c_str());
-		if (!Var || At == std::string::npos || !Var->SetText(Value.c_str() + At + 1))
+		const std::size_t  At = Value.find('=');
+		rammp::AnySetting* Setting = FindSetting(Value.substr(0, At));
+		char*			   End = nullptr;
+		const double	   Number = At == std::string::npos ? 0.0 : std::strtod(Value.c_str() + At + 1, &End);
+		if (!Setting || !End || End == Value.c_str() + At + 1 || *End || !std::isfinite(Number))
 		{
-			std::fprintf(stderr, Var ? "%s is no value for it\n" : "no console variable %s\n", Value.c_str());
+			std::fprintf(stderr, Setting ? "%s is no value for it\n" : "no console variable %s\n", Value.c_str());
 			return 2;
 		}
+		Setting->set_number(Number);
 	}
 
-	std::vector<std::string>			 Cases;
-	std::map<std::string, FPlannerInput> Robots;
+	std::vector<std::string>			Cases;
+	std::map<std::string, PlannerInput> Robots;
 	Robots["made_up"] = CurbBench::MadeUpRobot();
 	for (std::string Line; std::getline(std::cin, Line);)
 	{

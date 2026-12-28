@@ -2,8 +2,7 @@
 
 #include "Level/RammsLevelPlant.h"
 
-#include "Curb/RammsCurbRobotModel.h"
-#include "Curb/RammsCurbSeat.h"
+#include "Curb/RammsCurbLibrary.h"
 #include "GameFramework/Actor.h"
 #include "Ramms4BarKinematics.h"
 #include "Ramms5BarKinematics.h"
@@ -40,7 +39,7 @@
  * given with the legs (FLegReach::stance_ground_z, rammp::level::stance_ground); in
  * a level stance that is the lowest wheel bottoms, as before. The centre of
  * mass is the curb controller's model of it WHERE THE ROBOT STANDS
- * (RammsCurb::FRobotModel::CenterOfMassAt): Tuning.CenterOfMass is the robot
+ * (rammp::curb::RobotModel::center_of_mass_at): Tuning.CenterOfMass is the robot
  * with every leg and the seat at their zero poses, and the mass that moves
  * with the legs and with the seat (the rider on it) is carried from there to
  * where the legs' baselines and the seat's commands have them. That is not a
@@ -54,7 +53,7 @@
  * seat's controller, a drive stance and a crossing go on writing. The trim is
  * a platform pitch; the tilt motor's angle for it is the difference between
  * the angles that hold the platform at the rider's own pitch with and without
- * the trim (RammsCurb::SeatTiltFor), both at the same link angle, so that no
+ * the trim (rammp::curb::seat_tilt_for), both at the same link angle, so that no
  * trim is exactly no offset. (The link is taken as commanded for both: what
  * the seat's loaded linkage sags by is the seat controller's to make up, as
  * it does, and not something to step the seat by when the switch is thrown.)
@@ -210,8 +209,8 @@ namespace RammsLevel
 			/** What the centre of mass is reckoned from (Resolve): the curb
 			 *  controller's centre of mass at the zero poses, the robot's mass,
 			 *  each leg's moving mass and zero pose, the seat's lumps. No 4-bar
-			 *  tables: only FRobotModel::CenterOfMassAt is asked of it. */
-			RammsCurb::FRobotModel MassModel;
+			 *  tables: only RobotModel::center_of_mass_at is asked of it. */
+			rammp::curb::RobotModel MassModel;
 			/** Where the centre of mass was when the log last said it. */
 			FVector2D CentreLoggedXY = FVector2D::ZeroVector;
 			bool	  bCentreLogged = false;
@@ -347,45 +346,47 @@ namespace RammsLevel
 			// What the centre of mass is reckoned from. A leg or a seat with no
 			// zero pose to reckon its mass from, or masses that do not add up,
 			// leave that mass where the tuning's centre of mass has it.
-			MassModel = RammsCurb::FRobotModel();
+			MassModel = rammp::curb::RobotModel();
 			bCentreLogged = false;
-			MassModel.CenterOfMass = RammsCurb::TunedCenterOfMass(CurbPtr->Tuning);
-			MassModel.MassKg = FMath::IsFinite(CurbPtr->Tuning.RobotMassKg) ? FMath::Max(0.0, static_cast<double>(CurbPtr->Tuning.RobotMassKg)) : 0.0;
+			MassModel.center_of_mass = rammp::curb::tuned_center_of_mass(RammsCurb::ToLib(CurbPtr->Tuning));
+			MassModel.mass_kg = FMath::IsFinite(CurbPtr->Tuning.RobotMassKg) ? FMath::Max(0.0, static_cast<double>(CurbPtr->Tuning.RobotMassKg)) : 0.0;
 			double MovingKg = 0.0;
 			for (const FPlantLeg& Leg : Legs)
 			{
 				const FRammsCurbLeg&  CurbLeg = CurbPtr->Legs[Leg.CurbIndex];
-				RammsCurb::FModelLeg& ModelLeg = MassModel.Legs.AddDefaulted_GetRef();
+				rammp::curb::ModelLeg& ModelLeg = MassModel.legs.emplace_back();
 				bool				  bZero = false;
 				if (Leg.bFourBar)
 				{
-					ModelLeg.ZeroPose = URamms4BarKinematics::ComputeWheelCenter(CurbLeg.FourBar, 0.0f, bZero);
+					ModelLeg.zero_pose = RammsCurb::ToLib(URamms4BarKinematics::ComputeWheelCenter(CurbLeg.FourBar, 0.0f, bZero));
 				}
 				else if (const URamms5BarLinkageController* FiveBar = Leg.FiveBar.Get())
 				{
-					bZero = RammsCurb::FiveBarZeroPose(*FiveBar, ModelLeg.ZeroPose);
+					FVector2D ZeroPose = FVector2D::ZeroVector;
+					bZero = RammsCurb::FiveBarZeroPose(*FiveBar, ZeroPose);
+					ModelLeg.zero_pose = RammsCurb::ToLib(ZeroPose);
 				}
-				ModelLeg.MovingMassKg = bZero && FMath::IsFinite(CurbLeg.MovingMassKg) ? FMath::Max(0.0, static_cast<double>(CurbLeg.MovingMassKg)) : 0.0;
-				MovingKg += ModelLeg.MovingMassKg;
+				ModelLeg.moving_mass_kg = bZero && FMath::IsFinite(CurbLeg.MovingMassKg) ? FMath::Max(0.0, static_cast<double>(CurbLeg.MovingMassKg)) : 0.0;
+				MovingKg += ModelLeg.moving_mass_kg;
 			}
 			if (CurbPtr->Seat.IsSet())
 			{
-				const RammsCurb::FSeatPose Zero = RammsCurb::SeatForward(CurbPtr->Seat, FVector2D::ZeroVector);
+				const rammp::curb::SeatPose Zero = rammp::curb::seat_forward(RammsCurb::ToLib(CurbPtr->Seat), rammp::Vec2d{});
 				const double			   Mechanism = CurbPtr->Seat.MechanismMassKg;
 				const double			   Payload = CurbPtr->Seat.PayloadMassKg;
-				if (Zero.bValid && FMath::IsFinite(Mechanism) && FMath::IsFinite(Payload) && Mechanism >= 0.0 && Payload >= 0.0)
+				if (Zero.valid && FMath::IsFinite(Mechanism) && FMath::IsFinite(Payload) && Mechanism >= 0.0 && Payload >= 0.0)
 				{
-					MassModel.Seat.bHas = true;
-					MassModel.Seat.ZeroPivot = Zero.Pivot;
-					MassModel.Seat.MechanismMassKg = Mechanism;
-					MassModel.Seat.PayloadMassKg = Payload;
-					MassModel.Seat.PayloadOffset = FVector2D(CurbPtr->Seat.PayloadOffsetCm);
+					MassModel.seat.has = true;
+					MassModel.seat.zero_pivot = Zero.pivot;
+					MassModel.seat.mechanism_mass_kg = Mechanism;
+					MassModel.seat.payload_mass_kg = Payload;
+					MassModel.seat.payload_offset = RammsCurb::ToLib(FVector2D(CurbPtr->Seat.PayloadOffsetCm));
 					MovingKg += Mechanism + Payload;
 				}
 			}
-			if (!(MovingKg < MassModel.MassKg))
+			if (!(MovingKg < MassModel.mass_kg))
 			{
-				MassModel.MassKg = 0.0; // the centre of mass stays where the tuning has it
+				MassModel.mass_kg = 0.0; // the centre of mass stays where the tuning has it
 			}
 			// The seat's tilt, where the robot has one that an offset can go
 			// on. One that cannot be levelled is no reason not to level the
@@ -396,11 +397,11 @@ namespace RammsLevel
 			if (CurbPtr->Seat.IsSet() && !CurbPtr->Seat.TiltMotor.IsNone())
 			{
 				FString					   SeatWhy;
-				const RammsCurb::FSeatPose Zero = RammsCurb::SeatForward(CurbPtr->Seat, FVector2D::ZeroVector);
-				if (Zero.bValid)
+				const rammp::curb::SeatPose Zero = rammp::curb::seat_forward(RammsCurb::ToLib(CurbPtr->Seat), rammp::Vec2d{});
+				if (Zero.valid)
 				{
 					SeatMotor = AddMotor(CurbPtr->Seat.TiltMotor, SeatWhy);
-					SeatLinkAngle0 = Zero.LinkAngle;
+					SeatLinkAngle0 = Zero.link_angle;
 				}
 			}
 			return true;
@@ -449,8 +450,8 @@ namespace RammsLevel
 				float Value = 0.0f;
 				return static_cast<double>(BasePtr->GetMotorCommand(Motor, Value) ? Value : BasePtr->GetMotorValue(Motor));
 			};
-			const RammsCurb::FSeatPose Pose = RammsCurb::SeatForward(Seat, FVector2D(Commanded(Seat.Linkage.ProximalMotorA), Commanded(Seat.Linkage.ProximalMotorB)));
-			if (!Tilt.bNow || !Pose.bValid)
+			const rammp::curb::SeatPose Pose = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Seat), rammp::Vec2d(Commanded(Seat.Linkage.ProximalMotorA), Commanded(Seat.Linkage.ProximalMotorB)));
+			if (!Tilt.bNow || !Pose.valid)
 			{
 				// Nothing commands the tilt (an offset left waiting would be
 				// added to whatever next does), or the linkage does not close.
@@ -461,8 +462,8 @@ namespace RammsLevel
 				}
 				return false;
 			}
-			SeatLinkAngle = Pose.LinkAngle;
-			SeatOwnRad = RammsCurb::SeatPlatformPitch(Seat, SeatLinkAngle, SeatLinkAngle0, Tilt.NowBaseline);
+			SeatLinkAngle = Pose.link_angle;
+			SeatOwnRad = rammp::curb::seat_platform_pitch(RammsCurb::GeometryToLib(Seat), SeatLinkAngle, SeatLinkAngle0, Tilt.NowBaseline);
 			// The platform's own range about the chassis ...
 			const double MaxRad = FMath::DegreesToRadians(FMath::Max(0.0, static_cast<double>(Seat.MaxPitchDeg)));
 			double		 LowRad = -MaxRad - SeatOwnRad;
@@ -495,8 +496,8 @@ namespace RammsLevel
 			// Both solved the same way, at the same link angle: no trim asked
 			// is exactly no offset given.
 			const FRammsCurbSeat& Seat = CurbPtr->Seat;
-			const double		  With = RammsCurb::SeatTiltFor(Seat, SeatLinkAngle, SeatLinkAngle0, SeatOwnRad + FMath::DegreesToRadians(TrimDeg));
-			const double		  Without = RammsCurb::SeatTiltFor(Seat, SeatLinkAngle, SeatLinkAngle0, SeatOwnRad);
+			const double		  With = rammp::curb::seat_tilt_for(RammsCurb::GeometryToLib(Seat), SeatLinkAngle, SeatLinkAngle0, SeatOwnRad + FMath::DegreesToRadians(TrimDeg));
+			const double		  Without = rammp::curb::seat_tilt_for(RammsCurb::GeometryToLib(Seat), SeatLinkAngle, SeatLinkAngle0, SeatOwnRad);
 			BasePtr->SetMotorCommandOffset(Motors[SeatMotor].Id, static_cast<float>(With - Without), LayerPtr);
 			RememberOffsets();
 		}
@@ -803,7 +804,7 @@ namespace RammsLevel
 				bCentreLogged = true;
 				CentreLoggedXY = CentreOfMassXY;
 				UE_LOG(LogRammsLevelPlant, Log, TEXT("[Level] '%s': centre of mass where the robot stands (%+.1f, %+.1f) cm on the chassis; (%+.1f, %+.1f) at the zero poses"),
-					*GetNameSafe(CurbPtr->GetOwner()), CentreOfMassXY.X, CentreOfMassXY.Y, MassModel.CenterOfMass.X, MassModel.CenterOfMass.Y);
+					*GetNameSafe(CurbPtr->GetOwner()), CentreOfMassXY.X, CentreOfMassXY.Y, MassModel.center_of_mass.x(), MassModel.center_of_mass.y());
 			}
 			rammp::level::stance_ground(ToLaw(OutLegs), {}, ToLaw(CentreOfMassXY));
 			return true;
@@ -813,8 +814,9 @@ namespace RammsLevel
 		{
 			const URammsRobotBaseComponent*		   BasePtr = Base.Get();
 			const URammsCurbNegotiationController* CurbPtr = Curb.Get();
-			FVector								   Centre = MassModel.CenterOfMassAt(WheelXZ);
-			if (BasePtr && CurbPtr && MassModel.Seat.bHas)
+			const std::vector<rammp::Vec2d>		   Wheels = RammsCurb::ToLib(WheelXZ);
+			FVector								   Centre = RammsCurb::FromLib(MassModel.center_of_mass_at(Wheels));
+			if (BasePtr && CurbPtr && MassModel.seat.has)
 			{
 				// The seat as it is commanded (where nothing has commanded it,
 				// as it stands): its own commands, under any trim of ours.
@@ -823,15 +825,15 @@ namespace RammsLevel
 					   float Value = 0.0f;
 					   return static_cast<double>(BasePtr->GetMotorCommand(Motor, Value) ? Value : BasePtr->GetMotorValue(Motor));
 				};
-				const RammsCurb::FSeatPose Zero = RammsCurb::SeatForward(Seat, FVector2D::ZeroVector);
-				const RammsCurb::FSeatPose Pose = RammsCurb::SeatForward(Seat, FVector2D(Commanded(Seat.Linkage.ProximalMotorA), Commanded(Seat.Linkage.ProximalMotorB)));
-				if (Zero.bValid && Pose.bValid)
+				const rammp::curb::SeatPose Zero = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Seat), rammp::Vec2d{});
+				const rammp::curb::SeatPose Pose = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Seat), rammp::Vec2d(Commanded(Seat.Linkage.ProximalMotorA), Commanded(Seat.Linkage.ProximalMotorB)));
+				if (Zero.valid && Pose.valid)
 				{
-					const double PitchRad = RammsCurb::SeatPlatformPitch(Seat, Pose.LinkAngle, Zero.LinkAngle, Seat.TiltMotor.IsNone() ? 0.0 : Commanded(Seat.TiltMotor));
-					Centre = MassModel.CenterOfMassAt(WheelXZ, Pose.Pivot, PitchRad);
+					const double PitchRad = rammp::curb::seat_platform_pitch(RammsCurb::GeometryToLib(Seat), Pose.link_angle, Zero.link_angle, Seat.TiltMotor.IsNone() ? 0.0 : Commanded(Seat.TiltMotor));
+					Centre = RammsCurb::FromLib(MassModel.center_of_mass_at(Wheels, Pose.pivot, PitchRad));
 				}
 			}
-			return FMath::IsFinite(Centre.X) && FMath::IsFinite(Centre.Y) ? FVector2D(Centre.X, Centre.Y) : FVector2D(MassModel.CenterOfMass.X, MassModel.CenterOfMass.Y);
+			return FMath::IsFinite(Centre.X) && FMath::IsFinite(Centre.Y) ? FVector2D(Centre.X, Centre.Y) : FVector2D(MassModel.center_of_mass.x(), MassModel.center_of_mass.y());
 		}
 
 		void FLegPlant::RestLegsAt(TConstArrayView<double> Z, TArrayView<FLegReach> InOutLegs) const

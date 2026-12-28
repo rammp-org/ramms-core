@@ -19,7 +19,7 @@
   - [Quick Start](#quick-start)
   - [Developing](#developing)
     - [Code style](#code-style)
-    - [The curb planner without Unreal](#the-curb-planner-without-unreal)
+    - [Levelling and curbs: rammp-mobility](#levelling-and-curbs-rammp-mobility)
   - [Components](#components)
     - [Mobility](#mobility)
     - [Manipulation](#manipulation)
@@ -92,22 +92,22 @@ please follow the code style guidelines below.
 
 This helps ensure that consistent code formatting is applied.
 
-### The curb planner without Unreal
+### Levelling and curbs: rammp-mobility
 
-[`Tools/CurbBench`](Tools/CurbBench/README.md) builds the curb planner and its
-executor from this source as a command-line program, runs their automation
-tests, and plans and dry-runs a crossing per core. Every pull request that
-touches the source runs those tests there.
-
-### The self-levelling law
-
-What keeps the base level is a library of its own, [rammp-mobility](https://github.com/rammp-org/rammp-mobility): plain C++ that runs the same in Unreal, in a parallel simulation and on a robot's microcontroller. RammsCore has a copy of it, in `Source/RammsCore/Private/ThirdParty/rammp-mobility`, that is not to be edited here. A change to the law is made and tested there; then, in this repository:
+What keeps the base level, and what plans a curb crossing and carries it out, is a library of its own, [rammp-mobility](https://github.com/rammp-org/rammp-mobility): plain C++ that runs the same in Unreal, in a parallel simulation and on a robot. RammsCore has a copy of it, in `Source/RammsCore/Private/ThirdParty/rammp-mobility`, that is not to be edited here. A change to it is made and tested there; then, in this repository:
 
 ```sh
 python Scripts/sync_rammp_mobility.py --rammp-mobility main
 ```
 
-What is RammsCore's own is all around it: `URammsLevelAssistComponent` (the switch, the claims on the motors, hand-overs), the plants that make a robot's joints into the law's legs, and the attitude sources (`Private/Level`).
+To try one here first, commit it in a checkout of rammp-mobility and give that: `--local ../rammp-mobility`.
+
+What is RammsCore's own is all around it:
+
+- For the levelling, `URammsLevelAssistComponent` (the switch, the claims on the motors, hand-overs), the plants that make a robot's joints into the law's legs, and the attitude sources (`Private/Level`).
+- For the curbs, `URammsCurbNegotiationController` (what is measured, the terrain's traces, the motors, the stick, the modes, what is drawn) and `Private/Curb`. `RammsCurbLibrary.h` there is the way between Unreal's types and the library's. The library's settings are console variables, `Ramms.Curb.*`, and its plans are made on Unreal's threads.
+
+[`Tools/CurbBench`](Tools/CurbBench/README.md) is the planner and its executor as a command-line program: it plans and dry-runs a crossing per core.
 
 ## Components
 

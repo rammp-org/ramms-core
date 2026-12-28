@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """The copy of rammp-mobility (https://github.com/rammp-org/rammp-mobility) that RammsCore is built with.
 
-The self-levelling law is that repository's: it is changed and tested there, and taken over here by commit. What is copied,
-into Source/RammsCore/Private/ThirdParty/rammp-mobility, is the law's sources and the three headers of espp it computes with;
-VERSIONS.txt beside them has the commits. Nothing in there is edited by hand.
+The self-levelling law, and a curb crossing's planner and executor, are that repository's: they are changed and tested there,
+and taken over here by commit. What is copied, into Source/RammsCore/Private/ThirdParty/rammp-mobility, is the sources of the
+components RammsCore uses and the headers of espp they compute with; VERSIONS.txt beside them has the commits. Nothing in
+there is edited by hand.
 
     python Scripts/sync_rammp_mobility.py                      copy the commits VERSIONS.txt names again
     python Scripts/sync_rammp_mobility.py --rammp-mobility X   go over to its commit (all 40 digits), branch or tag X
     python Scripts/sync_rammp_mobility.py --check              only say whether the copy is what it should be, of commits that
                                                                are on both repositories' main (exit code 1: it is not)
+    python Scripts/sync_rammp_mobility.py --local PATH         what the checkout at PATH has committed, to try a change to
+                                                               it here before it is on its main
 
 Needs git, the network and Python 3.8 or later. Exit code 2: it could not be done, and nothing was changed.
 """
@@ -25,16 +28,20 @@ import tempfile
 URLS = {"rammp-mobility": "https://github.com/rammp-org/rammp-mobility.git", "espp": "https://github.com/esp-cpp/espp.git"}
 COPY = pathlib.Path(__file__).resolve().parent.parent / "Source/RammsCore/Private/ThirdParty/rammp-mobility"
 # What is taken: from, under the checkout; to, under the copy.
+COMPONENTS = ("rammp_math", "rammp_motion", "rammp_level", "rammp_support", "rammp_linkage", "rammp_curb", "rammp_curb_sim")
+SOURCES = [(f"components/{name}/include/{name}", f"include/{name}") for name in COMPONENTS] \
+    + [(f"components/{name}/src", f"src/{name}") for name in COMPONENTS if name != "rammp_math"]
 FILES = {
-    "rammp-mobility": [("LICENSE", "LICENSE"), ("components/rammp_math/include/rammp_math", "include/rammp_math"),
-                       ("components/rammp_level/include/rammp_level", "include/rammp_level"), ("components/rammp_level/src", "src")],
-    "espp": [("LICENSE", "espp/LICENSE")] + [(f"components/math/include/{name}.hpp", f"espp/{name}.hpp") for name in ("fast_math", "vector2d", "vector3d")],
+    "rammp-mobility": [("LICENSE", "LICENSE")] + SOURCES,
+    "espp": [("LICENSE", "espp/LICENSE")] + [(f"components/math/include/{name}.hpp", f"espp/{name}.hpp")
+                                             for name in ("fast_math", "vector2d", "vector3d", "quaternion")],
 }
 # espp's vectors include how fmt prints them. Nothing here prints one, and Unreal has no fmt: these stand in for it.
 NO_FORMATTERS = "#pragma once\n// How fmt prints this type is left out here: see Scripts/sync_rammp_mobility.py.\n"
-README = """A copy, not to be edited here: the self-levelling law of https://github.com/rammp-org/rammp-mobility and the headers of
-https://github.com/esp-cpp/espp it needs. Scripts/sync_rammp_mobility.py makes it, from the commits in VERSIONS.txt.
-RammsCore names what it uses of it in Private/Level/RammsLevelLaw.h.
+README = """A copy, not to be edited here: the self-levelling law and the curb planner and executor of
+https://github.com/rammp-org/rammp-mobility, and the headers of https://github.com/esp-cpp/espp they need.
+Scripts/sync_rammp_mobility.py makes it, from the commits in VERSIONS.txt. The way between it and Unreal's types is
+Private/Level/RammsLevelLaw.h for the levelling and Private/Curb/RammsCurbLibrary.h for the curb.
 """
 
 
@@ -81,7 +88,7 @@ def make(revisions, work, into):
             source, target = checkout / source, into / target
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(source, target) if source.is_dir() else shutil.copyfile(source, target)
-    for name in ("vector2d", "vector3d"):
+    for name in ("vector2d", "vector3d", "quaternion"):
         write(into / f"espp/{name}_formatters.hpp", NO_FORMATTERS)
     write(into / "README.md", README)
     write(into / "VERSIONS.txt", "".join(f"{name} {commit}\n" for name, commit in commits.items()))
@@ -103,7 +110,11 @@ def main():
         parser.add_argument(f"--{name}", metavar="REVISION", help=f"the commit, branch or tag of {name} (default: as in VERSIONS.txt)")
     parser.add_argument("--check", action="store_true", help="change nothing: is the copy what these commits have?")
     parser.add_argument("--force", action="store_true", help="also over changes in the copy that are not committed")
+    parser.add_argument("--local", metavar="PATH", help="rammp-mobility from this checkout, as it is committed there")
     arguments = vars(parser.parse_args())
+    if arguments["local"]:
+        URLS["rammp-mobility"] = str(pathlib.Path(arguments["local"]).resolve())
+        arguments["rammp_mobility"] = arguments["rammp_mobility"] or "HEAD"
     versions = COPY / "VERSIONS.txt"
     revisions = dict(line.split() for line in versions.read_text().splitlines() if line.strip()) if versions.exists() else {}
     for name in URLS:

@@ -5,20 +5,11 @@
 #include "Curb/RammsCurbAssist.h"
 #include "Curb/RammsCurbPreferences.h"
 #include "Curb/RammsCurbDebugView.h"
-#include "Curb/RammsCurbExecutor.h"
-#include "Curb/RammsCurbLevel.h"
-#include "Curb/RammsCurbLoadShare.h"
+#include "Curb/RammsCurbLibrary.h"
 #include "Curb/RammsCurbMeasure.h"
-#include "Curb/RammsCurbPlanTask.h"
-#include "Curb/RammsCurbPlanner.h"
-#include "Curb/RammsCurbRobotModel.h"
-#include "Curb/RammsCurbSeat.h"
-#include "Curb/RammsCurbRunStats.h"
-#include "Curb/RammsCurbSafety.h"
+#include "Curb/RammsCurbPlanReplay.h"
 #include "Curb/RammsCurbScope.h"
-#include "Curb/RammsCurbSpeedLaw.h"
 #include "Curb/RammsCurbStabilityView.h"
-#include "Curb/RammsCurbTerrainFit.h"
 #include "Debug/DebugDrawService.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
@@ -31,6 +22,7 @@
 #include "Engine/DataTable.h"
 #include "RammsDriveHandOver.h"
 #include "RammsControlIds.h"
+#include "RammsControlInputResolve.h"
 #include "RammsDifferentialDriveController.h"
 #include "RammsDriveModeSelector.h"
 #include "RammsHolonomicDriveController.h"
@@ -68,7 +60,7 @@ static TAutoConsoleVariable<float> CVarRammsCurbLoadCapMinJz(TEXT("Ramms.Curb.Lo
 // the centre walks.
 static TAutoConsoleVariable<int32> CVarRammsCurbHipRateWalk(TEXT("Ramms.Curb.HipRateWalk"), 1,
 	TEXT("Curb crossing (per-wheel gait): a centre 5-bar walks fore/aft no faster than its hips' motors turn at their MaxVelocity "
-		 "(RammsCurb::HipRateShare of it) with what its height's own move leaves them (1, the default), or at its walk's own caps "
+		 "(rammp::curb::kHipRateShare of it) with what its height's own move leaves them (1, the default), or at its walk's own caps "
 		 "alone (0). Walked past it, the faster hip falls behind the other, the leg bends off its pose and the wheel pushes the "
 		 "chassis up."),
 	ECVF_Default);
@@ -155,7 +147,7 @@ static TAutoConsoleVariable<int32> CVarRammsCurbSpeedTrim(
 static TAutoConsoleVariable<int32> CVarRammsCurbSpeedTrimLevel(
 	TEXT("ramms.Curb.SpeedTrimLevel"),
 	0,
-	TEXT("Curb crossing (per-wheel gait): the speed trim on level ground too, at most RammsCurb::SpeedTrimLevelMaxCmS\n")
+	TEXT("Curb crossing (per-wheel gait): the speed trim on level ground too, at most rammp::curb::kSpeedTrimLevelMaxCmS\n")
 		TEXT("either way (1), or on a grade only (0, the default)."),
 	ECVF_Default);
 
@@ -205,7 +197,7 @@ static TAutoConsoleVariable<int32> CVarRammsCurbRestHold(
 	TEXT("ramms.Curb.RestHold"),
 	1,
 	TEXT("Curb crossing (per-wheel gait): while the executor holds the robot still (a level-in standing still, a planned\n")
-		TEXT("stop, a hold: its command at 0), hold the chassis where it was (1, the default: RammsCurb::RestHoldSpeed), or\n")
+		TEXT("stop, a hold: its command at 0), hold the chassis where it was (1, the default: rammp::curb::rest_hold_speed), or\n")
 			TEXT("drive the wheels at 0 (0, as before: their speed loops only)."),
 	ECVF_Default);
 
@@ -249,6 +241,17 @@ static constexpr double HandOverTrackRadS = 0.3;
 
 namespace
 {
+	/** Said in the log, so that Ramms.Curb.PlanInStep left on by mistake -- with the physics running on its own, the robot rolls on with
+	 *  nothing ticking while the caller is held -- shows there. */
+	void SayIfHeld(const rammp::curb::PlanTask& Task)
+	{
+		if (Task.held_seconds() > 0.0)
+		{
+			UE_LOG(LogRammsCurb, Log, TEXT("[Curb] Ramms.Curb.PlanInStep is on: the caller was held %.0f ms for the plan (for runs with the physics locked to the frames)"),
+				1000.0 * Task.held_seconds());
+		}
+	}
+
 	const TCHAR* AxleName(ERammsCurbAxle Axle)
 	{
 		switch (Axle)
@@ -373,13 +376,13 @@ namespace
 
 	/** The seat's 5-bar where its motors are commanded now (each from its command where it has one, else from its
 	 *  joint): the pose a crossing takes the seat over from (CommandSeat). */
-	RammsCurb::FSeatPose CommandedSeatPose(const URammsRobotBaseComponent& Base, const FRammsCurbSeat& Seat)
+	rammp::curb::SeatPose CommandedSeatPose(const URammsRobotBaseComponent& Base, const FRammsCurbSeat& Seat)
 	{
 		const auto Commanded = [&Base](FName Motor) {
 			float Value = 0.0f;
 			return static_cast<double>(Base.GetMotorCommand(Motor, Value) ? Value : Base.GetMotorValue(Motor));
 		};
-		return RammsCurb::SeatForward(Seat, FVector2D(Commanded(Seat.Linkage.ProximalMotorA), Commanded(Seat.Linkage.ProximalMotorB)));
+		return rammp::curb::seat_forward(RammsCurb::GeometryToLib(Seat), rammp::Vec2d(Commanded(Seat.Linkage.ProximalMotorA), Commanded(Seat.Linkage.ProximalMotorB)));
 	}
 
 	/** Looks again on the approach in a row that find a surface further off
@@ -461,7 +464,7 @@ namespace
 
 	/** A 4-bar leg's wheel centre (chassis x-z, cm) from its live crank angle.
 	 *  A reading a hair past an end of its range -- a servo pressed against
-	 *  its stop -- is taken at that end (RammsCurb::MeasureFourBarCrank;
+	 *  its stop -- is taken at that end (rammp::curb::measure_four_bar_crank;
 	 *  OutReading says what it read, bOutClamped that it was). False, with
 	 *  why, when the authored linkage cannot close at that angle and the
 	 *  reading is further out: the leg is then somewhere its spec does not
@@ -472,14 +475,14 @@ namespace
 		const float Crank = Base.GetMotorValue(Leg.FourBar.CrankMotor);
 		float		Used = Crank;
 		bool		bClamped = false;
-		const bool	bValid = RammsCurb::MeasureFourBarCrank(Leg.FourBar, Crank, RammsCurb::CrankReadingToleranceRad,
-			 OutWheelCenter, Used, bClamped);
+		const bool	bValid = rammp::curb::measure_four_bar_crank(RammsCurb::GeometryToLib(Leg.FourBar), Crank, rammp::curb::kCrankReadingToleranceRad,
+			 RammsCurb::LibOut(OutWheelCenter), Used, bClamped);
 		if (!bValid)
 		{
 			OutReason = FString::Printf(TEXT("leg '%s': its crank reads %.3f rad, where its 4-bar does not close (crank range "
 											 "%.3f..%.3f; a reading up to %.3f rad past an end is taken at it)"),
 				*Leg.Name.ToString(), Crank, Leg.FourBar.CrankRange.X, Leg.FourBar.CrankRange.Y,
-				RammsCurb::CrankReadingToleranceRad);
+				rammp::curb::kCrankReadingToleranceRad);
 		}
 		if (OutReading)
 		{
@@ -530,16 +533,16 @@ namespace
 
 URammsCurbNegotiationController::URammsCurbNegotiationController()
 	: DebugState(MakePimpl<RammsCurb::FDebugViewState>())
-	, Telemetry(MakePimpl<RammsCurb::FRunTelemetry>())
-	, Drive(MakePimpl<RammsCurb::FDriveState>())
-	, Level(MakePimpl<RammsCurb::FLevelState>())
-	, Model(MakePimpl<RammsCurb::FRobotModel>())
-	, Schedule(MakePimpl<RammsCurb::FCurbSchedule>())
-	, FiveBarGrids(MakePimpl<RammsCurb::FFiveBarGridCache>())
-	, ReplanTask(MakePimpl<RammsCurb::FPlanTask>())
-	, Executor(MakePimpl<RammsCurb::FExecutor>())
-	, CrossingInput(MakePimpl<RammsCurb::FPlannerInput>())
-	, ReplanInput(MakePimpl<RammsCurb::FPlannerInput>())
+	, Telemetry(MakePimpl<rammp::curb::RunTelemetry>())
+	, Drive(MakePimpl<rammp::curb::DriveState>())
+	, Level(MakePimpl<rammp::curb::LevelState>())
+	, Model(MakePimpl<rammp::curb::RobotModel>())
+	, Schedule(MakePimpl<rammp::curb::CurbSchedule>())
+	, FiveBarGrids(MakePimpl<rammp::curb::FiveBarGridCache>())
+	, ReplanTask(MakePimpl<rammp::curb::PlanTask>())
+	, Executor(MakePimpl<rammp::curb::Executor>())
+	, CrossingInput(MakePimpl<rammp::curb::PlannerInput>())
+	, ReplanInput(MakePimpl<rammp::curb::PlannerInput>())
 {
 	PrimaryComponentTick.bCanEverTick = true;
 	// Same group as the robot base, and ahead of it: the base closes the wheel
@@ -604,7 +607,7 @@ ERammsCurbAxle URammsCurbNegotiationController::GetPhaseAxle() const
 	if (bPerWheelCrossing)
 	{
 		// The axle of the latest wheel event.
-		return Executor && Executor->IsRunning() ? Executor->GetLatestAxle() : ERammsCurbAxle::Front;
+		return Executor && Executor->is_running() ? RammsCurb::FromLib(Executor->get_latest_axle()) : ERammsCurbAxle::Front;
 	}
 	return Steps.IsValidIndex(StepIndex) ? Steps[StepIndex].Axle : ERammsCurbAxle::Front;
 }
@@ -641,12 +644,12 @@ TArray<float> URammsCurbNegotiationController::GetWheelClearance() const
 
 FRammsCurbRunStats URammsCurbNegotiationController::GetRunStats() const
 {
-	return Telemetry ? Telemetry->Stats.Get() : FRammsCurbRunStats();
+	return Telemetry ? RammsCurb::FromLib(Telemetry->stats.get()) : FRammsCurbRunStats();
 }
 
 FVector2D URammsCurbNegotiationController::GetDriveSpeed() const
 {
-	return FVector2D(DriveSpeed, Telemetry ? Telemetry->Motion.GetSpeed() : 0.0f);
+	return FVector2D(DriveSpeed, Telemetry ? Telemetry->motion.get_speed() : 0.0f);
 }
 
 TArray<FRammsCurbWheelStatus> URammsCurbNegotiationController::GetWheelStatus() const
@@ -654,7 +657,7 @@ TArray<FRammsCurbWheelStatus> URammsCurbNegotiationController::GetWheelStatus() 
 	TArray<FRammsCurbWheelStatus> Out;
 	if (bPerWheelCrossing && Phase != ERammsCurbPhase::Idle && LegState.Num() == Legs.Num())
 	{
-		const bool bRunning = Executor && Executor->IsRunning() && Executor->GetWheels().Num() == Legs.Num();
+		const bool bRunning = Executor && Executor->is_running() && Executor->get_wheels().size() == Legs.Num();
 		const bool bStopped = Phase == ERammsCurbPhase::Faulted || Phase == ERammsCurbPhase::Aborted;
 		for (int32 i = 0; i < Legs.Num(); ++i)
 		{
@@ -683,13 +686,13 @@ TArray<FRammsCurbWheelStatus> URammsCurbNegotiationController::GetWheelStatus() 
 			W.LoadEstimateN = State.bLoad ? State.LoadN : 0.0f;
 			if (bRunning)
 			{
-				const RammsCurb::FExecWheel& E = Executor->GetWheels()[i];
-				W.State = E.State;
-				W.Plane = E.Plane;
-				W.LoadShareN = static_cast<float>(E.LoadShareN);
-				W.LoadCapN = static_cast<float>(E.LoadCapN);
-				W.WindowLo = static_cast<float>(Executor->GetPlan().Wheels[i].DUp);
-				W.WindowHi = static_cast<float>(Executor->GetPlan().Wheels[i].DDown);
+				const rammp::curb::ExecWheel& E = Executor->get_wheels()[i];
+				W.State = RammsCurb::FromLib(E.state);
+				W.Plane = E.plane;
+				W.LoadShareN = static_cast<float>(E.load_share_n);
+				W.LoadCapN = static_cast<float>(E.load_cap_n);
+				W.WindowLo = static_cast<float>(Executor->get_plan().wheels[i].d_up);
+				W.WindowHi = static_cast<float>(Executor->get_plan().wheels[i].d_down);
 			}
 			else
 			{
@@ -883,7 +886,7 @@ bool URammsCurbNegotiationController::ResolveLegs(FString& OutReason)
 			bool bValid = false;
 			State.HeightRange = State.FiveBar->GetReachableExtent(true, bValid);
 			// Its hips' speed (the base's motor specs), for the walks
-			// (FExecLeg::HipMaxRate): the spec the 5-bar resolves, its table's row
+			// (ExecLeg::hip_max_rate): the spec the 5-bar resolves, its table's row
 			// over its inline one.
 			State.HipMaxRate = FVector2D::ZeroVector;
 			State.HipMaxAccel = FVector2D::ZeroVector;
@@ -898,7 +901,7 @@ bool URammsCurbNegotiationController::ResolveLegs(FString& OutReason)
 			FRammsMotorSpec Motor;
 			if (const URammsRobotBaseComponent* Base = EnsureBase())
 			{
-				// (And how hard their profiles change their rates, FExecLeg::HipMaxAccel.)
+				// (And how hard their profiles change their rates, ExecLeg::hip_max_accel.)
 				if (Base->GetMotorSpec(Spec->ProximalMotorA, Motor))
 				{
 					State.HipMaxRate.X = FMath::Max(0.0f, Motor.MaxVelocity);
@@ -953,7 +956,7 @@ bool URammsCurbNegotiationController::ResolveLegs(FString& OutReason)
 			return false;
 		}
 	}
-	if (!Model || !RammsCurb::BuildRobotModel(Legs, Tuning, ZeroPoses, *Model, OutReason))
+	if (!Model || !rammp::curb::build_robot_model(RammsCurb::ToLib(Legs), RammsCurb::ToLib(Tuning), RammsCurb::ToLib(ZeroPoses), *Model, RammsCurb::LibOut(OutReason)))
 	{
 		return false;
 	}
@@ -970,7 +973,7 @@ bool URammsCurbNegotiationController::ResolveSeat(FString& OutReason)
 	// (Afresh; the rider's setting as the last crossing left it is kept apart:
 	// bSeatKept.)
 	SeatState = FSeatState();
-	Model->Seat = RammsCurb::FModelSeat();
+	Model->seat = rammp::curb::ModelSeat();
 	if (!Seat.IsSet())
 	{
 		return true;
@@ -989,22 +992,24 @@ bool URammsCurbNegotiationController::ResolveSeat(FString& OutReason)
 			return false;
 		}
 	}
-	const RammsCurb::FSeatPose Zero = RammsCurb::SeatForward(Seat, FVector2D::ZeroVector);
-	if (!Zero.bValid)
+	const rammp::curb::SeatPose Zero = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Seat), rammp::Vec2d{});
+	if (!Zero.valid)
 	{
-		OutReason = TEXT("the seat's 5-bar does not close with both motors at 0, its zero pose");
+		const std::string Problem = rammp::linkage::problem(RammsCurb::GeometryToLib(Seat.Linkage));
+		OutReason = Problem.empty() ? FString(TEXT("the seat's 5-bar does not close with both motors at 0, its zero pose"))
+									: TEXT("the seat's 5-bar is not one: ") + RammsCurb::FromLib(Problem);
 		return false;
 	}
-	SeatState.ZeroPivot = Zero.Pivot;
-	SeatState.LinkAngle0 = Zero.LinkAngle;
-	SeatState.HeightCm = Seat.HeightCm != 0.0f ? Seat.HeightCm : Zero.Pivot.Y;
+	SeatState.ZeroPivot = RammsCurb::FromLib(Zero.pivot);
+	SeatState.LinkAngle0 = Zero.link_angle;
+	SeatState.HeightCm = Seat.HeightCm != 0.0f ? Seat.HeightCm : Zero.pivot.y();
 	auto RangeOf = [&](FName Motor) {
 		FRammsMotorSpec Spec;
 		return Base->GetMotorSpec(Motor, Spec) ? Spec.ControlRange : FVector2D(1.0, 0.0);
 	};
 	bool bReaches = false;
-	SeatState.XRange = RammsCurb::SeatReachX(Seat, SeatState.HeightCm, FVector2D::ZeroVector, RangeOf(Seat.Linkage.ProximalMotorA),
-		RangeOf(Seat.Linkage.ProximalMotorB), bReaches);
+	SeatState.XRange = RammsCurb::FromLib(rammp::curb::seat_reach_x(RammsCurb::GeometryToLib(Seat), SeatState.HeightCm, rammp::Vec2d{},
+		RammsCurb::ToLib(RangeOf(Seat.Linkage.ProximalMotorA)), RammsCurb::ToLib(RangeOf(Seat.Linkage.ProximalMotorB)), bReaches));
 	if (!bReaches)
 	{
 		OutReason = FString::Printf(TEXT("the seat cannot hold its pivot at %.1f cm (HeightCm) over its zero pose"), SeatState.HeightCm);
@@ -1021,20 +1026,20 @@ bool URammsCurbNegotiationController::ResolveSeat(FString& OutReason)
 		bool								 bTheirs = false, bTheirTilt = false;
 		const FVector2D						 Theirs = SeatControls ? SeatControls->GetPivot(bTheirs) : FVector2D::ZeroVector;
 		const float							 TheirTilt = SeatControls ? SeatControls->GetTiltDeg(bTheirTilt) : 0.0f;
-		const RammsCurb::FSeatPose			 Ours =
-			RammsCurb::SeatForward(Seat, FVector2D(Base->GetMotorValue(Seat.Linkage.ProximalMotorA), Base->GetMotorValue(Seat.Linkage.ProximalMotorB)));
-		const double OurTilt = Ours.bValid ? FMath::RadiansToDegrees(RammsCurb::SeatPlatformPitch(Seat, Ours.LinkAngle, SeatState.LinkAngle0,
-												 Seat.TiltMotor.IsNone() ? 0.0 : static_cast<double>(Base->GetMotorValue(Seat.TiltMotor))))
-										   : 0.0;
-		if (SeatControls && SeatControls->ModeLimits.Num() > 0 && bTheirs && Ours.bValid
-			&& ((Theirs - Ours.Pivot).Size() > 0.01 || (bTheirTilt && FMath::Abs(static_cast<double>(TheirTilt) - OurTilt) > 0.01)))
+		const rammp::curb::SeatPose			 Ours =
+			rammp::curb::seat_forward(RammsCurb::GeometryToLib(Seat), rammp::Vec2d(Base->GetMotorValue(Seat.Linkage.ProximalMotorA), Base->GetMotorValue(Seat.Linkage.ProximalMotorB)));
+		const double OurTilt = Ours.valid ? FMath::RadiansToDegrees(rammp::curb::seat_platform_pitch(RammsCurb::GeometryToLib(Seat), Ours.link_angle, SeatState.LinkAngle0,
+								   Seat.TiltMotor.IsNone() ? 0.0 : static_cast<double>(Base->GetMotorValue(Seat.TiltMotor))))
+										  : 0.0;
+		if (SeatControls && SeatControls->ModeLimits.Num() > 0 && bTheirs && Ours.valid
+			&& ((Theirs - RammsCurb::FromLib(Ours.pivot)).Size() > 0.01 || (bTheirTilt && FMath::Abs(static_cast<double>(TheirTilt) - OurTilt) > 0.01)))
 		{
 			bSeatControlsMismatchSaid = true;
 			UE_LOG(LogRammsCurb, Warning,
 				TEXT("[Curb] '%s': the seat's own controls describe another seat than Seat: where it stands they put its pivot at (%+.2f, %.2f) cm, "
 					 "tilted %+.2f deg, the crossing at (%+.2f, %.2f) cm, %+.2f deg. The rider's seat is put back no further forward than their mode "
 					 "limits (ModeLimits), read against the crossing's description"),
-				*GetNameSafe(GetOwner()), Theirs.X, Theirs.Y, TheirTilt, Ours.Pivot.X, Ours.Pivot.Y, OurTilt);
+				*GetNameSafe(GetOwner()), Theirs.X, Theirs.Y, TheirTilt, Ours.pivot.x(), Ours.pivot.y(), OurTilt);
 		}
 	}
 	// The rider's own seat, for the height the crossing holds (bHoldRiderHeight) and the one it hands back
@@ -1044,19 +1049,19 @@ bool URammsCurbNegotiationController::ResolveSeat(FString& OutReason)
 	{
 		ChooseRiderHeight(RangeOf(Seat.Linkage.ProximalMotorA), RangeOf(Seat.Linkage.ProximalMotorB));
 	}
-	RammsCurb::FModelSeat& S = Model->Seat;
-	RammsCurb::ModelSeatLumps(Seat, Zero.Pivot, S);
-	S.HeightCm = SeatState.HeightCm;
-	S.XRange = SeatState.XRange;
-	S.MaxPitchRad = FMath::DegreesToRadians(static_cast<double>(Seat.MaxPitchDeg));
-	S.bTilts = !Seat.TiltMotor.IsNone();
-	S.ShiftSpeedCmS = Seat.ShiftSpeedCmS;
-	S.AftSpeedUpCmS = Seat.AftSpeedUpCmS;
-	S.ForeSlowDownCmS = Seat.ForeSlowDownCmS;
-	S.ShiftAccelCmS2 = Seat.ShiftAccelCmS2;
-	if (Tuning.RobotMassKg > 0.0f && S.MovingMassKg() >= Tuning.RobotMassKg)
+	rammp::curb::ModelSeat& S = Model->seat;
+	rammp::curb::model_seat_lumps(RammsCurb::GeometryToLib(Seat), Zero.pivot, S);
+	S.height_cm = SeatState.HeightCm;
+	S.x_range = RammsCurb::ToLib(SeatState.XRange);
+	S.max_pitch_rad = FMath::DegreesToRadians(static_cast<double>(Seat.MaxPitchDeg));
+	S.tilts = !Seat.TiltMotor.IsNone();
+	S.shift_speed_cm_s = Seat.ShiftSpeedCmS;
+	S.aft_speed_up_cm_s = Seat.AftSpeedUpCmS;
+	S.fore_slow_down_cm_s = Seat.ForeSlowDownCmS;
+	S.shift_accel_cm_s2 = Seat.ShiftAccelCmS2;
+	if (Tuning.RobotMassKg > 0.0f && S.moving_mass_kg() >= Tuning.RobotMassKg)
 	{
-		OutReason = FString::Printf(TEXT("the seat's masses add up to %.1f kg, as much as the whole robot (RobotMassKg %.1f)"), S.MovingMassKg(),
+		OutReason = FString::Printf(TEXT("the seat's masses add up to %.1f kg, as much as the whole robot (RobotMassKg %.1f)"), S.moving_mass_kg(),
 			Tuning.RobotMassKg);
 		return false;
 	}
@@ -1090,10 +1095,10 @@ void URammsCurbNegotiationController::ReadRiderSeat()
 	// rider's own setting.
 	if (const URammsLevelAssistComponent* const LevelAssist = LevelAssistOf(*this); LevelAssist && bTilts)
 	{
-		Now[2] = static_cast<float>(RammsCurb::SeatTiltLessTrim(Seat, Now[2], FMath::DegreesToRadians(static_cast<double>(LevelAssist->GetFoldedSeatTrimDeg()))));
+		Now[2] = static_cast<float>(rammp::curb::seat_tilt_less_trim(RammsCurb::GeometryToLib(Seat), Now[2], FMath::DegreesToRadians(static_cast<double>(LevelAssist->GetFoldedSeatTrimDeg()))));
 	}
 	// Commanded as the last crossing left it, nobody having set the seat since: the rider's seat is the one that
-	// crossing found (RammsCurb::SeatOwnPitchAtTakeOver, for the pitch).
+	// crossing found (rammp::curb::seat_own_pitch_at_take_over, for the pitch).
 	if (bSeatKeptRider && bSeatKept && bAll && bTilts)
 	{
 		bool bSame = true;
@@ -1108,14 +1113,14 @@ void URammsCurbNegotiationController::ReadRiderSeat()
 			return;
 		}
 	}
-	const RammsCurb::FSeatPose Pose = RammsCurb::SeatForward(Seat, FVector2D(Now[0], Now[1]));
-	if (!Pose.bValid)
+	const rammp::curb::SeatPose Pose = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Seat), rammp::Vec2d(Now[0], Now[1]));
+	if (!Pose.valid)
 	{
 		return;
 	}
 	RiderSeat.bValid = true;
-	RiderSeat.Pivot = Pose.Pivot;
-	RiderSeat.PitchRad = RammsCurb::SeatPlatformPitch(Seat, Pose.LinkAngle, SeatState.LinkAngle0, Now[2]);
+	RiderSeat.Pivot = RammsCurb::FromLib(Pose.pivot);
+	RiderSeat.PitchRad = rammp::curb::seat_platform_pitch(RammsCurb::GeometryToLib(Seat), Pose.link_angle, SeatState.LinkAngle0, Now[2]);
 	RiderSeat.bCommands = bAll;
 	FMemory::Memcpy(RiderSeat.Commands, Now, sizeof(Now));
 }
@@ -1139,10 +1144,10 @@ void URammsCurbNegotiationController::ChooseRiderHeight(FVector2D RangeA, FVecto
 	// found, not where it is now.)
 	if (const URammsRobotBaseComponent* Base = EnsureBase())
 	{
-		const RammsCurb::FSeatPose Stands = RammsCurb::SeatForward(Seat,
-			FVector2D(Base->GetMotorValue(Seat.Linkage.ProximalMotorA), Base->GetMotorValue(Seat.Linkage.ProximalMotorB)));
-		const RammsCurb::FSeatPose Commanded = CommandedSeatPose(*Base, Seat);
-		const double			   Off = Stands.bValid && Commanded.bValid ? (Stands.Pivot - Commanded.Pivot).Size() : 0.0;
+		const rammp::curb::SeatPose Stands = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Seat),
+			rammp::Vec2d(Base->GetMotorValue(Seat.Linkage.ProximalMotorA), Base->GetMotorValue(Seat.Linkage.ProximalMotorB)));
+		const rammp::curb::SeatPose Commanded = CommandedSeatPose(*Base, Seat);
+		const double				Off = Stands.valid && Commanded.valid ? rammp::length(Stands.pivot - Commanded.pivot) : 0.0;
 		if (Off > RiderSeatHoldsCm)
 		{
 			SeatState.HeightNote = FString::Printf(TEXT("the seat stands %.1f cm from where it is commanded (it does not hold the rider's place under its load): held at the crossing's %.1f cm"),
@@ -1162,7 +1167,8 @@ void URammsCurbNegotiationController::ChooseRiderHeight(FVector2D RangeA, FVecto
 		// pose's.
 		bool			bReaches = false;
 		const FVector2D Hint = Z == Rider ? FVector2D(RiderSeat.Commands[0], RiderSeat.Commands[1]) : FVector2D::ZeroVector;
-		const FVector2D Reach = RammsCurb::SeatReachX(Seat, Z, Hint, RangeA, RangeB, bReaches);
+		const FVector2D Reach = RammsCurb::FromLib(
+			rammp::curb::seat_reach_x(RammsCurb::GeometryToLib(Seat), Z, RammsCurb::ToLib(Hint), RammsCurb::ToLib(RangeA), RammsCurb::ToLib(RangeB), bReaches));
 		if (bReaches && Reach.Y - Reach.X >= Needed - 1e-9)
 		{
 			SeatState.HeightCm = Z;
@@ -1237,15 +1243,15 @@ bool URammsCurbNegotiationController::RiderSeatTargets(FName ModeId, TArray<FRam
 		for (double Moved = 0.0; Moved <= Span + 1e-9 && !bSolved; Moved += RiderHeightSameCm)
 		{
 			const FVector2D		 At(Pivot.X, Pivot.Y + Toward * Moved);
-			FVector2D			 Solved;
-			RammsCurb::FSeatPose Pose;
-			if (!RammsCurb::SeatSolve(Seat, At, Hint, Solved, &Pose))
+			FVector2D			  Solved = FVector2D::ZeroVector;
+			rammp::curb::SeatPose Pose;
+			if (!rammp::curb::seat_solve(RammsCurb::GeometryToLib(Seat), RammsCurb::ToLib(At), RammsCurb::ToLib(Hint), RammsCurb::LibOut(Solved), &Pose))
 			{
 				continue;
 			}
 			Angles[0] = static_cast<float>(Solved.X);
 			Angles[1] = static_cast<float>(Solved.Y);
-			Angles[2] = bTilts ? static_cast<float>(RammsCurb::SeatTiltFor(Seat, Pose.LinkAngle, SeatState.LinkAngle0, Pitch)) : 0.0f;
+			Angles[2] = bTilts ? static_cast<float>(rammp::curb::seat_tilt_for(RammsCurb::GeometryToLib(Seat), Pose.link_angle, SeatState.LinkAngle0, Pitch)) : 0.0f;
 			bSolved = WithinRanges(Angles);
 			if (bSolved)
 			{
@@ -1270,37 +1276,37 @@ bool URammsCurbNegotiationController::RiderSeatTargets(FName ModeId, TArray<FRam
 	return true;
 }
 
-void URammsCurbNegotiationController::SeatHeightIntoInput(const RammsCurb::FCurbSchedule& Plan, RammsCurb::FPlannerInput& Input) const
+void URammsCurbNegotiationController::SeatHeightIntoInput(const rammp::curb::CurbSchedule& Plan, rammp::curb::PlannerInput& Input) const
 {
-	if (Plan.bSeatFallback && Input.SeatFallback.bSet)
+	if (Plan.seat_fallback && Input.seat_fallback.set)
 	{
-		Input.Model.Seat.HeightCm = Input.SeatFallback.HeightCm;
-		Input.Model.Seat.XRange = Input.SeatFallback.XRange;
+		Input.model.seat.height_cm = Input.seat_fallback.height_cm;
+		Input.model.seat.x_range = Input.seat_fallback.x_range;
 	}
 	// Planned at the height it holds from here: a re-plan of it holds it too.
-	Input.SeatFallback = RammsCurb::FPlannerInput::FSeatFallback();
+	Input.seat_fallback = rammp::curb::PlannerInput::SeatFallback();
 }
 
-void URammsCurbNegotiationController::AdoptSeatHeight(const RammsCurb::FCurbSchedule& Plan, bool bForRun)
+void URammsCurbNegotiationController::AdoptSeatHeight(const rammp::curb::CurbSchedule& Plan, bool bForRun)
 {
 	if (!SeatState.bResolved || !Model)
 	{
 		return;
 	}
-	if (Plan.bSeatFallback && SeatState.bFallback)
+	if (Plan.seat_fallback && SeatState.bFallback)
 	{
 		const double Was = SeatState.HeightCm;
 		SeatState.HeightCm = SeatState.CrossingHeightCm;
 		SeatState.XRange = SeatState.CrossingXRange;
 		SeatState.bLowered = true;
 		// (The height the plan fell back from: the rider's own, or the nearest to it where the seat shifts enough.)
-		SeatState.HeightNote = Plan.SeatFallbackWhy
+		SeatState.HeightNote = RammsCurb::FromLib(Plan.seat_fallback_why)
 			+ (RiderSeat.bValid && FMath::Abs(Was - RiderSeat.Pivot.Y) <= 1e-6
 					? FString(TEXT(", the rider's"))
 					: FString::Printf(TEXT(", the nearest to the rider's %.1f cm where the seat shifts %.0f cm"), RiderSeat.Pivot.Y,
-						  FMath::Max(0.0, static_cast<double>(Seat.MinRiderHeightReachCm))));
-		Model->Seat.HeightCm = SeatState.HeightCm;
-		Model->Seat.XRange = SeatState.XRange;
+						FMath::Max(0.0, static_cast<double>(Seat.MinRiderHeightReachCm))));
+		Model->seat.height_cm = SeatState.HeightCm;
+		Model->seat.x_range = RammsCurb::ToLib(SeatState.XRange);
 		const FString Line = FString::Printf(TEXT("t=%5.2fs the seat to be %s from %.1f to the crossing's %.1f cm for this curb: %s"), Elapsed,
 			Was > SeatState.HeightCm ? TEXT("lowered") : TEXT("raised"), Was, SeatState.HeightCm, *SeatState.HeightNote);
 		StepLog.Add(Line);
@@ -1312,7 +1318,7 @@ void URammsCurbNegotiationController::AdoptSeatHeight(const RammsCurb::FCurbSche
 	if (Telemetry && bForRun)
 	{
 		const bool bRider = Seat.bHoldRiderHeight && RiderSeat.bValid;
-		Telemetry->Stats.SetSeat(static_cast<float>(SeatState.HeightCm), bRider ? static_cast<float>(RiderSeat.Pivot.Y) : 0.0f,
+		Telemetry->stats.set_seat(static_cast<float>(SeatState.HeightCm), bRider ? static_cast<float>(RiderSeat.Pivot.Y) : 0.0f,
 			bRider && FMath::Abs(RiderSeat.Pivot.Y - SeatState.HeightCm) > RiderHeightSameCm);
 	}
 }
@@ -1330,23 +1336,23 @@ FString URammsCurbNegotiationController::SeatHeightWords() const
 		*SeatState.HeightNote);
 }
 
-void URammsCurbNegotiationController::MeasuredSeat(RammsCurb::FMeasuredSeat& Out) const
+void URammsCurbNegotiationController::MeasuredSeat(rammp::curb::MeasuredSeat& Out) const
 {
-	Out = RammsCurb::FMeasuredSeat();
+	Out = rammp::curb::MeasuredSeat();
 	const URammsRobotBaseComponent* Base = SeatState.bResolved ? EnsureBase() : nullptr;
 	if (!Base)
 	{
 		return;
 	}
 	const FVector2D			   Angles(Base->GetMotorValue(Seat.Linkage.ProximalMotorA), Base->GetMotorValue(Seat.Linkage.ProximalMotorB));
-	const RammsCurb::FSeatPose P = RammsCurb::SeatForward(Seat, Angles);
-	if (!P.bValid)
+	const rammp::curb::SeatPose P = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Seat), RammsCurb::ToLib(Angles));
+	if (!P.valid)
 	{
 		return;
 	}
-	Out.bValid = true;
-	Out.Pivot = P.Pivot;
-	Out.PitchRad = RammsCurb::SeatPlatformPitch(Seat, P.LinkAngle, SeatState.LinkAngle0,
+	Out.valid = true;
+	Out.pivot = P.pivot;
+	Out.pitch_rad = rammp::curb::seat_platform_pitch(RammsCurb::GeometryToLib(Seat), P.link_angle, SeatState.LinkAngle0,
 		Seat.TiltMotor.IsNone() ? 0.0 : static_cast<double>(Base->GetMotorValue(Seat.TiltMotor)));
 }
 
@@ -1378,14 +1384,14 @@ void URammsCurbNegotiationController::CommandSeat(double X, float DeltaTime)
 			float Value = 0.0f;
 			return static_cast<double>(Base->GetMotorCommand(Motor, Value) ? Value : Base->GetMotorValue(Motor));
 		};
-		const RammsCurb::FSeatPose Start = CommandedSeatPose(*Base, Seat);
+		const rammp::curb::SeatPose Start = CommandedSeatPose(*Base, Seat);
 		// (Against the base: the rider's own setting, which they are brought to
 		// as the base levels in -- StepSeatPitchRef. Where the seat still stands
 		// commanded as the last crossing left it, its tilt making up for the
 		// base's pitch then, the setting is the one that crossing held, and the
 		// pitch read back is only where the rider is now.)
-		const bool	 bTilts = Start.bValid && !Seat.TiltMotor.IsNone();
-		const double Found = bTilts ? RammsCurb::SeatPlatformPitch(Seat, Start.LinkAngle, SeatState.LinkAngle0, Commanded(Seat.TiltMotor)) : 0.0;
+		const bool	 bTilts = Start.valid && !Seat.TiltMotor.IsNone();
+		const double Found = bTilts ? rammp::curb::seat_platform_pitch(RammsCurb::GeometryToLib(Seat), Start.link_angle, SeatState.LinkAngle0, Commanded(Seat.TiltMotor)) : 0.0;
 		// With the level assist's seat trim folded into it (above), the command
 		// holds the rider's own setting AND that trim (their preference, a slope
 		// past the legs' reach made up). The setting is the one without it; where
@@ -1397,14 +1403,14 @@ void URammsCurbNegotiationController::CommandSeat(double X, float DeltaTime)
 			&& !Seat.TiltMotor.IsNone() && Base->GetMotorCommand(Seat.TiltMotor, Now[2]);
 		// (Less the trim, the tilt may well be commanded as the last crossing
 		// left it: the kept setting is then the rider's.)
-		Now[2] = static_cast<float>(RammsCurb::SeatTiltLessTrim(Seat, Now[2], FoldedTrim));
-		SeatState.PitchOwn = RammsCurb::SeatOwnPitchAtTakeOver(bTilts && bRead && bSeatKept, SeatKeptPitchOwn, SeatKeptCommands, Now, Found - FoldedTrim);
+		Now[2] = static_cast<float>(rammp::curb::seat_tilt_less_trim(RammsCurb::GeometryToLib(Seat), Now[2], FoldedTrim));
+		SeatState.PitchOwn = rammp::curb::seat_own_pitch_at_take_over(bTilts && bRead && bSeatKept, SeatKeptPitchOwn, SeatKeptCommands, Now, Found - FoldedTrim);
 		SeatState.PitchRef = bTilts ? Found + SeatPitchRad : 0.0;
 		// Taken over at another height than the one the crossing holds (Seat.bHoldRiderHeight: the rider's, or the one
 		// this crossing chose instead): walked there, not stepped. Without the switch the first command is at the
 		// crossing's height at once, as it always was.
-		SeatState.bHeightWalk = Seat.bHoldRiderHeight && Start.bValid && FMath::Abs(Start.Pivot.Y - SeatState.HeightCm) > RiderHeightSameCm;
-		SeatState.CmdHeightCm = SeatState.bHeightWalk ? Start.Pivot.Y : SeatState.HeightCm;
+		SeatState.bHeightWalk = Seat.bHoldRiderHeight && Start.valid && FMath::Abs(Start.pivot.y() - SeatState.HeightCm) > RiderHeightSameCm;
+		SeatState.CmdHeightCm = SeatState.bHeightWalk ? Start.pivot.y() : SeatState.HeightCm;
 	}
 	else if (SeatState.bHeightWalk)
 	{
@@ -1415,9 +1421,9 @@ void URammsCurbNegotiationController::CommandSeat(double X, float DeltaTime)
 		SeatState.bHeightWalk = FMath::Abs(SeatState.HeightCm - SeatState.CmdHeightCm) > 1e-9;
 	}
 	const FVector2D		 Target(FMath::Clamp(X, SeatState.XRange.X, SeatState.XRange.Y), SeatState.bHeightWalk ? SeatState.CmdHeightCm : SeatState.HeightCm);
-	FVector2D			 Angles;
-	RammsCurb::FSeatPose Pose;
-	if (RammsCurb::SeatSolve(Seat, Target, SeatState.CmdAngles, Angles, &Pose))
+	FVector2D			  Angles = FVector2D::ZeroVector;
+	rammp::curb::SeatPose Pose;
+	if (rammp::curb::seat_solve(RammsCurb::GeometryToLib(Seat), RammsCurb::ToLib(Target), RammsCurb::ToLib(SeatState.CmdAngles), RammsCurb::LibOut(Angles), &Pose))
 	{
 		SeatState.CmdAngles = Angles;
 		Base->SetMotorCommand(Seat.Linkage.ProximalMotorA, static_cast<float>(Angles.X));
@@ -1425,17 +1431,17 @@ void URammsCurbNegotiationController::CommandSeat(double X, float DeltaTime)
 	}
 	else
 	{
-		Pose = RammsCurb::SeatForward(Seat, SeatState.CmdAngles);
+		Pose = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Seat), RammsCurb::ToLib(SeatState.CmdAngles));
 	}
 	// The rider held at the reference (their own setting once the base has
 	// levelled in, StepSeatPitchRef; the pitch the crossing found them at
 	// until then): the platform pitched against the base's pitch, as far as
 	// it turns.
-	if (!Seat.TiltMotor.IsNone() && Pose.bValid)
+	if (!Seat.TiltMotor.IsNone() && Pose.valid)
 	{
 		const double Max = FMath::DegreesToRadians(static_cast<double>(Seat.MaxPitchDeg));
 		const double Pitch = FMath::Clamp(SeatState.PitchRef - static_cast<double>(SeatPitchRad), -Max, Max);
-		Base->SetMotorCommand(Seat.TiltMotor, static_cast<float>(RammsCurb::SeatTiltFor(Seat, Pose.LinkAngle, SeatState.LinkAngle0, Pitch)));
+		Base->SetMotorCommand(Seat.TiltMotor, static_cast<float>(rammp::curb::seat_tilt_for(RammsCurb::GeometryToLib(Seat), Pose.link_angle, SeatState.LinkAngle0, Pitch)));
 		// The setting held and the commands as they now stand (read back: a
 		// command is clamped to its motor's range), for the next take-over.
 		bSeatKept = Base->GetMotorCommand(Seat.Linkage.ProximalMotorA, SeatKeptCommands[0])
@@ -1460,8 +1466,8 @@ bool URammsCurbNegotiationController::SeatHeightWalking() const
 		return SeatState.bHeightWalk;
 	}
 	// Not taken over yet: walked from where its motors are commanded once it is, as CommandSeat finds it.
-	const RammsCurb::FSeatPose Start = CommandedSeatPose(*Base, Seat);
-	return Start.bValid && FMath::Abs(Start.Pivot.Y - SeatState.HeightCm) > RiderHeightSameCm;
+	const rammp::curb::SeatPose Start = CommandedSeatPose(*Base, Seat);
+	return Start.valid && FMath::Abs(Start.pivot.y() - SeatState.HeightCm) > RiderHeightSameCm;
 }
 
 void URammsCurbNegotiationController::StepSeatPitchRef(float DeltaTime)
@@ -1472,12 +1478,12 @@ void URammsCurbNegotiationController::StepSeatPitchRef(float DeltaTime)
 	}
 	// From the level-in on: before it the base stands as the crossing found
 	// it, and so does the rider.
-	if (!Executor || !Executor->IsRunning() || !Executor->HasLevelInBegun())
+	if (!Executor || !Executor->is_running() || !Executor->has_level_in_begun())
 	{
 		return;
 	}
 	const double MaxStep = FMath::DegreesToRadians(static_cast<double>(CrossingTuning().TiltRateDegPerSec)) * DeltaTime;
-	SeatState.PitchRef = RammsCurb::SeatPitchRefStep(SeatState.PitchRef, SeatState.PitchOwn, MaxStep);
+	SeatState.PitchRef = rammp::curb::seat_pitch_ref_step(SeatState.PitchRef, SeatState.PitchOwn, MaxStep);
 }
 
 // --- measurement ---------------------------------------------------------------
@@ -1511,18 +1517,24 @@ bool URammsCurbNegotiationController::Measure(FString& OutReason)
 	const double	Roll = PivotAttitude.RollRad;
 	const FVector	Forward = PivotAttitude.Forward;
 	const FVector	Side = PivotAttitude.Side;
+	// (One pose that is no number would be in everything below, and stay in what is smoothed: the wheels' commands, the seat's.)
+	if (!rammp::is_finite(RammsCurb::ToLib(AllW)) || !rammp::is_finite(RammsCurb::ToLib(Forward)) || !rammp::is_finite(Pitch) || !rammp::is_finite(Roll))
+	{
+		OutReason = TEXT("the robot's wheels and pivots are nowhere (their poses are no numbers)");
+		return false;
+	}
 	MeasuredPitchDeg = static_cast<float>(FMath::RadiansToDegrees(Pitch));
 	MeasuredRollDeg = static_cast<float>(FMath::RadiansToDegrees(Roll));
 	// The whole chassis frame, for where its centre of mass is: the pivots'
 	// mean placed where it sits on the chassis (fore/aft and up from their
 	// crank pivots, across from their wheels, which share their side).
 	{
-		const RammsCurb::FChassisFrame Frame = RammsCurb::ChassisFrameFrom(Forward, Pitch, Roll, AllW / NAll,
-			FVector(AllL.X, AllY / NAll, AllL.Y));
-		ChassisOriginWorld = Frame.Origin;
-		ChassisAxisX = Frame.X;
-		ChassisAxisY = Frame.Y;
-		ChassisAxisZ = Frame.Z;
+		const rammp::curb::ChassisFrame Frame = rammp::curb::chassis_frame_from(RammsCurb::ToLib(Forward), Pitch, Roll, RammsCurb::ToLib(AllW / NAll),
+			RammsCurb::ToLib(FVector(AllL.X, AllY / NAll, AllL.Y)));
+		ChassisOriginWorld = RammsCurb::FromLib(Frame.origin);
+		ChassisAxisX = RammsCurb::FromLib(Frame.x);
+		ChassisAxisY = RammsCurb::FromLib(Frame.y);
+		ChassisAxisZ = RammsCurb::FromLib(Frame.z);
 	}
 	const double OriginZ = AllZ - (AllL.X * FMath::Sin(Pitch) + AllL.Y * FMath::Cos(Pitch));
 	MeasuredOriginZ = OriginZ;
@@ -1610,15 +1622,34 @@ bool URammsCurbNegotiationController::Measure(FString& OutReason)
 			OutReason = FString::Printf(TEXT("the '%s' wheel cannot be located"), *Leg.Name.ToString());
 			return false;
 		}
-		State.bHasWorld = true;
 		const FVector W = Wheel.GetLocation();
+		const FQuat	  Turn = Wheel.GetRotation();
+		const float	  Angle = Base->GetMotorValue(Leg.Wheel.MotorId), Rate = Base->GetMotorVelocity(Leg.Wheel.MotorId);
+		if (!rammp::is_finite(RammsCurb::ToLib(W)) || !rammp::is_finite(Turn.X + Turn.Y + Turn.Z + Turn.W) || !rammp::is_finite(Angle) || !rammp::is_finite(Rate))
+		{
+			OutReason = FString::Printf(TEXT("the '%s' wheel is nowhere (its pose, or its motor's reading, is no number)"), *Leg.Name.ToString());
+			return false;
+		}
+		State.bHasWorld = true;
 		State.WheelWorld = W;
-		State.WheelRotation = Wheel.GetRotation();
-		State.WheelAngle = Base->GetMotorValue(Leg.Wheel.MotorId);
-		State.WheelRate = Base->GetMotorVelocity(Leg.Wheel.MotorId);
+		State.WheelRotation = Turn;
+		State.WheelAngle = Angle;
+		State.WheelRate = Rate;
 		State.Progress = static_cast<float>(FVector::DotProduct(Horizontal(W - EdgePoint), Heading));
 		// The wheel's bottom over the surface it follows: UpdateWheelSurfaces,
 		// which needs the step's goals.
+	}
+	// The seat, where the crossing has it: one that reads as nothing would be taken for a robot's that has none.
+	if (SeatState.bResolved)
+	{
+		for (const FName& Motor : { Seat.Linkage.ProximalMotorA, Seat.Linkage.ProximalMotorB, Seat.TiltMotor })
+		{
+			if (!Motor.IsNone() && !rammp::is_finite(Base->GetMotorValue(Motor)))
+			{
+				OutReason = FString::Printf(TEXT("the seat's motor '%s' cannot be read (what it reads is no number)"), *Motor.ToString());
+				return false;
+			}
+		}
 	}
 	return true;
 }
@@ -1685,7 +1716,7 @@ float URammsCurbNegotiationController::CommandedGoalHeight(int32 LegIndex, const
 	// A lifted wheel the chassis has tipped towards the ground is lifted
 	// further -- as far as the leg reaches, so the command never asks for more
 	// than the leg can be measured doing.
-	const float Wanted = Z + RammsCurb::SwingTiltRaise(State.ModelX, Legs[LegIndex].Wheel.Position.Y, FilteredPitchRad, FilteredRollRad);
+	const float Wanted = Z + rammp::curb::swing_tilt_raise(State.ModelX, Legs[LegIndex].Wheel.Position.Y, FilteredPitchRad, FilteredRollRad);
 	if (Wanted <= Z)
 	{
 		return Z;
@@ -1817,7 +1848,7 @@ bool URammsCurbNegotiationController::IsReachable(const FAxleGoal Axles[3], floa
 float URammsCurbNegotiationController::PlannedMargin(const FAxleGoal Goals[3], float BaseHeight, const TArray<float>& LegX,
 	const FGoalSpan* Span, bool bStanding, TConstArrayView<FVector2D> SampleOffset) const
 {
-	if (!Model || Model->Legs.Num() != Legs.Num() || LegState.Num() != Legs.Num())
+	if (!Model || Model->legs.size() != Legs.Num() || LegState.Num() != Legs.Num())
 	{
 		return TNumericLimits<float>::Max();
 	}
@@ -1828,7 +1859,7 @@ float URammsCurbNegotiationController::PlannedMargin(const FAxleGoal Goals[3], f
 	auto			Local = [&](const FRammsCurbPlane& Plane) {
 		   return FVector2D(FVector2D::DotProduct(Plane.Gradient, H), FVector2D::DotProduct(Plane.Gradient, Right));
 	};
-	TArray<RammsCurb::FPoseLeg, TInlineAllocator<8>> Pose;
+	TArray<rammp::curb::PoseLeg, TInlineAllocator<8>> Pose;
 	for (int32 i = 0; i < Legs.Num(); ++i)
 	{
 		const FRammsCurbLeg& Leg = Legs[i];
@@ -1852,16 +1883,16 @@ float URammsCurbNegotiationController::PlannedMargin(const FAxleGoal Goals[3], f
 				Z = FMath::Max(Z, static_cast<float>(Reach.X) + Tuning.LegRangeMargin);
 			}
 		}
-		RammsCurb::FPoseLeg& P = Pose.AddDefaulted_GetRef();
-		P.XZ = FVector2D(State.FiveBar ? X : Model->Legs[i].FourBar.XAt(Z), Z);
-		P.bSupport = Goal.Goal == ELegGoal::Support || (Goal.Goal == ELegGoal::Hold && !bStartsLifted[A]);
-		P.Gradient = Local(Goal.bFar ? ActiveTerrain.Far : ActiveTerrain.Near);
+		rammp::curb::PoseLeg& P = Pose.AddDefaulted_GetRef();
+		P.xz = rammp::Vec2d(State.FiveBar ? X : Model->legs[i].four_bar.x_at(Z), Z);
+		P.support = Goal.Goal == ELegGoal::Support || (Goal.Goal == ELegGoal::Hold && !bStartsLifted[A]);
+		P.gradient = RammsCurb::ToLib(Local(Goal.bFar ? ActiveTerrain.Far : ActiveTerrain.Near));
 	}
 	// The seat where it stands: the per-axle gait never moves it (its centre of mass is not the seat's zero pose's).
-	RammsCurb::FMeasuredSeat SeatNow;
+	rammp::curb::MeasuredSeat SeatNow;
 	MeasuredSeat(SeatNow);
-	const RammsCurb::FPoseMargin M = RammsCurb::PoseMargin(*Model, Pose, SeatNow, Tuning.Acceleration, Tuning.Deceleration);
-	return static_cast<float>(bStanding ? M.StaticCm : M.DynamicCm);
+	const rammp::curb::PoseMargin M = rammp::curb::pose_margin(*Model, RammsCurb::ToLib(Pose), SeatNow, Tuning.Acceleration, Tuning.Deceleration);
+	return static_cast<float>(bStanding ? M.static_cm : M.dynamic_cm);
 }
 
 float URammsCurbNegotiationController::RequiredCentreShift(ERammsCurbAxle Axle, TArrayView<const FGoalSet> Sets, float BaseHeight,
@@ -2201,7 +2232,7 @@ bool URammsCurbNegotiationController::BuildPlan(const FRammsCurbProfile& Profile
 	MeasureNotes.Reset();
 	if (Level)
 	{
-		Level->Reset();
+		Level->reset();
 	}
 	if (!Measure(OutReason))
 	{
@@ -2230,7 +2261,7 @@ bool URammsCurbNegotiationController::BuildPlan(const FRammsCurbProfile& Profile
 		return false;
 	}
 	ActiveTerrain = bTerrain ? Profile.Terrain
-							 : RammsCurb::LevelTerrain(GroundZ, StepHeight, FVector2D(EdgePoint.X, EdgePoint.Y), FVector2D(Heading.X, Heading.Y));
+							 : RammsCurb::FromLib(rammp::curb::level_terrain(GroundZ, StepHeight, rammp::Vec2d(EdgePoint.X, EdgePoint.Y), rammp::Vec2d(Heading.X, Heading.Y)));
 	UpdateWheelSurfaces(0.0f);
 	TerrainReferenceCmd = TerrainReference;
 	UpdateWheelSurfaces(0.0f);
@@ -2243,9 +2274,9 @@ bool URammsCurbNegotiationController::BuildPlan(const FRammsCurbProfile& Profile
 	// traced under each wheel must be that surface, within MinStepHeight.
 	if (bTerrain)
 	{
-		TArray<RammsCurb::FTerrainWheel> Wheels;
+		std::vector<rammp::curb::TerrainWheel> Wheels;
 		GatherTerrainWheels(Wheels);
-		if (!RammsCurb::CheckWheelsOnNear(Profile.Terrain, Wheels, FVector2D(Heading.X, Heading.Y), OutReason))
+		if (!rammp::curb::check_wheels_on_near(RammsCurb::ToLib(Profile.Terrain), Wheels, rammp::Vec2d(Heading.X, Heading.Y), RammsCurb::LibOut(OutReason)))
 		{
 			return false;
 		}
@@ -2262,14 +2293,14 @@ bool URammsCurbNegotiationController::BuildPlan(const FRammsCurbProfile& Profile
 	FarDepthNeededCm = 0.0f;
 	if (bTerrain)
 	{
-		RammsCurb::FFarDepthNeed Need;
+		rammp::curb::FarDepthNeed Need;
 		GatherFarDepthNeed(Need);
-		FarDepthNeededCm = Need.At(Profile.Terrain.ApproachAngleDeg);
-		switch (RammsCurb::FarDepthVerdict(Profile.Terrain, FarDepthNeededCm, &FarDepthWhy))
+		FarDepthNeededCm = Need.at(Profile.Terrain.ApproachAngleDeg);
+		switch (rammp::curb::far_depth_verdict(RammsCurb::ToLib(Profile.Terrain), FarDepthNeededCm, RammsCurb::LibOut(FarDepthWhy).Pointer()))
 		{
-			case RammsCurb::EFarDepth::Enough:
+			case rammp::curb::FarDepth::ENOUGH:
 				break;
-			case RammsCurb::EFarDepth::Pending:
+			case rammp::curb::FarDepth::PENDING:
 				bFarDepthPending = true;
 				break;
 			default:
@@ -2359,12 +2390,12 @@ bool URammsCurbNegotiationController::BuildPlan(const FRammsCurbProfile& Profile
 
 TArray<FString> URammsCurbNegotiationController::GetScheduleLines() const
 {
-	return Schedule ? Schedule->Lines : TArray<FString>();
+	return Schedule ? RammsCurb::FromLib(Schedule->lines) : TArray<FString>();
 }
 
 FVector2D URammsCurbNegotiationController::GetPlannedTiltDeg() const
 {
-	return Tuning.Gait == ERammsCurbGait::PerWheel && Schedule && Schedule->IsValid() ? Schedule->PlannedTiltDeg : FVector2D::ZeroVector;
+	return Tuning.Gait == ERammsCurbGait::PerWheel && Schedule && Schedule->is_valid() ? RammsCurb::FromLib(Schedule->planned_tilt_deg) : FVector2D::ZeroVector;
 }
 
 void URammsCurbNegotiationController::DropPerWheelPlan()
@@ -2372,7 +2403,7 @@ void URammsCurbNegotiationController::DropPerWheelPlan()
 	++PlanGeneration;
 	if (Schedule)
 	{
-		*Schedule = RammsCurb::FCurbSchedule();
+		*Schedule = rammp::curb::CurbSchedule();
 	}
 }
 
@@ -2384,25 +2415,25 @@ void URammsCurbNegotiationController::EnsureFiveBarGrids()
 	}
 	const FVector2D HipRange(CVarRammsCurbDevHipMin.GetValueOnGameThread(), CVarRammsCurbDevHipMax.GetValueOnGameThread());
 	const bool		bDevHips = HipRange.X < HipRange.Y;
-	bool			bSame = FiveBarGrids->Keys.Num() == Legs.Num() && FiveBarGrids->Grids.Num() == Legs.Num()
-		&& (bDevHips ? FiveBarGrids->HipRange == HipRange : FiveBarGrids->HipRange.X >= FiveBarGrids->HipRange.Y);
+	bool			bSame = FiveBarGrids->keys.size() == Legs.Num() && FiveBarGrids->grids.size() == Legs.Num()
+		&& (bDevHips ? RammsCurb::FromLib(FiveBarGrids->hip_range) == HipRange : FiveBarGrids->hip_range.x() >= FiveBarGrids->hip_range.y());
 	for (int32 i = 0; bSame && i < Legs.Num(); ++i)
 	{
-		bSame = FiveBarGrids->Keys[i] == static_cast<const void*>(LegState[i].FiveBar);
+		bSame = FiveBarGrids->keys[i] == static_cast<const void*>(LegState[i].FiveBar);
 	}
 	if (bSame)
 	{
 		return;
 	}
 	const double Started = FPlatformTime::Seconds();
-	FiveBarGrids->Keys.SetNum(Legs.Num());
-	FiveBarGrids->Grids.SetNum(Legs.Num());
-	FiveBarGrids->HipRange = bDevHips ? HipRange : FVector2D(1.0, 0.0);
+	FiveBarGrids->keys.resize(Legs.Num());
+	FiveBarGrids->grids.resize(Legs.Num());
+	FiveBarGrids->hip_range = RammsCurb::ToLib(bDevHips ? HipRange : FVector2D(1.0, 0.0));
 	for (int32 i = 0; i < Legs.Num(); ++i)
 	{
 		const URamms5BarLinkageController* FiveBar = LegState[i].FiveBar;
-		FiveBarGrids->Keys[i] = FiveBar;
-		FiveBarGrids->Grids[i] = RammsCurb::FFiveBarGrid();
+		FiveBarGrids->keys[i] = FiveBar;
+		FiveBarGrids->grids[i] = rammp::curb::FiveBarGrid();
 		if (!FiveBar)
 		{
 			continue;
@@ -2422,33 +2453,33 @@ void URammsCurbNegotiationController::EnsureFiveBarGrids()
 				}
 			}
 			const double Hand = Spec.TranslationSign < 0.0f ? -1.0 : 1.0;
-			FiveBarGrids->Grids[i].Build(
+			FiveBarGrids->grids[i].build(
 				[Spec, Hand, HipRange](double X, double Z) {
 					bool			bReachable = false;
 					const FVector2D A = URamms5BarKinematics::SolveIK(Spec, FVector2D(X * Hand, Z), bReachable);
 					return bReachable && A.X >= HipRange.X && A.X <= HipRange.Y && A.Y >= HipRange.X && A.Y <= HipRange.Y;
 				},
-				FVector2D(-40.0, 40.0), FVector2D(Extent.X - 0.5, Extent.Y + 0.5));
+				rammp::Vec2d(-40.0, 40.0), rammp::Vec2d(Extent.X - 0.5, Extent.Y + 0.5));
 			UE_LOG(LogRammsCurb, Warning, TEXT("[Curb] '%s': leg '%s' reach grid from its geometry with the hips in [%.2f, %.2f] rad (Ramms.Curb.DevHipMinRad/MaxRad, a study)"),
 				*GetNameSafe(GetOwner()), *Legs[i].Name.ToString(), HipRange.X, HipRange.Y);
 			continue;
 		}
-		FiveBarGrids->Grids[i].Build(
+		FiveBarGrids->grids[i].build(
 			[FiveBar](double X, double Z) {
 				bool bReachable = false;
 				FiveBar->SolveTarget(FVector2D(X, Z), bReachable);
 				return bReachable;
 			},
-			FVector2D(-40.0, 40.0), FVector2D(Extent.X - 0.5, Extent.Y + 0.5));
+			rammp::Vec2d(-40.0, 40.0), rammp::Vec2d(Extent.X - 0.5, Extent.Y + 0.5));
 	}
-	FiveBarGrids->BuildMs = 1000.0 * (FPlatformTime::Seconds() - Started);
-	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': the 5-bar reach grids took %.1f ms"), *GetNameSafe(GetOwner()), FiveBarGrids->BuildMs);
+	FiveBarGrids->build_ms = 1000.0 * (FPlatformTime::Seconds() - Started);
+	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': the 5-bar reach grids took %.1f ms"), *GetNameSafe(GetOwner()), FiveBarGrids->build_ms);
 }
 
 bool URammsCurbNegotiationController::PlanPerWheel(const FRammsCurbProfile& Profile, FString& OutReason)
 {
 	DropPerWheelPlan();
-	RammsCurb::FPlannerInput In;
+	rammp::curb::PlannerInput In;
 	if (!Schedule || !PreparePerWheel(Profile, In, OutReason))
 	{
 		return false;
@@ -2459,13 +2490,13 @@ bool URammsCurbNegotiationController::PlanPerWheel(const FRammsCurbProfile& Prof
 	{
 		UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': %s"), *GetNameSafe(GetOwner()), *DumpNote);
 	}
-	*Schedule = RammsCurb::PlanCrossing(In);
+	*Schedule = rammp::curb::plan_crossing(In);
 	// (A look at a crossing, CheckFeasibility: not a run's.)
 	AdoptSeatHeight(*Schedule, /*bForRun=*/false);
 	AdoptSchedule();
-	OutReason = Schedule->Summary;
+	OutReason = RammsCurb::FromLib(Schedule->summary);
 	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': %s"), *GetNameSafe(GetOwner()), *OutReason);
-	return Schedule->IsValid();
+	return Schedule->is_valid();
 }
 
 bool URammsCurbNegotiationController::StartReplan(const FRammsCurbProfile& Profile, FString& OutReason)
@@ -2480,12 +2511,13 @@ bool URammsCurbNegotiationController::StartReplan(const FRammsCurbProfile& Profi
 									: TEXT("braking to rest after the last crossing: try again once stopped");
 		return false;
 	}
-	RammsCurb::FPlannerInput In;
+	rammp::curb::PlannerInput In;
 	if (!ReplanTask || !PreparePerWheel(Profile, In, OutReason))
 	{
 		return false;
 	}
-	ReplanTask->Launch(In);
+	ReplanTask->launch(In);
+	SayIfHeld(*ReplanTask);
 	ReplanGeneration = ++PlanGeneration;
 	OutReason = TEXT("re-planning off the game thread");
 	return true;
@@ -2493,13 +2525,13 @@ bool URammsCurbNegotiationController::StartReplan(const FRammsCurbProfile& Profi
 
 void URammsCurbNegotiationController::PollReplan()
 {
-	if (!ReplanTask || !Schedule || !ReplanTask->IsReady() || (bPerWheelCrossing && IsNegotiating()))
+	if (!ReplanTask || !Schedule || !ReplanTask->is_ready() || (bPerWheelCrossing && IsNegotiating()))
 	{
 		// A per-wheel crossing under way takes its own plans (StepPerWheel).
 		return;
 	}
-	RammsCurb::FCurbSchedule Done;
-	ReplanTask->Take(Done);
+	rammp::curb::CurbSchedule Done;
+	ReplanTask->take(Done);
 	if (ReplanGeneration != PlanGeneration || Tuning.Gait != ERammsCurbGait::PerWheel || IsNegotiating())
 	{
 		UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': a re-plan finished after %s; dropped"), *GetNameSafe(GetOwner()),
@@ -2511,20 +2543,20 @@ void URammsCurbNegotiationController::PollReplan()
 	AdoptSeatHeight(*Schedule, /*bForRun=*/false);
 	AdoptSchedule();
 	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': re-planned off the game thread in %.0f ms (the launch held the tick %.2f ms): %s"),
-		*GetNameSafe(GetOwner()), 1000.0 * ReplanTask->PendingSeconds(), 1000.0 * ReplanTask->LaunchSeconds(), *Schedule->Summary);
+		*GetNameSafe(GetOwner()), 1000.0 * ReplanTask->pending_seconds(), 1000.0 * ReplanTask->launch_seconds(), *RammsCurb::FromLib(Schedule->summary));
 }
 
 void URammsCurbNegotiationController::AdoptSchedule()
 {
-	PlanLines = Schedule->Lines;
+	PlanLines = RammsCurb::FromLib(Schedule->lines);
 	PlanLines.Append(MeasureNotes);
 	if (bFarDepthPending)
 	{
 		PlanLines.Add(FString::Printf(TEXT("far side: %s; the robot must see the rest on the approach"), *FarDepthWhy));
 	}
-	PlannedMinSpeed = static_cast<float>(Schedule->VFloor);
-	PlannedMinMargin = static_cast<float>(Schedule->MinMargin);
-	bPlannedMargin = Schedule->IsValid();
+	PlannedMinSpeed = static_cast<float>(Schedule->v_floor);
+	PlannedMinMargin = static_cast<float>(Schedule->min_margin);
+	bPlannedMargin = Schedule->is_valid();
 }
 
 float URammsCurbNegotiationController::CommandDelaySeconds() const
@@ -2605,7 +2637,7 @@ bool URammsCurbNegotiationController::FiveBarTurnsAt(const FLegState& State, con
 	return Turns(FVector2D(1.0, 0.0), OutPerCmX) && Turns(FVector2D(0.0, 1.0), OutPerCmZ);
 }
 
-bool URammsCurbNegotiationController::PreparePerWheel(const FRammsCurbProfile& Profile, RammsCurb::FPlannerInput& In, FString& OutReason)
+bool URammsCurbNegotiationController::PreparePerWheel(const FRammsCurbProfile& Profile, rammp::curb::PlannerInput& In, FString& OutReason)
 {
 	const bool	bTerrain = Profile.Terrain.bValid;
 	const float StepHeight = bTerrain ? Profile.Terrain.StepHeightCm : Profile.StepHeightCm;
@@ -2638,9 +2670,9 @@ bool URammsCurbNegotiationController::PreparePerWheel(const FRammsCurbProfile& P
 		OutReason = FString::Printf(TEXT("a %.1f cm step exceeds the %.1f cm limit"), StepHeight, Tuning.MaxStepHeight);
 		return false;
 	}
-	if (Legs.Num() > RammsCurb::MaxPlanLegs)
+	if (Legs.Num() > rammp::curb::kMaxPlanLegs)
 	{
-		OutReason = FString::Printf(TEXT("the per-wheel planner takes at most %d legs"), RammsCurb::MaxPlanLegs);
+		OutReason = FString::Printf(TEXT("the per-wheel planner takes at most %d legs"), rammp::curb::kMaxPlanLegs);
 		return false;
 	}
 
@@ -2660,7 +2692,7 @@ bool URammsCurbNegotiationController::PreparePerWheel(const FRammsCurbProfile& P
 	MeasureNotes.Reset();
 	if (Level)
 	{
-		Level->Reset();
+		Level->reset();
 	}
 	if (!Measure(OutReason))
 	{
@@ -2677,12 +2709,12 @@ bool URammsCurbNegotiationController::PreparePerWheel(const FRammsCurbProfile& P
 		return false;
 	}
 	ActiveTerrain = bTerrain ? Profile.Terrain
-							 : RammsCurb::LevelTerrain(GroundZ, StepHeight, FVector2D(EdgePoint.X, EdgePoint.Y), FVector2D(Heading.X, Heading.Y));
+							 : RammsCurb::FromLib(rammp::curb::level_terrain(GroundZ, StepHeight, rammp::Vec2d(EdgePoint.X, EdgePoint.Y), rammp::Vec2d(Heading.X, Heading.Y)));
 	if (bTerrain)
 	{
-		TArray<RammsCurb::FTerrainWheel> Wheels;
+		std::vector<rammp::curb::TerrainWheel> Wheels;
 		GatherTerrainWheels(Wheels);
-		if (!RammsCurb::CheckWheelsOnNear(Profile.Terrain, Wheels, FVector2D(Heading.X, Heading.Y), OutReason))
+		if (!rammp::curb::check_wheels_on_near(RammsCurb::ToLib(Profile.Terrain), Wheels, rammp::Vec2d(Heading.X, Heading.Y), RammsCurb::LibOut(OutReason)))
 		{
 			return false;
 		}
@@ -2703,14 +2735,14 @@ bool URammsCurbNegotiationController::PreparePerWheel(const FRammsCurbProfile& P
 	FarDepthNeededCm = 0.0f;
 	if (bTerrain)
 	{
-		RammsCurb::FFarDepthNeed Need;
+		rammp::curb::FarDepthNeed Need;
 		GatherFarDepthNeed(Need);
-		FarDepthNeededCm = Need.At(Profile.Terrain.ApproachAngleDeg);
-		switch (RammsCurb::FarDepthVerdict(Profile.Terrain, FarDepthNeededCm, &FarDepthWhy))
+		FarDepthNeededCm = Need.at(Profile.Terrain.ApproachAngleDeg);
+		switch (rammp::curb::far_depth_verdict(RammsCurb::ToLib(Profile.Terrain), FarDepthNeededCm, RammsCurb::LibOut(FarDepthWhy).Pointer()))
 		{
-			case RammsCurb::EFarDepth::Enough:
+			case rammp::curb::FarDepth::ENOUGH:
 				break;
-			case RammsCurb::EFarDepth::Pending:
+			case rammp::curb::FarDepth::PENDING:
 				bFarDepthPending = true;
 				break;
 			default:
@@ -2730,82 +2762,81 @@ bool URammsCurbNegotiationController::PreparePerWheel(const FRammsCurbProfile& P
 	return true;
 }
 
-void URammsCurbNegotiationController::FillPlannerInput(RammsCurb::FPlannerInput& In)
+void URammsCurbNegotiationController::FillPlannerInput(rammp::curb::PlannerInput& In)
 {
 	// The planner's view of the robot: the model, each leg's tyre, preload,
 	// where it is now and whether it is off the ground, each 5-bar's reach.
 	EnsureFiveBarGrids();
-	In = RammsCurb::FPlannerInput();
-	In.Model = *Model;
+	In = rammp::curb::PlannerInput();
+	In.model = *Model;
 	// The seat held at the rider's height: the crossing's own to fall back to, until a plan has (AdoptSeatHeight).
 	if (SeatState.bResolved && SeatState.bFallback)
 	{
-		In.SeatFallback.bSet = true;
-		In.SeatFallback.HeightCm = SeatState.CrossingHeightCm;
-		In.SeatFallback.XRange = SeatState.CrossingXRange;
+		In.seat_fallback.set = true;
+		In.seat_fallback.height_cm = SeatState.CrossingHeightCm;
+		In.seat_fallback.x_range = RammsCurb::ToLib(SeatState.CrossingXRange);
 	}
-	In.Terrain = ActiveTerrain;
-	In.Origin = ChassisOriginXY;
-	In.OriginZ = MeasuredOriginZ;
-	In.Heading = FVector2D(Heading.X, Heading.Y).GetSafeNormal();
-	In.AttitudeDeg = FVector2D(MeasuredPitchDeg, MeasuredRollDeg);
+	In.terrain = RammsCurb::ToLib(ActiveTerrain);
+	In.origin = RammsCurb::ToLib(ChassisOriginXY);
+	In.origin_z = MeasuredOriginZ;
+	In.heading = RammsCurb::ToLib(FVector2D(Heading.X, Heading.Y).GetSafeNormal());
+	In.attitude_deg = rammp::Vec2d(MeasuredPitchDeg, MeasuredRollDeg);
 	// The tuning as the rider's preferences shape it (FRammsCurbPreferences):
 	// those the crossing was planned with (a re-plan keeps them).
-	In.Tuning = CrossingTuning();
+	In.tuning = RammsCurb::ToLib(CrossingTuning());
 	// The legs' lag the plan and its run take: the servos' own and the robot
 	// base's command delay at this frame rate on top -- every position
 	// command reaches its servo that much after it is sent (the follower's
 	// delay, which the walks' leads once left out).
-	In.CommandDelaySeconds = CommandDelaySeconds();
-	In.bFollower = RunsFollower();
-	In.Tuning.ServoLagSeconds += static_cast<float>(In.CommandDelaySeconds);
-	In.SeatReachShare = RammsCurb::SeatReachShare(CrossingPreferences);
+	In.command_delay_seconds = CommandDelaySeconds();
+	In.follower = RunsFollower();
+	In.tuning.servo_lag_seconds += static_cast<float>(In.command_delay_seconds);
+	In.seat_reach_share = RammsCurb::SeatReachShare(CrossingPreferences);
 	// Every stability margin at no less than the authored speeding up and
 	// braking: a gentler smoothness slows the robot's moves, not its reserve
 	// (the drive's catch-up ran past the gentler rates, and the poses planned
 	// at them stood closer to tipping).
-	const FVector2D MarginDyn = RammsCurb::MarginDynamics(Tuning, In.Tuning);
-	In.MarginAcceleration = MarginDyn.X;
-	In.MarginDeceleration = MarginDyn.Y;
+	In.margin_acceleration = FMath::Max(Tuning.Acceleration, In.tuning.acceleration);
+	In.margin_deceleration = FMath::Max(Tuning.Deceleration, In.tuning.deceleration);
 	// With the centre wheels taking over the balancing at the rear corners
 	// (Ramms.Curb.ClimbCentreHandOff up a curb, DescentCentreHandOff down one):
 	// fast enough a walk for a landed centre wheel to stand still under the
 	// chassis.
-	if (RammsCurb::CentreHandOffOn(In.Terrain.StepHeightCm >= 0.0f, In.Model))
+	if (rammp::curb::centre_hand_off_on(In.terrain.step_height_cm >= 0.0f, In.model))
 	{
-		In.Tuning.CenterShiftSpeed = FMath::Max(In.Tuning.CenterShiftSpeed, static_cast<float>(RammsCurb::ClimbCentreWalkSpeedCmS()));
+		In.tuning.center_shift_speed = FMath::Max(In.tuning.center_shift_speed, static_cast<float>(rammp::curb::climb_centre_walk_speed_cm_s()));
 	}
-	TArray<RammsCurb::FEntryWheel, TInlineAllocator<8>> Entry;
+	TArray<rammp::curb::EntryWheel, TInlineAllocator<8>> Entry;
 	const URammsRobotBaseComponent*						Base = EnsureBase();
 	for (int32 i = 0; i < Legs.Num(); ++i)
 	{
 		const FRammsCurbLeg&	Leg = Legs[i];
 		const FLegState&		State = LegState[i];
-		RammsCurb::FPlannerLeg& L = In.Legs.AddDefaulted_GetRef();
-		L.Name = Leg.Name;
-		L.TyreWidthCm = Leg.TyreWidthCm;
-		L.PreloadCm = Tuning.PlantPreload + (Leg.Drive == ERammsCurbWheelDrive::Main ? Tuning.MainWheelPreload : 0.0f);
-		L.Measured = FVector2D(State.MeasuredX, State.MeasuredZ);
+		rammp::curb::PlannerLeg& L = In.legs.emplace_back();
+		L.name = RammsCurb::ToLib(Leg.Name);
+		L.tyre_width_cm = Leg.TyreWidthCm;
+		L.preload_cm = Tuning.PlantPreload + (Leg.Drive == ERammsCurbWheelDrive::Main ? Tuning.MainWheelPreload : 0.0f);
+		L.measured = rammp::Vec2d(State.MeasuredX, State.MeasuredZ);
 		const double Bottom =
 			State.WheelWorld.Z - Leg.WheelRadiusCm - ActiveTerrain.Near.HeightAt(FVector2D(State.WheelWorld.X, State.WheelWorld.Y));
-		L.bOffGround = Bottom > ContactToleranceCm;
-		L.MaxCrankRateRadS = Leg.MaxCrankRateRadS;
-		if (FiveBarGrids && FiveBarGrids->Grids.IsValidIndex(i))
+		L.off_ground = Bottom > ContactToleranceCm;
+		L.max_crank_rate_rad_s = Leg.MaxCrankRateRadS;
+		if (FiveBarGrids && rammp::has(FiveBarGrids->grids, i))
 		{
-			L.Grid = FiveBarGrids->Grids[i];
+			L.grid = FiveBarGrids->grids[i];
 		}
-		RammsCurb::FEntryWheel& W = Entry.AddDefaulted_GetRef();
-		W.bMain = Leg.Drive == ERammsCurbWheelDrive::Main;
-		W.bOnGround = !L.bOffGround;
-		W.JointRate = Base ? Base->GetMotorVelocity(Leg.Wheel.MotorId) * (Leg.Wheel.bInvert ? -1.0f : 1.0f) : 0.0f;
-		W.RadiusCm = Leg.WheelRadiusCm;
-		W.RollForward = FMath::Cos(FMath::DegreesToRadians(Leg.Wheel.RollDirectionDeg));
+		rammp::curb::EntryWheel& W = Entry.AddDefaulted_GetRef();
+		W.main = Leg.Drive == ERammsCurbWheelDrive::Main;
+		W.on_ground = !L.off_ground;
+		W.joint_rate = Base ? Base->GetMotorVelocity(Leg.Wheel.MotorId) * (Leg.Wheel.bInvert ? -1.0f : 1.0f) : 0.0f;
+		W.radius_cm = Leg.WheelRadiusCm;
+		W.roll_forward = FMath::Cos(FMath::DegreesToRadians(Leg.Wheel.RollDirectionDeg));
 	}
-	BuildFinishStance(In.Finish);
-	In.EntrySpeedCmS = RammsCurb::EntrySpeed(Entry, Telemetry && Telemetry->Motion.IsFull(), Telemetry ? Telemetry->Motion.GetSpeed() : 0.0f);
+	BuildFinishStance(In.finish);
+	In.entry_speed_cm_s = rammp::curb::entry_speed(RammsCurb::ToLib(Entry), Telemetry && Telemetry->motion.is_full(), Telemetry ? Telemetry->motion.get_speed() : 0.0f);
 	// Moving (rolling on, or back on a slope the stance does not hold).
-	const float Moving = Telemetry && Telemetry->Motion.IsFull() ? Telemetry->Motion.GetSpeed() : 0.0f;
-	In.bOnTheMove = In.EntrySpeedCmS > RammsCurb::StopSpeedCmS || Moving < -RammsCurb::StopSpeedCmS;
+	const float Moving = Telemetry && Telemetry->motion.is_full() ? Telemetry->motion.get_speed() : 0.0f;
+	In.on_the_move = In.entry_speed_cm_s > rammp::curb::kStopSpeedCmS || Moving < -rammp::curb::kStopSpeedCmS;
 }
 
 bool URammsCurbNegotiationController::PerAxleAccepts(const FRammsCurbProfile& Profile, FString& OutReason) const
@@ -2814,11 +2845,11 @@ bool URammsCurbNegotiationController::PerAxleAccepts(const FRammsCurbProfile& Pr
 	// face while the other is still a skew short of it: past about 10 deg
 	// there is no axle pose that serves both.
 	const float Approach = Profile.Terrain.bValid ? Profile.Terrain.ApproachAngleDeg : Profile.ApproachAngleDeg;
-	if (FMath::Abs(Approach) > RammsCurb::PerAxleMaxApproachDeg)
+	if (FMath::Abs(Approach) > rammp::curb::kPerAxleMaxApproachDeg)
 	{
 		OutReason = FString::Printf(TEXT("the per-axle gait lifts both wheels of an axle together, which works only within %.0f "
 										 "deg of square; this edge is %+.1f deg off"),
-			RammsCurb::PerAxleMaxApproachDeg, Approach);
+			rammp::curb::kPerAxleMaxApproachDeg, Approach);
 		return false;
 	}
 	return true;
@@ -2868,14 +2899,14 @@ double URammsCurbNegotiationController::SwingCentreZ(int32 LegIndex, const FVect
 	const bool								bClimb = PlanStepHeight > 0.0f;
 	const double							Dilation = bClimb ? Tuning.FaceMargin : Tuning.EdgeMargin;
 	const FVector2D							H(Heading.X, Heading.Y);
-	const float								Ahead = bClimb ? FMath::Max(0.0f, ToLandCm) : RammsCurb::DescentSwingLookCm;
+	const float								Ahead = bClimb ? FMath::Max(0.0f, ToLandCm) : rammp::curb::kDescentSwingLookCm;
 	const int32								N = FMath::Max(2, FMath::CeilToInt(Ahead / SpanSampleCm) + 1);
 	TArray<FVector2D, TInlineAllocator<64>> Path;
 	for (int32 k = 0; k < N; ++k)
 	{
 		Path.Add(At + H * (Ahead * k / (N - 1)));
 	}
-	return RammsCurb::PathClearanceHeight(ActiveTerrain, Path, RollDirectionOf(Leg, Heading), Leg.WheelRadiusCm, Leg.TyreWidthCm,
+	return rammp::curb::path_clearance_height(RammsCurb::ToLib(ActiveTerrain), RammsCurb::ToLib(Path), RammsCurb::ToLib(RollDirectionOf(Leg, Heading)), Leg.WheelRadiusCm, Leg.TyreWidthCm,
 			   Dilation)
 		+ Tuning.SwingClearance;
 }
@@ -2897,7 +2928,7 @@ FVector2D URammsCurbNegotiationController::BellyHalfExtent() const
 {
 	// As tuned, or the corner crank pivots fore/aft and the corner wheels
 	// across.
-	return RammsCurb::BellyHalfExtentOf(Legs, Tuning);
+	return RammsCurb::FromLib(rammp::curb::belly_half_extent_of(RammsCurb::ToLib(Legs), RammsCurb::ToLib(Tuning)));
 }
 
 double URammsCurbNegotiationController::BellyTopAt(const FVector2D& Origin) const
@@ -2949,7 +2980,7 @@ void URammsCurbNegotiationController::SpanGoals(const FAxleGoal Goals[3], const 
 	Out.SampleReference.SetNum(N);
 	Out.SampleOffset.Init(FVector2D(NAN, NAN), N * NumLegs);
 
-	TArray<RammsCurb::FTerrainLeg, TInlineAllocator<8>> Wheels;
+	TArray<rammp::curb::TerrainLeg, TInlineAllocator<8>> Wheels;
 	TArray<double, TInlineAllocator<8>>					Offsets;
 	Wheels.SetNum(NumLegs);
 	Offsets.SetNum(NumLegs);
@@ -2961,17 +2992,17 @@ void URammsCurbNegotiationController::SpanGoals(const FAxleGoal Goals[3], const 
 			const FRammsCurbLeg&	Leg = Legs[i];
 			const FLegState&		State = LegState[i];
 			const float				Dx = State.FiveBar && LegX.IsValidIndex(i) ? LegX[i] - State.MeasuredX : 0.0f;
-			RammsCurb::FTerrainLeg& W = Wheels[i];
+			rammp::curb::TerrainLeg& W = Wheels[i];
 			const FAxleGoal&		Goal = Goals[static_cast<int32>(Leg.Axle)];
-			W.XY = FVector2D(State.WheelWorld.X, State.WheelWorld.Y) + H * (S + Dx);
+			W.xy = RammsCurb::ToLib(FVector2D(State.WheelWorld.X, State.WheelWorld.Y) + H * (S + Dx));
 			// A lifted wheel counts the surface under it; a planted one the
 			// one it stands on.
-			W.bFar = Goal.Goal == ELegGoal::Swing ? ActiveTerrain.DistancePastEdge(W.XY) >= 0.0 : Goal.bFar;
-			W.RadiusCm = Leg.WheelRadiusCm;
-			W.ContactWidthCm = RammsCurb::ContactWidth(Leg.TyreWidthCm, Leg.ContactWidthCm);
-			W.RollDirection = RollDirectionOf(Leg, Heading);
+			W.far_side = Goal.Goal == ELegGoal::Swing ? ActiveTerrain.DistancePastEdge(RammsCurb::FromLib(W.xy)) >= 0.0 : Goal.bFar;
+			W.radius_cm = Leg.WheelRadiusCm;
+			W.contact_width_cm = rammp::curb::contact_width(Leg.TyreWidthCm, Leg.ContactWidthCm);
+			W.roll_direction = RammsCurb::ToLib(RollDirectionOf(Leg, Heading));
 		}
-		const double D = RammsCurb::TerrainOffsets(ActiveTerrain, Wheels, GroundZ, PlanStepHeight, FVector2D::ZeroVector, Offsets);
+		const double D = rammp::curb::terrain_offsets(RammsCurb::ToLib(ActiveTerrain), RammsCurb::ToLib(Wheels), GroundZ, PlanStepHeight, rammp::Vec2d{}, RammsCurb::ToLib(Offsets));
 		for (int32 i = 0; i < NumLegs; ++i)
 		{
 			const FRammsCurbLeg& Leg = Legs[i];
@@ -3004,7 +3035,7 @@ void URammsCurbNegotiationController::SpanGoals(const FAxleGoal Goals[3], const 
 						break;
 					}
 					const double LevelZ = Goal.Level + Leg.WheelRadiusCm + Tuning.SwingClearance;
-					const double Clear = SwingCentreZ(i, Wheels[i].XY, static_cast<float>(FMath::Max(0.0, SLand - S))) - GroundZ;
+					const double Clear = SwingCentreZ(i, RammsCurb::FromLib(Wheels[i].xy), static_cast<float>(FMath::Max(0.0, SLand - S))) - GroundZ;
 					Add(Clear - D - LevelZ);
 					break;
 				}
@@ -3015,10 +3046,10 @@ void URammsCurbNegotiationController::SpanGoals(const FAxleGoal Goals[3], const 
 					{
 						// Walked fore/aft, the wheel stands a little higher or
 						// lower on its surface.
-						const double At = RammsCurb::SurfaceHeight(ActiveTerrain, Goal.bFar, Wheels[i].XY);
+						const double At = rammp::curb::surface_height(RammsCurb::ToLib(ActiveTerrain), Goal.bFar, Wheels[i].xy);
 						for (const double Sign : { -1.0, 1.0 })
 						{
-							Add(Offsets[i] + RammsCurb::SurfaceHeight(ActiveTerrain, Goal.bFar, Wheels[i].XY + H * (Sign * FiveBarSpreadCm))
+							Add(Offsets[i] + rammp::curb::surface_height(RammsCurb::ToLib(ActiveTerrain), Goal.bFar, Wheels[i].xy + RammsCurb::ToLib(H * (Sign * FiveBarSpreadCm)))
 								- At);
 						}
 					}
@@ -3294,10 +3325,10 @@ bool URammsCurbNegotiationController::PlanLiftCorridor(ERammsCurbAxle Axle, TArr
 		}
 
 		// A path inside every band, moving no faster than Rate a sample, as
-		// near the preferred height as that lets it (RammsCurb::CorridorPath).
-		TArray<float> Path;
-		int32		  Stuck = INDEX_NONE;
-		if (!RammsCurb::CorridorPath(Band, Wish, Rate, Path, Stuck))
+		// near the preferred height as that lets it (rammp::curb::corridor_path).
+		std::vector<float> Path;
+		int32			   Stuck = INDEX_NONE;
+		if (!rammp::curb::corridor_path(RammsCurb::ToLib(Band), RammsCurb::ToLib(Wish), Rate, Path, Stuck))
 		{
 			if (FirstWhy.IsEmpty())
 			{
@@ -3355,7 +3386,7 @@ bool URammsCurbNegotiationController::PlanLiftCorridor(ERammsCurbAxle Axle, TArr
 		OutMargin = Margin;
 		OutPath.From = From;
 		OutPath.Step = Ds;
-		OutPath.Heights = MoveTemp(Path);
+		OutPath.Heights = RammsCurb::FromLib(Path);
 		// The step's plan height: the path's where the first set begins, over
 		// that set's terrain reference.
 		const FGoalSpan* First = Sets[0].Span;
@@ -3457,11 +3488,11 @@ bool URammsCurbNegotiationController::BuildSteps(const FRammsCurbProfile& Profil
 	const float SSettle = SettleTo - Progress0[2];
 	// Where the gait's first Prepare begins, PrepareDistance short of the
 	// front wheels' first window; the level-in starts earlier still, so that
-	// the base is level before any wheel is LevelBeforeEdgeCm from its edge.
+	// the base is level before any wheel is kLevelBeforeEdgeCm from its edge.
 	const float PrepareFrom = (bClimb ? -(FrontRadius + Tuning.FaceMargin) : -Tuning.EdgeMargin) - Tuning.PrepareDistance;
 	const float ApproachDeg = Profile.Terrain.bValid ? Profile.Terrain.ApproachAngleDeg : Profile.ApproachAngleDeg;
 	const float VPlan = FMath::Max(Tuning.DriveSpeed, MeasuredWheelSpeed());
-	const float EarliestLevelIn = FMath::Min(PrepareFrom, -RammsCurb::LevelInStartCm(RammsCurb::LevelInPlanSeconds, VPlan, ApproachDeg));
+	const float EarliestLevelIn = FMath::Min(PrepareFrom, -rammp::curb::level_in_start_cm(rammp::curb::kLevelInPlanSeconds, VPlan, ApproachDeg));
 	// Where each axle's legs may start to move for it: the level-in for the
 	// front, the axle before's landing for the others (moved on below when
 	// that landing is).
@@ -3860,11 +3891,11 @@ bool URammsCurbNegotiationController::BuildSteps(const FRammsCurbProfile& Profil
 
 	// The level-in: the approach ends, and the first Prepare brings the base
 	// level from the stance the robot drove up in, where that is predicted to
-	// be done LevelInMarginCm before any wheel is LevelBeforeEdgeCm from its
+	// be done level_in_margin_cm before any wheel is kLevelBeforeEdgeCm from its
 	// edge, at the speed it may come in at. That Prepare still ends no sooner
 	// than it used to begin.
 	PlannedLevelInSeconds = Steps.Num() > 1 ? StepSeconds(1, /*bPlanned=*/true) : 0.0f;
-	const float LevelTo = -RammsCurb::LevelInStartCm(PlannedLevelInSeconds, VPlan, ApproachDeg);
+	const float LevelTo = -rammp::curb::level_in_start_cm(PlannedLevelInSeconds, VPlan, ApproachDeg);
 	// The commit point: where the gait's legs first move for the
 	// edge, the approach's end before the level-in moves it. The level-in
 	// readies nothing for the edge, so the far side need only be seen by
@@ -4024,9 +4055,9 @@ void URammsCurbNegotiationController::SetActiveModeThroughSelector(FName ModeId)
 	{
 		Surface->RebuildControlSurface();
 	}
-	if (Incoming && Incoming != this && Telemetry && Telemetry->Motion.IsFull())
+	if (Incoming && Incoming != this && Telemetry && Telemetry->motion.is_full())
 	{
-		const FRammsDriveMotion Measured(Telemetry->Motion.GetSpeed(), 0.0f, 0.0f);
+		const FRammsDriveMotion Measured(Telemetry->motion.get_speed(), 0.0f, 0.0f);
 		Incoming->SeedMotion(Incoming->GetCarriableMotion(Measured), 0.0f);
 	}
 }
@@ -4232,11 +4263,11 @@ void URammsCurbNegotiationController::StartCrossingCommon(const FRammsCurbProfil
 	}
 	if (Drive)
 	{
-		Drive->Feeds.Init(RammsCurb::FWheelFeed(), Legs.Num());
-		Drive->bHasLastChassis = false;
-		Drive->Stall.Reset();
-		Drive->CommitRest.Reset();
-		Drive->Stick.Reset();
+		Drive->feeds.assign(Legs.Num(), rammp::curb::WheelFeed());
+		Drive->has_last_chassis = false;
+		Drive->stall.reset();
+		Drive->commit_rest.reset();
+		Drive->stick.reset();
 	}
 	StickPausedSeconds = 0.0;
 	PausedStillSeconds = 0.0;
@@ -4312,7 +4343,7 @@ void URammsCurbNegotiationController::StartCrossingCommon(const FRammsCurbProfil
 	// The level base starts afresh: no trim, no bias, not yet levelled in.
 	if (Level)
 	{
-		Level->Reset();
+		Level->reset();
 	}
 	// From the speed the robot has, not from a standstill: a crossing asked for
 	// on the move carries on at it, and the ramp takes it from there.
@@ -4327,23 +4358,23 @@ void URammsCurbNegotiationController::StartCrossingCommon(const FRammsCurbProfil
 	// a robot rolling back (DriveSpeed is never below 0) is coming out of that,
 	// and a follower started at the command would read its whole recovery as a
 	// shortfall for the trim to make up -- which then drives it on forward.
-	TrimFollowA = TrimFollowB = Telemetry && Telemetry->Motion.IsFull() ? static_cast<double>(Telemetry->Motion.GetSpeed()) : static_cast<double>(DriveSpeed);
+	TrimFollowA = TrimFollowB = Telemetry && Telemetry->motion.is_full() ? static_cast<double>(Telemetry->motion.get_speed()) : static_cast<double>(DriveSpeed);
 	CountedHolds = 0;
 	CountedPlannedStops = 0;
 	StepLog.Reset();
 	if (Telemetry)
 	{
-		Telemetry->Stats.Begin(PlannedMinSpeedCmS, PlannedTiltDeg, PlannedSeconds,
-			bPlannedMargin ? TOptional<float>(PlannedMinMargin) : TOptional<float>(), (bPerWheelCrossing ? CrossingTuning() : Tuning).DriveSpeed * RammsCurb::CruiseFloorFraction);
+		Telemetry->stats.begin(PlannedMinSpeedCmS, PlannedTiltDeg, PlannedSeconds,
+			bPlannedMargin ? std::optional<float>(PlannedMinMargin) : std::optional<float>(), (bPerWheelCrossing ? CrossingTuning() : Tuning).DriveSpeed * rammp::curb::kCruiseFloorFraction);
 		FVector2D Centre, Forward;
 		if (LocateChassis(Centre, Forward))
 		{
-			Telemetry->StartPosition = Centre;
-			Telemetry->StartForward = Forward;
+			Telemetry->start_position = RammsCurb::ToLib(Centre);
+			Telemetry->start_forward = RammsCurb::ToLib(Forward);
 		}
 	}
 	// The plan's own detection looked from here: the approach looks again
-	// from RedetectEveryCm on.
+	// from kRedetectEveryCm on.
 	{
 		FVector2D Centre, Forward;
 		bHasLastLook = LocateChassis(Centre, Forward);
@@ -4416,9 +4447,9 @@ bool URammsCurbNegotiationController::BeginNegotiationOnTerrain(FRammsCurbTerrai
 	FVector2D Centre, Forward;
 	if (ResolveLegs(Unused) && Measure(Unused) && LocateChassis(Centre, Forward))
 	{
-		TArray<RammsCurb::FTerrainWheel> Wheels;
+		std::vector<rammp::curb::TerrainWheel> Wheels;
 		GatherTerrainWheels(Wheels);
-		RammsCurb::FillLegacyProfile(Terrain, Wheels, Centre, Forward, Profile);
+		rammp::curb::fill_legacy_profile(RammsCurb::ToLib(Terrain), Wheels, RammsCurb::ToLib(Centre), RammsCurb::ToLib(Forward), RammsCurb::LibOut(Profile));
 	}
 	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': beginning on a terrain given rather than detected (development: fault injection)"),
 		*GetNameSafe(GetOwner()));
@@ -4455,47 +4486,47 @@ bool URammsCurbNegotiationController::StepStick(float DeltaTime, double& OutScal
 	{
 		return true;
 	}
-	RammsCurb::FStickGate& Gate = Drive->Stick;
-	Gate.Step(Stick, StickInput.X, StickInput.Y, StickInput.Z, DeltaTime);
+	rammp::curb::StickGate& Gate = Drive->stick;
+	Gate.step(RammsCurb::ToLib(Stick), StickInput.X, StickInput.Y, StickInput.Z, DeltaTime);
 	// Where the crossing is: no leg yet moved for the curb (its plan still
 	// coming, or rolling up in the drive stance); levelled in, or levelling,
 	// with no wheel yet begun to cross; or crossing, to the end of Settle --
 	// and in that, whether nothing left needs the robot to travel (the rear
 	// wheels can touch down on the far surface), or it is finishing in place.
-	const bool			   bRunning = !bAwaitingPlan && Executor && Executor->IsRunning();
-	RammsCurb::FStickStage Stage;
-	Stage.bLegsMoved = bRunning && Executor->HasLevelInBegun();
-	Stage.bCrossing = bRunning && (Executor->HasCrossingBegun() || Executor->GetPhase() == RammsCurb::EExecPhase::Settle);
-	Stage.bLevelled = Level && Level->bLevelled;
-	Stage.bAtRest = DriveSpeed <= 0.0f && Telemetry && Telemetry->Motion.IsFull() && FMath::Abs(Telemetry->Motion.GetSpeed()) < RammsCurb::StopSpeedCmS;
-	Stage.bRearCanLand = bRunning && Executor->CanFinishInPlace();
-	Stage.bFinishingInPlace = bRunning && Executor->IsFinishingInPlace();
-	const RammsCurb::FStickDecision Decision = RammsCurb::DecideStick(Stick, Gate, Stage);
-	switch (Decision.Action)
+	const bool				bRunning = !bAwaitingPlan && Executor && Executor->is_running();
+	rammp::curb::StickStage Stage;
+	Stage.legs_moved = bRunning && Executor->has_level_in_begun();
+	Stage.crossing = bRunning && (Executor->has_crossing_begun() || Executor->get_phase() == rammp::curb::ExecPhase::SETTLE);
+	Stage.levelled = Level && Level->levelled;
+	Stage.at_rest = DriveSpeed <= 0.0f && Telemetry && Telemetry->motion.is_full() && FMath::Abs(Telemetry->motion.get_speed()) < rammp::curb::kStopSpeedCmS;
+	Stage.rear_can_land = bRunning && Executor->can_finish_in_place();
+	Stage.finishing_in_place = bRunning && Executor->is_finishing_in_place();
+	const rammp::curb::StickDecision Decision = rammp::curb::decide_stick(RammsCurb::ToLib(Stick), Gate, Stage);
+	switch (Decision.action)
 	{
-		case RammsCurb::EStickAction::Go:
-			OutScale = Decision.Scale;
+		case rammp::curb::StickAction::GO:
+			OutScale = Decision.scale;
 			StickWhy.Reset();
 			return true;
-		case RammsCurb::EStickAction::Cancel:
-			CancelByRider(Decision.Why);
+		case rammp::curb::StickAction::CANCEL:
+			CancelByRider(RammsCurb::FromLib(Decision.why));
 			return false;
-		case RammsCurb::EStickAction::FinishInPlace:
+		case rammp::curb::StickAction::FINISH_IN_PLACE:
 			// Out of forward (for Stick.FinishInPlaceConfirmSeconds) once nothing
 			// left needs the robot to travel: braked to rest, the rest of the
 			// crossing made where it stands, and handed back at Done as any finish
 			// is -- the drive mode then takes the stick as it is held (never pulled
-			// back: HandBackWaits). Not a pause: the robot is not waiting on the
+			// back: hand_back_waits). Not a pause: the robot is not waiting on the
 			// rider, so this time counts towards the crossing's timeout. (Asked of
 			// the executor once: from then on it is finishing in place.)
 			if (bRunning
-				&& (Executor->IsFinishingInPlace()
-					|| Executor->FinishInPlace(FString::Printf(TEXT("the rider's stick %s"), RammsCurb::StickIntentName(Gate.GetIntent())))))
+				&& (Executor->is_finishing_in_place()
+					|| Executor->finish_in_place(RammsCurb::ToLib(FString::Printf(TEXT("the rider's stick %s"), *RammsCurb::FromLib(rammp::curb::stick_intent_name(Gate.get_intent())))))))
 			{
 				OutScale = 0.0;
-				if (StickWhy != Decision.Why)
+				if (StickWhy != RammsCurb::FromLib(Decision.why))
 				{
-					StickWhy = Decision.Why;
+					StickWhy = RammsCurb::FromLib(Decision.why);
 				}
 				return true;
 			}
@@ -4509,7 +4540,7 @@ bool URammsCurbNegotiationController::StepStick(float DeltaTime, double& OutScal
 	}
 	bOutPaused = true;
 	StickPausedSeconds += DeltaTime;
-	StickWhy = Decision.Why;
+	StickWhy = RammsCurb::FromLib(Decision.why);
 	return true;
 }
 
@@ -4724,7 +4755,7 @@ void URammsCurbNegotiationController::StepAssistSlowDown()
 	}
 	const float Speed = FMath::Max(0.0f, AssistSlowSpeedCmS);
 	// (A speed loop asked for less answers later than the drive command a crossing gives: twice the lag a crossing allows.)
-	const float Cap = RammsCurb::AssistEntryCapCmS(EdgeCm, Assist.TriggerDistanceCm, Assist.EntrySpeedCmS, Speed, Decel, 2.0f * RammsCurb::DriveLagSeconds);
+	const float Cap = RammsCurb::AssistEntryCapCmS(EdgeCm, Assist.TriggerDistanceCm, Assist.EntrySpeedCmS, Speed, Decel, 2.0f * rammp::curb::kDriveLagSeconds);
 	if (Asked <= 0.0f || Cap >= Asked)
 	{
 		Mode->SetDriveSpeedScale(CurbAssistSlowRequester(), 1.0f, 0.0f); // nothing to slow (kept watching until the next look)
@@ -4763,7 +4794,7 @@ void URammsCurbNegotiationController::EnterStep(int32 Index)
 	// makes; the steps after it at a standstill are the same stop.
 	if (Telemetry && S.SpeedFraction <= 0.0f && (Index == 0 || Steps[Index - 1].SpeedFraction > 0.0f))
 	{
-		Telemetry->Stats.AddPlannedStop();
+		Telemetry->stats.add_planned_stop();
 	}
 }
 
@@ -4813,9 +4844,9 @@ void URammsCurbNegotiationController::Finish(ERammsCurbPhase EndPhase, const FSt
 	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *Line);
 	// What each wheel feed learnt about the link its wheel hangs from: how
 	// much of a leg's motion turns up as the wheel's turn.
-	for (int32 i = 0; Drive && i < Legs.Num() && i < Drive->Feeds.Num(); ++i)
+	for (int32 i = 0; Drive && i < Legs.Num() && i < Drive->feeds.size(); ++i)
 	{
-		const FVector2D Gains = Drive->Feeds[i].GetFit().GetGains();
+		const FVector2D Gains = RammsCurb::FromLib(Drive->feeds[i].get_fit().get_gains());
 		if (!Gains.IsNearlyZero(1e-3))
 		{
 			const FString Fit = FString::Printf(TEXT("        %s: the link its wheel hangs from turned %+.3f rad per cm the leg "
@@ -4826,7 +4857,7 @@ void URammsCurbNegotiationController::Finish(ERammsCurbPhase EndPhase, const FSt
 		}
 		// ...and, for a leg with two links it could hang from, which it is.
 		float		Sense = 1.0f;
-		const int32 Link = LegState.IsValidIndex(i) && LegState[i].FiveBar ? Drive->Feeds[i].GetCarrierLink(Sense) : INDEX_NONE;
+		const int32 Link = LegState.IsValidIndex(i) && LegState[i].FiveBar ? Drive->feeds[i].get_carrier_link(Sense) : INDEX_NONE;
 		if (Link != INDEX_NONE)
 		{
 			const FString Told = FString::Printf(TEXT("        %s: its wheel hangs from arm %s's distal link (the link's turn %s the carrier's)"),
@@ -4837,36 +4868,36 @@ void URammsCurbNegotiationController::Finish(ERammsCurbPhase EndPhase, const FSt
 	}
 	// And what the level base learnt: the attitude loop's trim, and how far
 	// the planted wheels found each surface off the plane detected.
-	if (Level && Level->bLevelled)
+	if (Level && Level->levelled)
 	{
-		const FVector2D Trim = Level->Attitude.GetIntegral();
-		const FVector2D Bias = Level->GetBias();
+		const FVector2D Trim = RammsCurb::FromLib(Level->attitude.get_integral());
+		const FVector2D Bias = RammsCurb::FromLib(Level->get_bias());
 		const FString	LevelLine = FString::Printf(TEXT("        level: attitude trim %+.2f deg pitch, %+.2f deg roll; surfaces off "
 														   "their planes by %+.2f cm (near), %+.2f cm (far)"),
 			  Trim.X, Trim.Y, Bias.X, Bias.Y);
 		StepLog.Add(LevelLine);
 		UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *LevelLine);
 	}
-	if (bPerWheelCrossing && Executor && Executor->IsRunning())
+	if (bPerWheelCrossing && Executor && Executor->is_running())
 	{
 		// What the per-wheel executor counted.
-		const RammsCurb::FExecCounts& C = Executor->GetCounts();
-		const FString				  Counted = FString::Printf(TEXT("        per wheel: %d lifts on the plan's position, %d ahead of it on time, %d once blocked, "
-																					 "%d aborted; %d holds, %d planned stops; a hard braking cap bound on %d ticks; a "
-																					 "forbidden set off the ground on %d ticks, a loaded wheel in its window on %d"),
-							C.LiftsOnPosition, C.LiftsOnTime, C.LiftsBlocked, C.LiftsAborted, C.Holds, C.PlannedStops, C.BrakingTicks, C.ForbiddenTicks,
-							C.WindowTicks);
+		const rammp::curb::ExecCounts& C = Executor->get_counts();
+		const FString				   Counted = FString::Printf(TEXT("        per wheel: %d lifts on the plan's position, %d ahead of it on time, %d once blocked, "
+																					   "%d aborted; %d holds, %d planned stops; a hard braking cap bound on %d ticks; a "
+																					   "forbidden set off the ground on %d ticks, a loaded wheel in its window on %d"),
+							 C.lifts_on_position, C.lifts_on_time, C.lifts_blocked, C.lifts_aborted, C.holds, C.planned_stops, C.braking_ticks, C.forbidden_ticks,
+							 C.window_ticks);
 		StepLog.Add(Counted);
 		UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *Counted);
 		// What the runtime checks saw.
 		const FString Checked = FString::Printf(TEXT("        checks: the terrain traced at most %+.2f cm off %s; the base at most %.2f deg off its "
 													 "planned attitude; %d actions late, %d holds on the measured margin, %d ticks slowed for the "
 													 "attitude, %d re-plans asked"),
-			C.TerrainOffCm,
-			C.TerrainOffPlane == INDEX_NONE
+			C.terrain_off_cm,
+			C.terrain_off_plane == INDEX_NONE
 				? TEXT("its planes")
-				: *FString::Printf(TEXT("the %s plane, %.0f cm ahead of its wheel"), C.TerrainOffPlane == 1 ? TEXT("far") : TEXT("near"), C.TerrainOffAheadCm),
-			C.AttitudeOffDeg, C.LateActions, C.MarginHolds, C.AttitudeSlowTicks, C.ReplanAsks);
+				: *FString::Printf(TEXT("the %s plane, %.0f cm ahead of its wheel"), C.terrain_off_plane == 1 ? TEXT("far") : TEXT("near"), C.terrain_off_ahead_cm),
+			C.attitude_off_deg, C.late_actions, C.margin_holds, C.attitude_slow_ticks, C.replan_asks);
 		StepLog.Add(Checked);
 		UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *Checked);
 		// What the motors put out, and the load caps.
@@ -4886,10 +4917,10 @@ void URammsCurbNegotiationController::Finish(ERammsCurbPhase EndPhase, const FSt
 	// braked never over the hard braking caps).
 	// (The per-axle gait, whose braking caps are its steps', brakes at once.)
 	const bool bGentle = EndPhase != ERammsCurbPhase::Done && bRampDown && bDriveModeActive && bPerWheelCrossing;
-	const bool bHalting = bGentle && bPerWheelCrossing && Executor && Executor->IsRunning();
+	const bool bHalting = bGentle && bPerWheelCrossing && Executor && Executor->is_running();
 	if (bHalting)
 	{
-		Executor->Halt(Why);
+		Executor->halt(RammsCurb::ToLib(Why));
 	}
 	else
 	{
@@ -4909,7 +4940,7 @@ void URammsCurbNegotiationController::Finish(ERammsCurbPhase EndPhase, const FSt
 	}
 	if (Telemetry)
 	{
-		Telemetry->Stats.End(Elapsed, MeasuredPitchDeg, MeasuredRollDeg);
+		Telemetry->stats.end(Elapsed, MeasuredPitchDeg, MeasuredRollDeg);
 	}
 
 	const bool bHandBack = EndPhase == ERammsCurbPhase::Done || bHandBackOnFinish;
@@ -4948,7 +4979,7 @@ void URammsCurbNegotiationController::Finish(ERammsCurbPhase EndPhase, const FSt
 			// only what this mode reads back, now 0), and not driven by the stick
 			// again until it has been back to centre (RequireCentre: the bindings
 			// held off centre wait). Its sideways part is, and drives on.
-			const bool bRecentre = EndPhase == ERammsCurbPhase::Done && bPerWheelCrossing && Stick.bRequired && RammsCurb::HandBackNeedsCentre(StickInput.X);
+			const bool bRecentre = EndPhase == ERammsCurbPhase::Done && bPerWheelCrossing && Stick.bRequired && rammp::curb::hand_back_needs_centre(StickInput.X, RammsControlInput::CentreBand);
 			if (bRecentre)
 			{
 				StickInput.X = 0.0;
@@ -5045,9 +5076,9 @@ void URammsCurbNegotiationController::StepStopping(float DeltaTime)
 		EndStopping(FString::Printf(TEXT("cannot measure the robot (%s)"), *Unmeasured));
 		return;
 	}
-	if (RammsCurb::OverMaxTilt(MeasuredPitchDeg, MeasuredRollDeg, Tuning.MaxTiltDeg))
+	if (rammp::curb::over_max_tilt(MeasuredPitchDeg, MeasuredRollDeg, Tuning.MaxTiltDeg))
 	{
-		EndStopping(FString::Printf(TEXT("inclined %.1f deg, over MaxTiltDeg %.1f"), RammsCurb::InclinationDeg(MeasuredPitchDeg, MeasuredRollDeg),
+		EndStopping(FString::Printf(TEXT("inclined %.1f deg, over MaxTiltDeg %.1f"), rammp::curb::inclination_deg(MeasuredPitchDeg, MeasuredRollDeg),
 			Tuning.MaxTiltDeg));
 		return;
 	}
@@ -5064,31 +5095,31 @@ void URammsCurbNegotiationController::StepStopping(float DeltaTime)
 	// tick of the crossing, it would go on driving the wheels by what the legs
 	// were doing then -- a robot rolling away with its speed at 0.
 	TrackLegRates(DeltaTime);
-	const float Moving = Telemetry && Telemetry->Motion.IsFull() ? Telemetry->Motion.GetSpeed() : 0.0f;
+	const float Moving = Telemetry && Telemetry->motion.is_full() ? Telemetry->motion.get_speed() : 0.0f;
 	bool		bAtRest = false;
-	if (bPerWheelCrossing && Executor && Executor->IsRunning() && Executor->IsHalted())
+	if (bPerWheelCrossing && Executor && Executor->is_running() && Executor->is_halted())
 	{
 		// The halted executor: the speed braked to rest, never over the hard
 		// braking caps; every leg to its target.
-		RammsCurb::FExecMeasure M;
+		rammp::curb::ExecMeasure M;
 		ReadLegEfforts(DeltaTime);
 		GatherExecMeasure(DeltaTime, M);
-		M.Probes.Reset(); // nothing left to check
-		RammsCurb::FExecCommand Cmd;
-		Executor->Tick(M, *Level, Cmd);
-		CommandPerWheelLegs(Cmd.LegZ, Cmd.LegX);
+		M.probes.clear(); // nothing left to check
+		rammp::curb::ExecCommand Cmd;
+		Executor->tick(M, *Level, Cmd);
+		CommandPerWheelLegs(RammsCurb::FromLib(Cmd.leg_z), RammsCurb::FromLib(Cmd.leg_x));
 		ApplyLoadCaps(Cmd);
-		CommandSeat(Cmd.SeatX, DeltaTime);
-		DriveSpeed = static_cast<float>(Cmd.DriveSpeed);
-		TArray<FString> Lines;
-		Executor->TakeLog(Lines);
-		for (const FString& Line : Lines)
+		CommandSeat(Cmd.seat_x, DeltaTime);
+		DriveSpeed = static_cast<float>(Cmd.drive_speed);
+		std::vector<std::string> Lines;
+		Executor->take_log(Lines);
+		for (const std::string& Line : Lines)
 		{
-			const FString Stamped = FString::Printf(TEXT("t=%5.2fs %s"), Elapsed + StopElapsed, *Line);
+			const FString Stamped = FString::Printf(TEXT("t=%5.2fs %s"), Elapsed + StopElapsed, *RammsCurb::FromLib(Line));
 			StepLog.Add(Stamped);
 			UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *Stamped);
 		}
-		bAtRest = Executor->IsStopped();
+		bAtRest = Executor->is_stopped();
 	}
 	else
 	{
@@ -5100,20 +5131,20 @@ void URammsCurbNegotiationController::StepStopping(float DeltaTime)
 		{
 			DriveSpeed = FMath::Max(0.0f, FMath::Min(DriveSpeed, AwaitingBrakingCap()));
 		}
-		bAtRest = DriveSpeed <= 0.0f && (!Telemetry || !Telemetry->Motion.IsFull() || FMath::Abs(Moving) < RammsCurb::StopSpeedCmS);
+		bAtRest = DriveSpeed <= 0.0f && (!Telemetry || !Telemetry->motion.is_full() || FMath::Abs(Moving) < rammp::curb::kStopSpeedCmS);
 	}
 	// Braked to rest through the wheels the crossing drives only while they
 	// hold the robot: one running away from the command as it falls, or
 	// rolling back, is not held by them (nothing on the ground drives it, or
 	// the wheels not driven roll free on a slope) -- every wheel is braked at
 	// once.
-	if (Telemetry && Telemetry->Motion.IsFull())
+	if (Telemetry && Telemetry->motion.is_full())
 	{
-		const RammsCurb::ERunaway Runaway = RammsCurb::RunawayStep(RunawayCommand, RunawaySeconds, DriveSpeed, Moving, true, true, DeltaTime);
-		if (Runaway != RammsCurb::ERunaway::None)
+		const rammp::curb::Runaway Runaway = rammp::curb::runaway_step(RunawayCommand, RunawaySeconds, DriveSpeed, Moving, true, true, DeltaTime);
+		if (Runaway != rammp::curb::Runaway::NONE)
 		{
 			EndStopping(FString::Printf(TEXT("%s at %.1f cm/s for %.1f s while braking to rest (commanded %.1f cm/s): every wheel braked at once"),
-				Runaway == RammsCurb::ERunaway::Back ? TEXT("rolling back") : TEXT("running away"), Moving, RunawaySeconds, DriveSpeed));
+				Runaway == rammp::curb::Runaway::BACK ? TEXT("rolling back") : TEXT("running away"), Moving, RunawaySeconds, DriveSpeed));
 			return;
 		}
 	}
@@ -5125,7 +5156,7 @@ void URammsCurbNegotiationController::StepStopping(float DeltaTime)
 	}
 	else if (StopElapsed > StopTimeoutSeconds)
 	{
-		const bool bLegsLate = FMath::Abs(Moving) < RammsCurb::StopSpeedCmS && Executor && Executor->IsHalted() && !Executor->AreLegsHome();
+		const bool bLegsLate = FMath::Abs(Moving) < rammp::curb::kStopSpeedCmS && Executor && Executor->is_halted() && !Executor->are_legs_home();
 		// The chassis measured at rest with a leg short of where the halt sent it is at rest: a retry plans from the
 		// legs as measured. Not at rest after the time allowed is not.
 		EndStopping(bLegsLate ? FString::Printf(TEXT("at rest, but a leg not on its target after %.0f s: the wheels braked"), StopTimeoutSeconds)
@@ -5314,7 +5345,7 @@ bool URammsCurbNegotiationController::BrakingLimit(int32 LegIndex, float& OutDis
 	const float		StepHeight = ActiveProfile.StepHeightCm;
 	const float		R = Legs[LegIndex].WheelRadiusCm;
 	const FVector2D P(State.WheelWorld.X, State.WheelWorld.Y);
-	const FVector2D Bias = Level ? Level->GetBias() : FVector2D::ZeroVector;
+	const FVector2D Bias = Level ? RammsCurb::FromLib(Level->get_bias()) : FVector2D::ZeroVector;
 	// Each against the surfaces under the wheel itself: its bottom over the
 	// curb top, or nearer the higher surface than the lower one.
 	const double Bottom = State.WheelWorld.Z - R;
@@ -5381,12 +5412,12 @@ float URammsCurbNegotiationController::StepSeconds(int32 Index, bool bPlanned) c
 		const float Ramp = FMath::Max(BaseSeconds, Dz / Tuning.LegSpeed);
 		const float Rate = Ramp > KINDA_SMALL_NUMBER ? Dz / Ramp : Tuning.LegSpeed;
 		Seconds = FMath::Max(Seconds,
-			RammsCurb::LegMoveSeconds(Dz, Rate, bLive ? State.MeasuredZ - State.CmdZ : 0.0f, Tau, Tol));
+			rammp::curb::leg_move_seconds(Dz, Rate, bLive ? State.MeasuredZ - State.CmdZ : 0.0f, Tau, Tol));
 		if (State.FiveBar)
 		{
 			const float ToX = S.LegX.IsValidIndex(i) ? S.LegX[i] : State.InitialX;
 			const float FromX = bLive ? State.CmdX : (Before && Before->LegX.IsValidIndex(i) ? Before->LegX[i] : State.InitialX);
-			Seconds = FMath::Max(Seconds, RammsCurb::LegMoveSeconds(ToX - FromX, Tuning.CenterShiftSpeed, bLive ? State.MeasuredX - State.CmdX : 0.0f, Tau, Tol));
+			Seconds = FMath::Max(Seconds, rammp::curb::leg_move_seconds(ToX - FromX, Tuning.CenterShiftSpeed, bLive ? State.MeasuredX - State.CmdX : 0.0f, Tau, Tol));
 		}
 	}
 	return Seconds;
@@ -5411,12 +5442,12 @@ float URammsCurbNegotiationController::LiftClearSeconds(int32 Index) const
 		{
 			// From where the wheel is measured over the terrain.
 			const float Need = static_cast<float>(ClearBottomZ(i) - (State.WheelWorld.Z - Legs[i].WheelRadiusCm));
-			Seconds = FMath::Max(Seconds, RammsCurb::LegReachSeconds(State.MeasuredZ, State.CmdZ, Tuning.LegSpeed, State.MeasuredZ + Need, EffectiveServoLagSeconds()));
+			Seconds = FMath::Max(Seconds, rammp::curb::leg_reach_seconds(State.MeasuredZ, State.CmdZ, Tuning.LegSpeed, State.MeasuredZ + Need, EffectiveServoLagSeconds()));
 			continue;
 		}
 		const float ClearZ = PlannedGoalHeight(Index, i) - 0.5f * Tuning.SwingClearance;
 		const float FromZ = Index > 0 ? PlannedGoalHeight(Index - 1, i) : State.InitialZ;
-		Seconds = FMath::Max(Seconds, RammsCurb::LegReachSeconds(FromZ, FromZ, Tuning.LegSpeed, ClearZ, EffectiveServoLagSeconds()));
+		Seconds = FMath::Max(Seconds, rammp::curb::leg_reach_seconds(FromZ, FromZ, Tuning.LegSpeed, ClearZ, EffectiveServoLagSeconds()));
 	}
 	return Seconds;
 }
@@ -5489,34 +5520,34 @@ float URammsCurbNegotiationController::DeadlineCap() const
 
 	// The work in front of the lift: the steps before it, each waiting on its
 	// legs or on distance, then the lift itself up to clear.
-	RammsCurb::FDeadlineChain Chain;
+	rammp::curb::DeadlineChain Chain;
 	for (int32 k = StepIndex; k <= Lift; ++k)
 	{
 		const FStep& S = Steps[k];
 		if (k == Lift)
 		{
-			Chain.AddTime(LiftClearSeconds(k));
+			Chain.add_time(LiftClearSeconds(k));
 		}
 		else if (S.Phase == ERammsCurbPhase::Approach)
 		{
-			Chain.AddGate(S.ApproachTo - AxleProgress(ERammsCurbAxle::Front));
+			Chain.add_gate(S.ApproachTo - AxleProgress(ERammsCurbAxle::Front));
 		}
 		else if (S.Phase == ERammsCurbPhase::Advance)
 		{
-			Chain.AddGate(S.AdvanceTo - AxleProgress(S.Axle));
+			Chain.add_gate(S.AdvanceTo - AxleProgress(S.Axle));
 		}
 		else
 		{
-			Chain.AddTime(StepSeconds(k));
+			Chain.add_time(StepSeconds(k));
 			// The level-in's Prepare also ends no sooner than the front
 			// wheels reach where it used to begin.
 			if (S.GateTo > -TNumericLimits<float>::Max())
 			{
-				Chain.AddGate(S.GateTo - AxleProgress(S.Axle));
+				Chain.add_gate(S.GateTo - AxleProgress(S.Axle));
 			}
 		}
 	}
-	return Chain.Speed(Room, Tuning.Deceleration);
+	return Chain.speed(Room, Tuning.Deceleration);
 }
 
 float URammsCurbNegotiationController::ComputeDriveSpeed(float DeltaTime) const
@@ -5525,7 +5556,7 @@ float URammsCurbNegotiationController::ComputeDriveSpeed(float DeltaTime) const
 	// keep up, ramped at Acceleration / Deceleration: every term moves
 	// continuously, and none of them asks for a standstill. The braking caps
 	// of the hard stops ahead are limits on top, and the only terms that reach
-	// zero (RammsCurb::NextDriveSpeed).
+	// zero (rammp::curb::next_drive_speed).
 	TArray<float, TInlineAllocator<8>> Braking;
 	for (int32 i = 0; i < Legs.Num(); ++i)
 	{
@@ -5544,32 +5575,32 @@ float URammsCurbNegotiationController::ComputeDriveSpeed(float DeltaTime) const
 	// to 0 over the last few cm with the chassis still rolling.
 	if (bFarDepthPending)
 	{
-		Braking.Add(RammsCurb::LagBrakingDistance(FarDepthStopDistance(), MeasuredWheelSpeed(), RammsCurb::DriveLagSeconds));
+		Braking.Add(rammp::curb::lag_braking_distance(FarDepthStopDistance(), MeasuredWheelSpeed(), rammp::curb::kDriveLagSeconds));
 	}
 	// A level-in that is late slows the robot rather than faulting it: it
 	// goes no nearer the edge than the line the base must be level by.
 	const float Deadline = FMath::Min(DeadlineCap(), LateLevelCap());
-	return RammsCurb::NextDriveSpeed(Tuning, DriveSpeed, Steps[StepIndex].SpeedFraction, Deadline, Braking, DeltaTime);
+	return rammp::curb::next_drive_speed(RammsCurb::ToLib(Tuning), DriveSpeed, Steps[StepIndex].SpeedFraction, Deadline, RammsCurb::ToLib(Braking), DeltaTime);
 }
 
 float URammsCurbNegotiationController::MeasuredWheelSpeed() const
 {
 	const URammsRobotBaseComponent*						Base = EnsureBase();
-	TArray<RammsCurb::FEntryWheel, TInlineAllocator<8>> Wheels;
+	TArray<rammp::curb::EntryWheel, TInlineAllocator<8>> Wheels;
 	for (int32 i = 0; Base && i < Legs.Num(); ++i)
 	{
 		const FRammsCurbLeg&	Leg = Legs[i];
 		const FLegState&		State = LegState[i];
-		RammsCurb::FEntryWheel& Wheel = Wheels.AddDefaulted_GetRef();
-		Wheel.bMain = Leg.Drive == ERammsCurbWheelDrive::Main;
-		Wheel.bOnGround = State.bHasWorld && State.WheelBottom <= ContactToleranceCm;
-		Wheel.JointRate = Base->GetMotorVelocity(Leg.Wheel.MotorId) * (Leg.Wheel.bInvert ? -1.0f : 1.0f);
-		Wheel.RadiusCm = Leg.WheelRadiusCm;
-		Wheel.RollForward = FMath::Cos(FMath::DegreesToRadians(Leg.Wheel.RollDirectionDeg));
+		rammp::curb::EntryWheel& Wheel = Wheels.AddDefaulted_GetRef();
+		Wheel.main = Leg.Drive == ERammsCurbWheelDrive::Main;
+		Wheel.on_ground = State.bHasWorld && State.WheelBottom <= ContactToleranceCm;
+		Wheel.joint_rate = Base->GetMotorVelocity(Leg.Wheel.MotorId) * (Leg.Wheel.bInvert ? -1.0f : 1.0f);
+		Wheel.radius_cm = Leg.WheelRadiusCm;
+		Wheel.roll_forward = FMath::Cos(FMath::DegreesToRadians(Leg.Wheel.RollDirectionDeg));
 	}
 	// With no main wheel on the ground: the chassis' own measured speed.
-	return RammsCurb::EntrySpeed(Wheels, Telemetry && Telemetry->Motion.IsFull(),
-		Telemetry ? Telemetry->Motion.GetSpeed() : 0.0f);
+	return rammp::curb::entry_speed(RammsCurb::ToLib(Wheels), Telemetry && Telemetry->motion.is_full(),
+		Telemetry ? Telemetry->motion.get_speed() : 0.0f);
 }
 
 namespace
@@ -5595,14 +5626,14 @@ namespace
 		return bSigns ? Spec : nullptr;
 	}
 
-	// The directions of a 5-bar's two distal links (RammsCurb::FiveBarLinksAt)
+	// The directions of a 5-bar's two distal links (rammp::curb::five_bar_links_at)
 	// with its endpoint at At (the robot's x-z, cm). False where its kinematics
 	// do not solve there.
 	bool FiveBarLinkAngles(const URamms5BarLinkageController* FiveBar, const FVector2D& At, FVector2D& OutAngles)
 	{
 		OutAngles = FVector2D::ZeroVector;
 		const FRamms5BarLinkageSpec* Spec = FiveBarSpecOf(FiveBar);
-		return Spec && RammsCurb::FiveBarLinksAt(*Spec, At, OutAngles);
+		return Spec && rammp::curb::five_bar_links_at(RammsCurb::GeometryToLib(*Spec), RammsCurb::ToLib(At), RammsCurb::LibOut(OutAngles));
 	}
 
 	// Where a 5-bar's hips will have its endpoint a tick on, by the hips' own
@@ -5610,14 +5641,14 @@ namespace
 	// base steps the motor's own every physics step: its setpoint runs a
 	// command interval behind its commands along the line through them, within
 	// the motor's speed and acceleration), given the commands just sent at the
-	// simulation's time (RammsCurb::FWheelFeed::FollowMotors). The motion is
+	// simulation's time (rammp::curb::WheelFeed::follow_motors). The motion is
 	// between where the copies' setpoints stand and where they will a tick on:
 	// the commands' doing alone, nothing measured in it. OutLegRate: the
 	// endpoint's rates over the tick (cm/s, the robot's x-z); OutLinkRate: its
 	// two distal links' turn rates (rad/s). False without the commands, the
 	// motors' specs, a simulation clock or a pose.
-	bool FiveBarProfiledMotion(const URammsRobotBaseComponent& Base, const URamms5BarLinkageController* FiveBar, RammsCurb::FWheelFeed& Feed,
-		float Dt, const RammsMotion::FCommandInterval& Cadence, FVector2D& OutLegRate, FVector2D& OutLinkRate)
+	bool FiveBarProfiledMotion(const URammsRobotBaseComponent& Base, const URamms5BarLinkageController* FiveBar, rammp::curb::WheelFeed& Feed,
+		float Dt, const rammp::motion::CommandInterval& Cadence, FVector2D& OutLegRate, FVector2D& OutLinkRate)
 	{
 		OutLegRate = OutLinkRate = FVector2D::ZeroVector;
 		const FRamms5BarLinkageSpec* Spec = FiveBarSpecOf(FiveBar);
@@ -5633,18 +5664,20 @@ namespace
 		if (!Spec || Dt <= 0.0f || Now < 0.0 || !Base.GetMotorCommand(Spec->ProximalMotorA, CmdA) || !Base.GetMotorCommand(Spec->ProximalMotorB, CmdB)
 			|| !Base.GetMotorSpec(Spec->ProximalMotorA, MotorA) || !Base.GetMotorSpec(Spec->ProximalMotorB, MotorB) || !Profiled(MotorA) || !Profiled(MotorB))
 		{
-			Feed.ForgetMotors();
+			Feed.forget_motors();
 			return false;
 		}
 		const FVector2D Measured(Base.GetMotorValue(Spec->ProximalMotorA), Base.GetMotorValue(Spec->ProximalMotorB));
-		FVector2D		Hips, Next;
-		if (!Feed.FollowMotors(Now, Dt, FVector2D(CmdA, CmdB), Measured, FVector2D(MotorA.MaxVelocity, MotorB.MaxVelocity),
-				FVector2D(MotorA.MaxAcceleration, MotorB.MaxAcceleration), Hips, Next, &Cadence))
+		FVector2D		Hips = FVector2D::ZeroVector, Next = FVector2D::ZeroVector;
+		if (!Feed.follow_motors(Now, Dt, rammp::Vec2d(CmdA, CmdB), RammsCurb::ToLib(Measured), rammp::Vec2d(MotorA.MaxVelocity, MotorB.MaxVelocity),
+				rammp::Vec2d(MotorA.MaxAcceleration, MotorB.MaxAcceleration), RammsCurb::LibOut(Hips), RammsCurb::LibOut(Next), &Cadence))
 		{
 			return false;
 		}
-		FVector2D End0, End1, Links0, Links1;
-		if (!RammsCurb::FiveBarPose(*Spec, Hips, End0, Links0) || !RammsCurb::FiveBarPose(*Spec, Next, End1, Links1))
+		FVector2D						  End0 = FVector2D::ZeroVector, End1 = FVector2D::ZeroVector, Links0 = FVector2D::ZeroVector, Links1 = FVector2D::ZeroVector;
+		const rammp::linkage::FiveBarSpec Linkage = RammsCurb::GeometryToLib(*Spec);
+		if (!rammp::curb::five_bar_pose(Linkage, RammsCurb::ToLib(Hips), RammsCurb::LibOut(End0), RammsCurb::LibOut(Links0))
+			|| !rammp::curb::five_bar_pose(Linkage, RammsCurb::ToLib(Next), RammsCurb::LibOut(End1), RammsCurb::LibOut(Links1)))
 		{
 			return false;
 		}
@@ -5660,24 +5693,24 @@ void URammsCurbNegotiationController::TrackLegRates(float DeltaTime)
 	// is Up x d: the chassis' right for d forward. Its world turn about that
 	// axis, less its joint's, is the turn of the link it hangs from -- the
 	// joint's as the backend's speed loop sees it: from its angle where the
-	// backend reports one, else from its rate (RammsCurb::CarrierRate).
+	// backend reports one, else from its rate (rammp::curb::carrier_rate).
 	if (!Drive)
 	{
 		return;
 	}
-	Drive->Feeds.SetNum(Legs.Num());
+	Drive->feeds.resize(Legs.Num());
 	const FVector Forward = ChassisForward;
 	const FVector Right = FVector::CrossProduct(FVector::UpVector, Forward);
 	// The chassis' own rotation, for its turn over the tick about each wheel's
 	// axis: a carrier's measured turn is its link's in the world, and the
 	// links are told apart by their turn against the chassis.
 	const FQuat Chassis = FRotationMatrix::MakeFromXZ(ChassisAxisX, ChassisAxisZ).ToQuat();
-	const bool	bChassisTurn = Drive->bHasLastChassis && DeltaTime > 0.0f && DeltaTime <= MaxWheelTurnSampleSeconds;
+	const bool	bChassisTurn = Drive->has_last_chassis && DeltaTime > 0.0f && DeltaTime <= MaxWheelTurnSampleSeconds;
 	for (int32 i = 0; i < Legs.Num(); ++i)
 	{
 		const FRammsCurbLeg&   Leg = Legs[i];
 		FLegState&			   State = LegState[i];
-		RammsCurb::FWheelFeed& Feed = Drive->Feeds[i];
+		rammp::curb::WheelFeed& Feed = Drive->feeds[i];
 		if (!State.bHasWorld)
 		{
 			continue;
@@ -5687,9 +5720,9 @@ void URammsCurbNegotiationController::TrackLegRates(float DeltaTime)
 		const FVector Axis = (Right * FMath::Cos(Theta) - Forward * FMath::Sin(Theta)).GetSafeNormal();
 		if (State.bHasLastWheel && DeltaTime > 0.0f && DeltaTime <= MaxWheelTurnSampleSeconds)
 		{
-			const double  World = RammsCurb::TurnAbout(State.LastWheelRotation, State.WheelRotation, Axis);
+			const double  World = rammp::curb::turn_about(RammsCurb::ToLib(State.LastWheelRotation), RammsCurb::ToLib(State.WheelRotation), RammsCurb::ToLib(Axis));
 			const float	  Sense = Leg.Wheel.bInvert ? -1.0f : 1.0f;
-			Carrier = RammsCurb::CarrierRate(World, Sense * State.LastWheelAngle, Sense * State.WheelAngle,
+			Carrier = rammp::curb::carrier_rate(World, Sense * State.LastWheelAngle, Sense * State.WheelAngle,
 				Sense * State.LastWheelRate, Sense * State.WheelRate, DeltaTime);
 		}
 		else
@@ -5697,25 +5730,25 @@ void URammsCurbNegotiationController::TrackLegRates(float DeltaTime)
 			// Nothing to measure a rate over, or a gap too long to trust a turn
 			// across: start the leg's rates again from here (the link its wheel
 			// hangs from stays told).
-			Feed.ForgetRates();
+			Feed.forget_rates();
 		}
-		Feed.Measure(DeltaTime, FVector2D(State.MeasuredX, State.MeasuredZ), Carrier, State.LagRate);
+		Feed.measure(DeltaTime, rammp::Vec2d(State.MeasuredX, State.MeasuredZ), Carrier, RammsCurb::ToLib(State.LagRate));
 		// A 5-bar's wheel hangs from one of its two distal links: their
 		// directions where the leg is measured, for the feed to tell which.
 		if (State.FiveBar)
 		{
 			FVector2D  Links;
 			const bool bLinks = FiveBarLinkAngles(State.FiveBar, FVector2D(State.MeasuredX, State.MeasuredZ), Links);
-			const double ChassisRate = bChassisTurn ? RammsCurb::TurnAbout(Drive->LastChassis, Chassis, Axis) / DeltaTime : 0.0;
-			Feed.MeasureLinks(DeltaTime, Links, bLinks, static_cast<float>(ChassisRate));
+			const double ChassisRate = bChassisTurn ? rammp::curb::turn_about(Drive->last_chassis, RammsCurb::ToLib(Chassis), RammsCurb::ToLib(Axis)) / DeltaTime : 0.0;
+			Feed.measure_links(DeltaTime, RammsCurb::ToLib(Links), bLinks, static_cast<float>(ChassisRate));
 		}
 		State.LastWheelRotation = State.WheelRotation;
 		State.LastWheelAngle = State.WheelAngle;
 		State.LastWheelRate = State.WheelRate;
 		State.bHasLastWheel = true;
 	}
-	Drive->LastChassis = Chassis;
-	Drive->bHasLastChassis = true;
+	Drive->last_chassis = RammsCurb::ToLib(Chassis);
+	Drive->has_last_chassis = true;
 }
 
 void URammsCurbNegotiationController::PredictLegRates(float DeltaTime)
@@ -5724,7 +5757,7 @@ void URammsCurbNegotiationController::PredictLegRates(float DeltaTime)
 	{
 		return;
 	}
-	Drive->Feeds.SetNum(Legs.Num());
+	Drive->feeds.resize(Legs.Num());
 	const float Tau = EffectiveServoLagSeconds();
 	// (The hips' followers are copied only where the base runs them: with its profiles stepped once a frame, or on a backend
 	// with no clock of its own, the link feed below stands.)
@@ -5732,23 +5765,23 @@ void URammsCurbNegotiationController::PredictLegRates(float DeltaTime)
 	for (int32 i = 0; i < Legs.Num(); ++i)
 	{
 		const FLegState& State = LegState[i];
-		const float		 NextZ = RammsCurb::LagStep(State.LagZ, State.CmdZ, DeltaTime, Tau);
-		const float		 NextX = State.FiveBar ? RammsCurb::LagStep(State.LagX, State.CmdX, DeltaTime, Tau)
+		const float		 NextZ = rammp::curb::lag_step(State.LagZ, State.CmdZ, DeltaTime, Tau);
+		const float		 NextX = State.FiveBar ? rammp::curb::lag_step(State.LagX, State.CmdX, DeltaTime, Tau)
 											   : (Legs[i].Kind == ERammsCurbLegKind::FourBar ? FourBarX(i, NextZ, State.LagX) : State.LagX);
-		Drive->Feeds[i].Predict((FVector2D(NextX, NextZ) - FVector2D(State.LagX, State.LagZ)) / DeltaTime);
+		Drive->feeds[i].predict(RammsCurb::ToLib((FVector2D(NextX, NextZ) - FVector2D(State.LagX, State.LagZ)) / DeltaTime));
 		// ...and how fast that turns the links its wheel may hang from.
 		if (State.FiveBar)
 		{
 			FVector2D  From = FVector2D::ZeroVector, To = FVector2D::ZeroVector;
 			const bool bLinks = FiveBarLinkAngles(State.FiveBar, FVector2D(State.LagX, State.LagZ), From)
 				&& FiveBarLinkAngles(State.FiveBar, FVector2D(NextX, NextZ), To);
-			Drive->Feeds[i].PredictLinks(
-				FVector2D(FMath::UnwindRadians(To.X - From.X), FMath::UnwindRadians(To.Y - From.Y)) / DeltaTime, bLinks);
+			Drive->feeds[i].predict_links(
+				RammsCurb::ToLib(FVector2D(FMath::UnwindRadians(To.X - From.X), FMath::UnwindRadians(To.Y - From.Y)) / DeltaTime), bLinks);
 			// ...and the leg's own motion over the tick, by its hips' profiles
 			// run on the commands just sent (ramms.Curb.KinematicWheelFeed 2).
-			FVector2D  LegRate, LinkRate;
-			const bool bMotion = ProfileBase && FiveBarProfiledMotion(*ProfileBase, State.FiveBar, Drive->Feeds[i], DeltaTime, CommandCadence, LegRate, LinkRate);
-			Drive->Feeds[i].PredictMotion(LegRate, LinkRate, bMotion);
+			FVector2D  LegRate = FVector2D::ZeroVector, LinkRate = FVector2D::ZeroVector;
+			const bool bMotion = ProfileBase && FiveBarProfiledMotion(*ProfileBase, State.FiveBar, Drive->feeds[i], DeltaTime, RammsCurb::ToLib(CommandCadence), LegRate, LinkRate);
+			Drive->feeds[i].predict_motion(RammsCurb::ToLib(LegRate), RammsCurb::ToLib(LinkRate), bMotion);
 		}
 	}
 }
@@ -5782,9 +5815,9 @@ bool URammsCurbNegotiationController::IsLegPlanted(int32 LegIndex) const
 	{
 		// The per-wheel gait: its wheel's state (Planted or Loading); before its
 		// plan has come, the drive stance's wheels on the ground.
-		if (Executor && Executor->IsRunning())
+		if (Executor && Executor->is_running())
 		{
-			return State.bHasWorld && Executor->IsSupport(LegIndex);
+			return State.bHasWorld && Executor->is_support(LegIndex);
 		}
 		return State.bHasWorld && State.WheelBottom <= ContactToleranceCm;
 	}
@@ -5799,18 +5832,18 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 	ReleaseWheelBrakes();
 	// Drive on the main wheels whenever they are planted, as the differential
 	// mode does, side by side: a side whose main wheel is off the ground hands
-	// its drive to that side's fallback wheels (RammsCurb::DriveRoles).
-	TArray<RammsCurb::FDriveWheel, TInlineAllocator<8>> Roles;
+	// its drive to that side's fallback wheels (rammp::curb::drive_roles).
+	TArray<rammp::curb::DriveWheel, TInlineAllocator<8>> Roles;
 	TArray<bool, TInlineAllocator<8>>					Driven;
 	for (int32 i = 0; i < Legs.Num(); ++i)
 	{
-		RammsCurb::FDriveWheel& W = Roles.AddDefaulted_GetRef();
-		W.Role = Legs[i].Drive;
-		W.bPlusY = IsPlusY(Legs[i]);
-		W.bPlanted = IsLegPlanted(i);
+		rammp::curb::DriveWheel& W = Roles.AddDefaulted_GetRef();
+		W.role = RammsCurb::ToLib(Legs[i].Drive);
+		W.plus_y = IsPlusY(Legs[i]);
+		W.planted = IsLegPlanted(i);
 	}
 	Driven.Init(false, Legs.Num());
-	RammsCurb::DriveRoles(Roles, Driven);
+	rammp::curb::drive_roles(RammsCurb::ToLib(Roles), RammsCurb::ToLib(Driven));
 	// The per-wheel gait drives its fallback wheels as well whenever they carry
 	// (ramms.Curb.DriveAllWheels; or on a slope only): every wheel on the ground
 	// keeps its authority, and none is left to roll free -- on a slope the main
@@ -5821,7 +5854,7 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 	{
 		for (int32 i = 0; i < Legs.Num(); ++i)
 		{
-			Driven[i] = Driven[i] || (Legs[i].Drive == ERammsCurbWheelDrive::Fallback && Roles[i].bPlanted);
+			Driven[i] = Driven[i] || (Legs[i].Drive == ERammsCurbWheelDrive::Fallback && Roles[i].planted);
 		}
 	}
 	// The per-wheel gait spins a lifted wheel that has a motor at its ground
@@ -5830,7 +5863,7 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 	{
 		for (int32 i = 0; i < Legs.Num(); ++i)
 		{
-			Driven[i] = Driven[i] || (Legs[i].Drive != ERammsCurbWheelDrive::Passive && !Roles[i].bPlanted && LegState[i].bHasWorld);
+			Driven[i] = Driven[i] || (Legs[i].Drive != ERammsCurbWheelDrive::Passive && !Roles[i].planted && LegState[i].bHasWorld);
 		}
 	}
 	const bool bCarrierTerm = CVarRammsCurbCarrierSpin.GetValueOnGameThread() != 0;
@@ -5846,10 +5879,10 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 		for (int32 i = 0; i < Legs.Num(); ++i)
 		{
 			const double Dy = FMath::Sin(FMath::DegreesToRadians(Legs[i].Wheel.RollDirectionDeg));
-			bMainCarries = bMainCarries || (Legs[i].Drive == ERammsCurbWheelDrive::Main && Roles[i].bPlanted);
-			if (Driven[i] && Roles[i].bPlanted && FMath::Abs(Dy) > LateralAuthorityShare)
+			bMainCarries = bMainCarries || (Legs[i].Drive == ERammsCurbWheelDrive::Main && Roles[i].planted);
+			if (Driven[i] && Roles[i].planted && FMath::Abs(Dy) > LateralAuthorityShare)
 			{
-				bSide[Roles[i].bPlusY ? 0 : 1] = true;
+				bSide[Roles[i].plus_y ? 0 : 1] = true;
 			}
 		}
 		bLateralDriven = bSide[0] && bSide[1] && !bMainCarries;
@@ -5884,7 +5917,7 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 				W.Gradient = (ActiveTerrain.DistancePastEdge(FVector2D(G.Point.X, G.Point.Y)) < 0.0 ? ActiveTerrain.Near : ActiveTerrain.Far).Gradient;
 				// (A wheel that rolls partly sideways is left to its loop.)
 				const bool bAhead = FMath::Abs(FMath::Sin(FMath::DegreesToRadians(Legs[i].Wheel.RollDirectionDeg))) < 0.2;
-				W.bDriven = Driven[i] && Roles[i].bPlanted && bAhead;
+				W.bDriven = Driven[i] && Roles[i].planted && bAhead;
 				W.bHoldsSideways = Legs[i].Drive == ERammsCurbWheelDrive::Main;
 			}
 			TArray<double> Forces;
@@ -5900,7 +5933,7 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 				int32								 NumHolding = 0;
 				for (int32 i = 0; i < Legs.Num(); ++i)
 				{
-					if (Wheels[i].bHoldsSideways && Roles[i].bPlanted && Support.Wheels[i].bBearing)
+					if (Wheels[i].bHoldsSideways && Roles[i].planted && Support.Wheels[i].bBearing)
 					{
 						HeldAt += Wheels[i].Point;
 						Gradient += Wheels[i].Gradient;
@@ -5953,7 +5986,7 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 			Base->SetMotorCommand(Leg.Wheel.MotorId, 0.0f);
 			continue;
 		}
-		const RammsCurb::FWheelFeed* Feed = Drive && Drive->Feeds.IsValidIndex(i) ? &Drive->Feeds[i] : nullptr;
+		const rammp::curb::WheelFeed* Feed = Drive && rammp::has(Drive->feeds, i) ? &Drive->feeds[i] : nullptr;
 		const double				 Theta = FMath::DegreesToRadians(Leg.Wheel.RollDirectionDeg);
 		const double				 Dx = FMath::Cos(Theta);
 		const double				 Dy = FMath::Sin(Theta);
@@ -5968,20 +6001,20 @@ void URammsCurbNegotiationController::CommandWheels(float Speed, float YawRate, 
 		// physics step, and the command carries nothing for the leg
 		// (ramms.Curb.WheelFollow). Elsewhere the leg's part is in the command:
 		// as measured over the tick gone, brought up to the tick to come
-		// (RammsCurb::WheelLegPart; ramms.Curb.KinematicWheelFeed).
+		// (rammp::curb::wheel_leg_part; ramms.Curb.KinematicWheelFeed).
 		// A carrying wheel takes the speed trim too (what its speed loop needs to
 		// carry the robot's load at the speed asked); a lifted one spun up to
 		// land goes at the ground speed alone.
 		// (The per-wheel gait's wheels only, which it was measured on: the older
 		// per-axle crossings command their wheels as they always did.)
 		const bool					   bFollowed = bFollowLegs && bPerWheelCrossing && Base->CanFollowMotorLeg(Leg.Wheel.MotorId);
-		const RammsCurb::FWheelLegPart LegPart = RammsCurb::WheelLegPart(Feed, FeedMode, bCarrierTerm, bFollowed);
-		const double				   Vx = Speed + (Roles[i].bPlanted ? Trim : 0.0f) + LegPart.LegXRate;
+		const rammp::curb::WheelLegPart LegPart = rammp::curb::wheel_leg_part(Feed, FeedMode, bCarrierTerm, bFollowed);
+		const double					Vx = Speed + (Roles[i].planted ? Trim : 0.0f) + LegPart.leg_x_rate;
 		// A wheel rolling partly sideways (an omni hub turned off the heading)
 		// moves the chassis sideways too: it is asked the sideways speed.
 		const double Ground = Dx * Vx + Dy * Sideways + YawRate * (State.MeasuredX * Dy - Leg.Wheel.Position.Y * Dx);
 		double		 Rate = Ground / FMath::Max(Leg.WheelRadiusCm, 0.1f);
-		Rate -= LegPart.CarrierRate;
+		Rate -= LegPart.carrier_rate;
 		Base->SetMotorVelocityCommand(Leg.Wheel.MotorId, static_cast<float>(Leg.Wheel.bInvert ? -Rate : Rate));
 		++NumDriven;
 		if (bFollowed)
@@ -6016,8 +6049,8 @@ float URammsCurbNegotiationController::PerWheelSteering(float DeltaTime, double 
 	// The speed trim: the chassis' measured speed against its command as it
 	// can follow it (the command through the chassis' lag and the speed
 	// window's).
-	const bool	 bValid = Telemetry && Telemetry->Motion.IsFull();
-	const double Followed = RammsCurb::SpeedFollowStep(TrimFollowA, TrimFollowB, DriveSpeed, DeltaTime);
+	const bool	 bValid = Telemetry && Telemetry->motion.is_full();
+	const double Followed = rammp::curb::speed_follow_step(TrimFollowA, TrimFollowB, DriveSpeed, DeltaTime);
 	// On a grade only: the surface under any of the wheels (the steepest), along
 	// the heading -- the wheels that drive may stand on one surface while the
 	// chassis origin is over the other.
@@ -6033,28 +6066,28 @@ float URammsCurbNegotiationController::PerWheelSteering(float DeltaTime, double 
 			Any = FMath::Max(Any, Grad.Size());
 		}
 	}
-	const double Steep = FMath::Tan(FMath::DegreesToRadians(RammsCurb::SpeedTrimGradeDeg));
+	const double Steep = FMath::Tan(FMath::DegreesToRadians(rammp::curb::kSpeedTrimGradeDeg));
 	const bool	 bOnGrade = Along > Steep;
 	bSlopedDrive = Any > Steep && CVarRammsCurbSlopeFallbackDrive.GetValueOnGameThread() != 0;
 	if (CVarRammsCurbSpeedTrim.GetValueOnGameThread() != 0)
 	{
-		const double Measured = bValid ? Telemetry->Motion.GetSpeed() : 0.0;
+		const double Measured = bValid ? Telemetry->motion.get_speed() : 0.0;
 		// (Development, ramms.Curb.SpeedTrimLevel: on level ground too, where the
 		// chassis also runs short of its command at low speeds; bounded there,
 		// a larger trim from a grade fading down to the bound.)
 		const bool bTrimLevel = CVarRammsCurbSpeedTrimLevel.GetValueOnGameThread() != 0;
-		SpeedTrim = RammsCurb::SpeedTrimStep(SpeedTrim, DriveSpeed, Followed, Measured, bValid, bOnGrade || bTrimLevel, DeltaTime);
-		if (bTrimLevel && !bOnGrade && FMath::Abs(SpeedTrim) > RammsCurb::SpeedTrimLevelMaxCmS)
+		SpeedTrim = rammp::curb::speed_trim_step(SpeedTrim, DriveSpeed, Followed, Measured, bValid, bOnGrade || bTrimLevel, DeltaTime);
+		if (bTrimLevel && !bOnGrade && FMath::Abs(SpeedTrim) > rammp::curb::kSpeedTrimLevelMaxCmS)
 		{
 			SpeedTrim = FMath::Sign(SpeedTrim)
-				* FMath::Max(RammsCurb::SpeedTrimLevelMaxCmS, FMath::Abs(SpeedTrim) * FMath::Exp(-DeltaTime / RammsCurb::SpeedTrimFadeSeconds));
+				* FMath::Max(rammp::curb::kSpeedTrimLevelMaxCmS, FMath::Abs(SpeedTrim) * FMath::Exp(-DeltaTime / rammp::curb::kSpeedTrimFadeSeconds));
 		}
 		// The trim carries a grade's load at the speed asked; it does not take the
 		// chassis past the hard braking cap: running faster than that, the trim
 		// forward goes.
 		if (bValid)
 		{
-			SpeedTrim = RammsCurb::SpeedTrimUnderCap(SpeedTrim, Measured, DriveSpeed, TrimCapCmS);
+			SpeedTrim = rammp::curb::speed_trim_under_cap(SpeedTrim, Measured, DriveSpeed, TrimCapCmS);
 		}
 	}
 	else
@@ -6073,11 +6106,11 @@ float URammsCurbNegotiationController::PerWheelSteering(float DeltaTime, double 
 		Side = -Side;
 	}
 	CrossTrackCm = FVector2D::DotProduct(ChassisOriginXY - CrossTrackOrigin, Side);
-	CrossTrackSteerRad = RammsCurb::CrossTrackSteer(CrossTrackCm, Tuning.CrossTrackGainDegPerCm, Tuning.MaxCrossTrackSteerDeg);
+	CrossTrackSteerRad = rammp::curb::cross_track_steer(CrossTrackCm, Tuning.CrossTrackGainDegPerCm, Tuning.MaxCrossTrackSteerDeg);
 	// And, where the robot has wheels that roll it sideways (bLateralDriven,
 	// as of the last tick's drive roles), a sideways speed back onto the line.
 	LateralCmd = Tuning.CrossTrackGainDegPerCm > 0.0f && CVarRammsCurbSideways.GetValueOnGameThread() != 0
-		? RammsCurb::LateralSpeed(LateralTrim, CrossTrackCm, bLateralDriven, DeltaTime)
+		? rammp::curb::lateral_speed(LateralTrim, CrossTrackCm, bLateralDriven, DeltaTime)
 		: 0.0;
 	MaxAbsSpeedTrim = FMath::Max(MaxAbsSpeedTrim, FMath::Abs(SpeedTrim));
 	MaxAbsCrossTrackCm = FMath::Max(MaxAbsCrossTrackCm, FMath::Abs(CrossTrackCm));
@@ -6240,7 +6273,7 @@ void URammsCurbNegotiationController::StepHandOverHold(float DeltaTime)
 			Vx = SumV / SumW;
 		}
 	}
-	const double				   Moving = Telemetry && Telemetry->Motion.IsFull() ? FMath::Abs(Telemetry->Motion.GetSpeed()) : 0.0;
+	const double				   Moving = Telemetry && Telemetry->motion.is_full() ? FMath::Abs(Telemetry->motion.get_speed()) : 0.0;
 	const URammsDriveModeSelector* Selector = GetOwner() ? GetOwner()->FindComponentByClass<URammsDriveModeSelector>() : nullptr;
 	// A mode that is not asking its wheels a speed while the robot still rolls
 	// (braking it to rest on its own hold) gives the held wheels no motion to
@@ -6248,11 +6281,11 @@ void URammsCurbNegotiationController::StepHandOverHold(float DeltaTime)
 	// speed -- which lags a hard stop -- they braked with it at their limit
 	// and turned the robot further on a cross slope. They roll free until it
 	// is still (braked then).
-	const bool bModeBraking = Commanded == 0 && Moving >= RammsCurb::StopSpeedCmS;
+	const bool bModeBraking = Commanded == 0 && Moving >= rammp::curb::kStopSpeedCmS;
 	// Let go: settled, or the main wheels have the robot (on their commands for
 	// a moment, the stance change done), or after the longest the hold may run.
 	const bool bStanceDone = !Selector || !Selector->IsSwitchingMode();
-	HandOverSettledFor = Moving < RammsCurb::StopSpeedCmS && FMath::Abs(Vx) < RammsCurb::StopSpeedCmS ? HandOverSettledFor + DeltaTime : 0.0;
+	HandOverSettledFor = Moving < rammp::curb::kStopSpeedCmS && FMath::Abs(Vx) < rammp::curb::kStopSpeedCmS ? HandOverSettledFor + DeltaTime : 0.0;
 	HandOverTrackedFor = bStanceDone && Mains > 0 && Commanded == Mains && Tracking == Mains ? HandOverTrackedFor + DeltaTime : 0.0;
 	if (HandOverSettledFor >= HandOverSettleSeconds)
 	{
@@ -6272,7 +6305,7 @@ void URammsCurbNegotiationController::StepHandOverHold(float DeltaTime)
 	// Held: braked while the robot is still and the mode asks no motion, else
 	// rolled at the speed its wheels are asked, or the robot moves (a held
 	// wheel that did not roll would drag the robot).
-	const bool bStill = FMath::Abs(Vx) < RammsCurb::StopSpeedCmS && FMath::Abs(Yaw) < 0.01 && Moving < RammsCurb::StopSpeedCmS;
+	const bool bStill = FMath::Abs(Vx) < rammp::curb::kStopSpeedCmS && FMath::Abs(Yaw) < 0.01 && Moving < rammp::curb::kStopSpeedCmS;
 	for (const int32 i : HandOverWheels)
 	{
 		const FRammsCurbLeg& Leg = Legs[i];
@@ -6365,8 +6398,8 @@ void URammsCurbNegotiationController::StepWheelHold()
 	// braked corners turned off the heading hold it in place and heading. A
 	// brake that lets the robot move hands it back to the speed loops, from
 	// where it is.
-	const bool	 bMeasured = Telemetry && Telemetry->Motion.IsFull();
-	const double Moving = bMeasured ? FMath::Abs(Telemetry->Motion.GetSpeed()) : 0.0;
+	const bool	 bMeasured = Telemetry && Telemetry->motion.is_full();
+	const double Moving = bMeasured ? FMath::Abs(Telemetry->motion.get_speed()) : 0.0;
 	if (BrakedWheels.Num() > 0 && Moving > RammsDrive::BrakeSlipCmS)
 	{
 		ReleaseWheelBrakes();
@@ -6420,9 +6453,9 @@ IRammsDriveMode* URammsCurbNegotiationController::FindDriveMode(FName ModeId) co
 	return nullptr;
 }
 
-bool URammsCurbNegotiationController::BuildFinishStance(RammsCurb::FFinishStance& Out) const
+bool URammsCurbNegotiationController::BuildFinishStance(rammp::curb::FinishStance& Out) const
 {
-	Out = RammsCurb::FFinishStance();
+	Out = rammp::curb::FinishStance();
 	if (CVarRammsCurbFinishInStance.GetValueOnGameThread() == 0)
 	{
 		return false;
@@ -6508,15 +6541,15 @@ bool URammsCurbNegotiationController::BuildFinishStance(RammsCurb::FFinishStance
 	// stand level); a wheel whose bottom sits FinishStanceLiftedCm or more over
 	// theirs is off the ground in it.
 	constexpr double LiftedCm = 1.5;
-	Out.Lift.Init(0, N);
-	Out.LiftZ.Init(0.0, N);
+	Out.lift.assign(N, 0);
+	Out.lift_z.assign(N, 0.0);
 	int32 NumLifted = 0;
 	for (int32 i = 0; i < N; ++i)
 	{
 		if (Known[i] && Bottom[i] - Lowest >= LiftedCm)
 		{
-			Out.Lift[i] = 1;
-			Out.LiftZ[i] = Z[i];
+			Out.lift[i] = 1;
+			Out.lift_z[i] = Z[i];
 			++NumLifted;
 		}
 	}
@@ -6526,8 +6559,8 @@ bool URammsCurbNegotiationController::BuildFinishStance(RammsCurb::FFinishStance
 	}
 	if (Stance.bHasLinkageTranslation)
 	{
-		Out.bHasCentreX = true;
-		Out.CentreX = Stance.LinkageTranslationCm;
+		Out.has_centre_x = true;
+		Out.centre_x = Stance.LinkageTranslationCm;
 	}
 	// The seat's pivot where the rider had it (Seat.bRestoreRiderSeat: where the hand-back takes it, within that mode's
 	// limit), else where the stance's 5-bar motor targets put it.
@@ -6535,23 +6568,23 @@ bool URammsCurbNegotiationController::BuildFinishStance(RammsCurb::FFinishStance
 	FVector2D						RiderPivot;
 	if (Seat.IsSet() && RiderSeatTargets(Next, RiderTargets, &RiderPivot))
 	{
-		Out.bHasSeatX = true;
-		Out.SeatX = RiderPivot.X;
+		Out.has_seat_x = true;
+		Out.seat_x = RiderPivot.X;
 	}
 	else if (Seat.IsSet())
 	{
 		double A = 0.0, B = 0.0;
 		if (TargetOf(Seat.Linkage.ProximalMotorA, A) && TargetOf(Seat.Linkage.ProximalMotorB, B))
 		{
-			const RammsCurb::FSeatPose Pose = RammsCurb::SeatForward(Seat, FVector2D(A, B));
-			if (Pose.bValid)
+			const rammp::curb::SeatPose Pose = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Seat), rammp::Vec2d(A, B));
+			if (Pose.valid)
 			{
-				Out.bHasSeatX = true;
-				Out.SeatX = Pose.Pivot.X;
+				Out.has_seat_x = true;
+				Out.seat_x = Pose.pivot.x();
 			}
 		}
 	}
-	Out.bValid = true;
+	Out.valid = true;
 	return true;
 }
 
@@ -6716,13 +6749,13 @@ bool URammsCurbNegotiationController::StepComplete() const
 			break;
 	}
 	// The level-in's Prepare: no sooner than the front wheels reach where it
-	// used to begin; and the base level within LevelInToleranceDeg, which the
+	// used to begin; and the base level within kLevelInToleranceDeg, which the
 	// first lift waits for.
 	if (S.GateTo > -TNumericLimits<float>::Max() && AxleProgress(S.Axle) < S.GateTo)
 	{
 		return false;
 	}
-	if (S.Phase == ERammsCurbPhase::Prepare && Level && !Level->bLevelled)
+	if (S.Phase == ERammsCurbPhase::Prepare && Level && !Level->levelled)
 	{
 		return false;
 	}
@@ -6782,11 +6815,11 @@ void URammsCurbNegotiationController::StepPlan(float DeltaTime)
 	StepSeatPitchRef(DeltaTime);
 	FilteredRollRad += (RollRad - FilteredRollRad) * FMath::Clamp(DeltaTime / 0.15f, 0.0f, 1.0f);
 
-	if (RammsCurb::OverMaxTilt(MeasuredPitchDeg, MeasuredRollDeg, Tuning.MaxTiltDeg))
+	if (rammp::curb::over_max_tilt(MeasuredPitchDeg, MeasuredRollDeg, Tuning.MaxTiltDeg))
 	{
 		FaultHard(
 			FString::Printf(TEXT("inclined %.1f deg (%.1f deg pitch / %.1f deg roll) during %s, over MaxTiltDeg %.1f"),
-				RammsCurb::InclinationDeg(MeasuredPitchDeg, MeasuredRollDeg), MeasuredPitchDeg, MeasuredRollDeg, *Status, Tuning.MaxTiltDeg));
+				rammp::curb::inclination_deg(MeasuredPitchDeg, MeasuredRollDeg), MeasuredPitchDeg, MeasuredRollDeg, *Status, Tuning.MaxTiltDeg));
 		return;
 	}
 	const float Timeout = Phase == ERammsCurbPhase::Approach ? Tuning.ApproachTimeout : Tuning.StepTimeout;
@@ -6805,14 +6838,14 @@ void URammsCurbNegotiationController::StepPlan(float DeltaTime)
 				Lagging += FString::Printf(TEXT(" %s(fore/aft %.1f vs %.1f)"), *Legs[i].Name.ToString(), State.MeasuredX, State.CmdX);
 			}
 		}
-		// A level-in that never brought the base within LevelInToleranceDeg
+		// A level-in that never brought the base within kLevelInToleranceDeg
 		// says so: the first lift waits for it.
 		FString NotLevel;
-		if (Phase == ERammsCurbPhase::Prepare && Level && !Level->bLevelled)
+		if (Phase == ERammsCurbPhase::Prepare && Level && !Level->levelled)
 		{
 			NotLevel = FString::Printf(TEXT("; not levelled in: the base is at %+.2f deg pitch, %+.2f deg roll (within %.1f needed)%s"),
-				Level->FilteredAttitudeDeg.X, Level->FilteredAttitudeDeg.Y, RammsCurb::LevelInToleranceDeg,
-				Level->bAttitudeActive ? TEXT(", the attitude loop running") : TEXT(", the legs not yet on the terrain"));
+				Level->filtered_attitude_deg.x(), Level->filtered_attitude_deg.y(), rammp::curb::kLevelInToleranceDeg,
+				Level->attitude_active ? TEXT(", the attitude loop running") : TEXT(", the legs not yet on the terrain"));
 		}
 		Finish(ERammsCurbPhase::Faulted,
 			FString::Printf(TEXT("%s took longer than %.0f s%s%s%s"), *Status, Timeout,
@@ -6823,12 +6856,12 @@ void URammsCurbNegotiationController::StepPlan(float DeltaTime)
 	// chassis went: driving that gets nowhere is wheels slipping, or something
 	// holding the robot, not a crossing.
 	if (Drive && Telemetry
-		&& Drive->Stall.Tick(DriveSpeed, Telemetry->Motion.GetSpeed(), Telemetry->Motion.IsFull(), DeltaTime, Tuning.StallSeconds))
+		&& Drive->stall.tick(DriveSpeed, Telemetry->motion.get_speed(), Telemetry->motion.is_full(), DeltaTime, Tuning.StallSeconds))
 	{
 		Finish(ERammsCurbPhase::Faulted,
 			FString::Printf(TEXT("stalled during %s: commanded %.1f cm/s, but the chassis moved at %.1f cm/s for %.1f s "
 								 "(wheels slipping, or something holding it)"),
-				*Status, DriveSpeed, Telemetry->Motion.GetSpeed(), Drive->Stall.GetSeconds()));
+				*Status, DriveSpeed, Telemetry->motion.get_speed(), Drive->stall.get_seconds()));
 		return;
 	}
 
@@ -6852,12 +6885,12 @@ void URammsCurbNegotiationController::StepPlan(float DeltaTime)
 	// looks once more and refuses if it still has not seen enough. Refusing
 	// on the command alone would hard-brake a chassis still rolling.
 	const bool			   bHeldAtCommit = bFarDepthPending && FarDepthStopDistance() <= FarDepthStopCm;
-	const float			   ChassisSpeed = Telemetry ? Telemetry->Motion.GetSpeed() : 0.0f;
-	const RammsCurb::ERest Rest = Drive
-		? Drive->CommitRest.Tick(bHeldAtCommit, ChassisSpeed, Telemetry && Telemetry->Motion.IsFull(), DeltaTime,
-			  FarDepthStoppedCmS, FarDepthRestSeconds)
-		: RammsCurb::ERest::Moving;
-	if (Rest != RammsCurb::ERest::Moving)
+	const float				ChassisSpeed = Telemetry ? Telemetry->motion.get_speed() : 0.0f;
+	const rammp::curb::Rest Rest = Drive
+		? Drive->commit_rest.tick(bHeldAtCommit, ChassisSpeed, Telemetry && Telemetry->motion.is_full(), DeltaTime,
+			FarDepthStoppedCmS, FarDepthRestSeconds)
+		: rammp::curb::Rest::MOVING;
+	if (Rest != rammp::curb::Rest::MOVING)
 	{
 		LookAgain(true);
 		if (!IsNegotiating())
@@ -6867,10 +6900,10 @@ void URammsCurbNegotiationController::StepPlan(float DeltaTime)
 		if (bFarDepthPending)
 		{
 			Finish(ERammsCurbPhase::Faulted,
-				Rest == RammsCurb::ERest::Rested
+				Rest == rammp::curb::Rest::RESTED
 					? FString::Printf(TEXT("stopped short of the edge: %s"), *FarDepthWhy)
 					: FString::Printf(TEXT("held short of the edge for %.1f s without coming to rest (%.1f cm/s): %s"),
-						  Drive->CommitRest.GetSeconds(), ChassisSpeed, *FarDepthWhy));
+						Drive->commit_rest.get_seconds(), ChassisSpeed, *FarDepthWhy));
 			return;
 		}
 	}
@@ -6926,7 +6959,7 @@ bool URammsCurbNegotiationController::BeginPerWheel(const FRammsCurbProfile& Pro
 	};
 	// Nothing of a crossing before this one runs on.
 	EndExecutor();
-	RammsCurb::FPlannerInput In;
+	rammp::curb::PlannerInput In;
 	if (!PreparePerWheel(Profile, In, OutReason))
 	{
 		return Refuse(OutReason);
@@ -6944,8 +6977,8 @@ bool URammsCurbNegotiationController::BeginPerWheel(const FRammsCurbProfile& Pro
 	PlannedTerrain = ActiveTerrain;
 	// Rolling back (on a slope the drive stance does not hold) is moving too:
 	// the entry speed the plan starts from is never below 0.
-	const bool bRollingBack = Telemetry && Telemetry->Motion.IsFull() && Telemetry->Motion.GetSpeed() < -RammsCurb::StopSpeedCmS;
-	const bool bOnTheMove = In.EntrySpeedCmS > RammsCurb::StopSpeedCmS || bRollingBack;
+	const bool bRollingBack = Telemetry && Telemetry->motion.is_full() && Telemetry->motion.get_speed() < -rammp::curb::kStopSpeedCmS;
+	const bool bOnTheMove = In.entry_speed_cm_s > rammp::curb::kStopSpeedCmS || bRollingBack;
 	// The plan takes tens of milliseconds to a few seconds (a tilt or a stop
 	// looked for), too long to hold the game thread for, so it is made off it:
 	// on the move while the robot rolls on in its stance at the speed it has
@@ -6957,7 +6990,8 @@ bool URammsCurbNegotiationController::BeginPerWheel(const FRammsCurbProfile& Pro
 	// refusal naming the binding wheel -- which comes on a later tick
 	// (TakeCrossingPlan).
 	*CrossingInput = In;
-	ReplanTask->Launch(In);
+	ReplanTask->launch(In);
+	SayIfHeld(*ReplanTask);
 	ReplanGeneration = ++PlanGeneration;
 	PlanLines.Reset();
 	if (!bOnTheMove)
@@ -6967,11 +7001,11 @@ bool URammsCurbNegotiationController::BeginPerWheel(const FRammsCurbProfile& Pro
 	else if (bRollingBack)
 	{
 		PlanLines.Add(FString::Printf(TEXT("per-wheel gait: planning on the move (rolling back at %.1f cm/s), off the game thread"),
-			Telemetry->Motion.GetSpeed()));
+			Telemetry->motion.get_speed()));
 	}
 	else
 	{
-		PlanLines.Add(FString::Printf(TEXT("per-wheel gait: planning on the move (entry %.1f cm/s), off the game thread"), In.EntrySpeedCmS));
+		PlanLines.Add(FString::Printf(TEXT("per-wheel gait: planning on the move (entry %.1f cm/s), off the game thread"), In.entry_speed_cm_s));
 	}
 	PlanLines.Append(MeasureNotes);
 	for (FLegState& State : LegState)
@@ -7000,18 +7034,18 @@ bool URammsCurbNegotiationController::BeginPerWheel(const FRammsCurbProfile& Pro
 	return true;
 }
 
-bool URammsCurbNegotiationController::StartPerWheelRun(const RammsCurb::FPlannerInput& Input, FString& OutReason)
+bool URammsCurbNegotiationController::StartPerWheelRun(const rammp::curb::PlannerInput& Input, FString& OutReason)
 {
-	RammsCurb::FExecMeasure M;
+	rammp::curb::ExecMeasure M;
 	GatherExecMeasure(0.0f, M);
 	// The load caps (Ramms.Curb.LoadCap), and the crossing's report of what the
 	// motors put out, from here.
 	PrimeMotorEfforts();
 	if (Executor)
 	{
-		Executor->SetLoadCaps(CVarRammsCurbLoadCap.GetValueOnGameThread() != 0);
+		Executor->set_load_caps(CVarRammsCurbLoadCap.GetValueOnGameThread() != 0);
 	}
-	if (!Executor || !Executor->Begin(Input, *Schedule, M, OutReason))
+	if (!Executor || !Executor->begin(Input, *Schedule, M, RammsCurb::LibOut(OutReason)))
 	{
 		return false;
 	}
@@ -7020,90 +7054,95 @@ bool URammsCurbNegotiationController::StartPerWheelRun(const RammsCurb::FPlanner
 	bPlanningAtRest = false;
 	if (Telemetry)
 	{
-		Telemetry->Stats.SetPlan(static_cast<float>(Schedule->VFloor), static_cast<float>(Schedule->PlannedMaxTiltDeg),
-			static_cast<float>(Schedule->PlannedCrossingSeconds),
-			Schedule->IsValid() ? TOptional<float>(static_cast<float>(Schedule->MinMargin)) : TOptional<float>());
+		Telemetry->stats.set_plan(static_cast<float>(Schedule->v_floor), static_cast<float>(Schedule->planned_max_tilt_deg),
+			static_cast<float>(Schedule->planned_crossing_seconds),
+			Schedule->is_valid() ? std::optional<float>(static_cast<float>(Schedule->min_margin)) : std::optional<float>());
 	}
 	// While the far side is unconfirmed the robot may go no further than a
 	// little short of the first lift (the commit point) -- or of the first
 	// wheel the drive stance holds up reaching its window, to be carried over
 	// the edge.
 	PerWheelCommitS = TNumericLimits<double>::Max();
-	for (const RammsCurb::FWheelPlan& W : Schedule->Wheels)
+	for (const rammp::curb::WheelPlan& W : Schedule->wheels)
 	{
-		PerWheelCommitS = FMath::Min(PerWheelCommitS, (W.bHeldFromStart ? W.SClear : W.SLiftStart) - 5.0);
+		PerWheelCommitS = FMath::Min(PerWheelCommitS, (W.held_from_start ? W.s_clear : W.s_lift_start) - 5.0);
 	}
 	if (PlanLines.Num() == 0 || !PlanLines[0].StartsWith(TEXT("per-wheel gait")))
 	{
 		PlanLines.Insert(TEXT("per-wheel gait"), 0);
 	}
-	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': crossing per wheel: %s"), *GetNameSafe(GetOwner()), *Schedule->Summary);
-	for (const FString& Line : Schedule->Lines)
+	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': crossing per wheel: %s"), *GetNameSafe(GetOwner()), *RammsCurb::FromLib(Schedule->summary));
+	for (const std::string& Line : Schedule->lines)
 	{
-		UE_LOG(LogRammsCurb, Log, TEXT("[Curb]   %s"), *Line);
+		UE_LOG(LogRammsCurb, Log, TEXT("[Curb]   %s"), *RammsCurb::FromLib(Line));
 	}
-	TArray<FString> Lines;
-	Executor->TakeLog(Lines);
-	for (const FString& Line : Lines)
+	std::vector<std::string> Lines;
+	Executor->take_log(Lines);
+	for (const std::string& Line : Lines)
 	{
-		StepLog.Add(FString::Printf(TEXT("t=%5.2fs %s"), Elapsed, *Line));
+		StepLog.Add(FString::Printf(TEXT("t=%5.2fs %s"), Elapsed, *RammsCurb::FromLib(Line)));
 	}
 	Phase = ERammsCurbPhase::Approach;
 	Status = TEXT("Approach");
 	return true;
 }
 
-void URammsCurbNegotiationController::GatherExecMeasure(float DeltaTime, RammsCurb::FExecMeasure& Out) const
+void URammsCurbNegotiationController::GatherExecMeasure(float DeltaTime, rammp::curb::ExecMeasure& Out) const
 {
-	Out.Dt = DeltaTime;
-	Out.OriginXY = ChassisOriginXY;
-	Out.OriginZ = MeasuredOriginZ;
-	Out.Forward = FVector2D(ChassisForward.X, ChassisForward.Y).GetSafeNormal();
-	Out.Frame.Origin = ChassisOriginWorld;
-	Out.Frame.X = ChassisAxisX;
-	Out.Frame.Y = ChassisAxisY;
-	Out.Frame.Z = ChassisAxisZ;
-	Out.AttitudeDeg = FVector2D(MeasuredPitchDeg, MeasuredRollDeg);
-	Out.SpeedCmS = Telemetry ? Telemetry->Motion.GetSpeed() : 0.0f;
-	Out.bSpeedValid = Telemetry && Telemetry->Motion.IsFull();
-	Out.Legs.SetNum(Legs.Num());
-	MeasuredSeat(Out.Seat);
-	Out.bSeatToHeight = SeatHeightWalking();
-	Out.Probes.Reset();
-	const FVector2D Forward = Out.Forward;
+	Out.dt = DeltaTime;
+	Out.origin_xy = RammsCurb::ToLib(ChassisOriginXY);
+	Out.origin_z = MeasuredOriginZ;
+	Out.forward = RammsCurb::ToLib(FVector2D(ChassisForward.X, ChassisForward.Y).GetSafeNormal());
+	Out.frame.origin = RammsCurb::ToLib(ChassisOriginWorld);
+	Out.frame.x = RammsCurb::ToLib(ChassisAxisX);
+	Out.frame.y = RammsCurb::ToLib(ChassisAxisY);
+	Out.frame.z = RammsCurb::ToLib(ChassisAxisZ);
+	Out.attitude_deg = rammp::Vec2d(MeasuredPitchDeg, MeasuredRollDeg);
+	Out.speed_cm_s = Telemetry ? Telemetry->motion.get_speed() : 0.0f;
+	Out.speed_valid = Telemetry && Telemetry->motion.is_full();
+	Out.legs.resize(Legs.Num());
+	MeasuredSeat(Out.seat);
+	Out.seat_to_height = SeatHeightWalking();
+	RammsMotion::FollowSettings(Out.follow_delay_intervals, Out.follow_jitter_margin);
+	Out.probes.clear();
+	const FVector2D Forward = RammsCurb::FromLib(Out.forward);
 	for (int32 i = 0; i < Legs.Num() && i < LegState.Num(); ++i)
 	{
 		const FLegState&	 State = LegState[i];
-		RammsCurb::FExecLeg& L = Out.Legs[i];
-		L.WheelWorld = State.WheelWorld;
-		L.XZ = FVector2D(State.MeasuredX, State.MeasuredZ);
-		L.LagZ = State.LagZ;
-		L.LagX = State.LagX;
-		L.bLagX = State.FiveBar != nullptr;
-		L.bValid = State.bHasWorld;
-		L.HipMaxRate = FiveBarHipTurns(State, L.HipTurnPerCmX, L.HipTurnPerCmZ) ? State.HipMaxRate : FVector2D::ZeroVector;
+		rammp::curb::ExecLeg& L = Out.legs[i];
+		L.wheel_world = RammsCurb::ToLib(State.WheelWorld);
+		L.xz = rammp::Vec2d(State.MeasuredX, State.MeasuredZ);
+		L.lag_z = State.LagZ;
+		L.lag_x = State.LagX;
+		L.lag_x_known = State.FiveBar != nullptr;
+		L.valid = State.bHasWorld;
+		FVector2D  TurnPerCmX = FVector2D::ZeroVector, TurnPerCmZ = FVector2D::ZeroVector;
+		const bool bHipTurns = FiveBarHipTurns(State, TurnPerCmX, TurnPerCmZ);
+		L.hip_turn_per_cm_x = RammsCurb::ToLib(TurnPerCmX);
+		L.hip_turn_per_cm_z = RammsCurb::ToLib(TurnPerCmZ);
+		L.hip_max_rate = RammsCurb::ToLib(bHipTurns ? State.HipMaxRate : FVector2D::ZeroVector);
 		// (With its hips' turns per cm known, their accelerations bound its walk's as well.)
-		L.HipMaxAccel = L.HipMaxRate.IsZero() ? FVector2D::ZeroVector : State.HipMaxAccel;
-		L.LoadN = State.LoadN;
-		L.bLoad = State.bLoad;
-		L.CapBoundShare = State.CapBoundShare;
-		L.TauMeanNm = State.TauMeanNm;
+		L.hip_max_accel = L.hip_max_rate == rammp::Vec2d{} ? rammp::Vec2d{} : RammsCurb::ToLib(State.HipMaxAccel);
+		L.load_n = State.LoadN;
+		L.load = State.bLoad;
+		L.cap_bound_share = State.CapBoundShare;
+		L.tau_mean_nm = RammsCurb::ToLib(State.TauMeanNm);
 		if (!State.bHasWorld)
 		{
 			continue;
 		}
 		// The terrain monitor's traces (the executor's runtime checks): straight
-		// down at each of RammsCurb::ProbeAheadCm along the heading from the
+		// down at each of rammp::curb::kProbeAheadCm along the heading from the
 		// wheel's centre, from ProbeAboveCm over it to ProbeBelowCm under it.
-		for (int32 k = 0; k < RammsCurb::NumProbes; ++k)
+		for (int32 k = 0; k < rammp::curb::kNumProbes; ++k)
 		{
-			RammsCurb::FTerrainProbe& P = Out.Probes.AddDefaulted_GetRef();
-			P.Leg = i;
-			P.AheadCm = RammsCurb::ProbeAheadCm[k];
-			P.XY = FVector2D(State.WheelWorld.X, State.WheelWorld.Y) + Forward * P.AheadCm;
-			P.AboveZ = State.WheelWorld.Z + ProbeAboveCm;
-			P.BelowZ = State.WheelWorld.Z - ProbeBelowCm;
-			P.bHit = TraceSurface(FVector(P.XY.X, P.XY.Y, 0.0), P.AboveZ, P.BelowZ, P.Z);
+			rammp::curb::TerrainProbe& P = Out.probes.emplace_back();
+			P.leg = i;
+			P.ahead_cm = rammp::curb::kProbeAheadCm[k];
+			P.xy = RammsCurb::ToLib(FVector2D(State.WheelWorld.X, State.WheelWorld.Y) + Forward * P.ahead_cm);
+			P.above_z = State.WheelWorld.Z + ProbeAboveCm;
+			P.below_z = State.WheelWorld.Z - ProbeBelowCm;
+			P.hit = TraceSurface(FVector(P.xy.x(), P.xy.y(), 0.0), P.above_z, P.below_z, P.z);
 		}
 	}
 }
@@ -7126,28 +7165,28 @@ float URammsCurbNegotiationController::AwaitingBrakingCap(double* OutLevelRoomCm
 			continue;
 		}
 		double Up = 0.0, Down = 0.0, Eps = 0.0, Lambda = 0.0;
-		RammsCurb::KeepOffWindow(Legs[i].WheelRadiusCm, Legs[i].TyreWidthCm, RollDirectionOf(Legs[i], ChassisForward),
-			ActiveTerrain.EdgeNormal, bClimb, Tuning, Up, Down, Eps, Lambda);
+		rammp::curb::keep_off_window(Legs[i].WheelRadiusCm, Legs[i].TyreWidthCm, RammsCurb::ToLib(RollDirectionOf(Legs[i], ChassisForward)),
+			RammsCurb::ToLib(ActiveTerrain.EdgeNormal), bClimb, RammsCurb::ToLib(Tuning), Up, Down, Eps, Lambda);
 		const double Distance = (Up - LegState[i].Progress) / Cos;
 		ToFirst = FMath::Min(ToFirst, Distance);
-		Cap = FMath::Min(Cap, RammsCurb::BrakingSpeed(RammsCurb::LagBrakingDistance(static_cast<float>(Distance), Speed, RammsCurb::DriveLagSeconds), Tuning.Deceleration));
+		Cap = FMath::Min(Cap, rammp::curb::braking_speed(rammp::curb::lag_braking_distance(static_cast<float>(Distance), Speed, rammp::curb::kDriveLagSeconds), Tuning.Deceleration));
 	}
 	// Nor past the latest the level-in may begin: the line it must be done by,
-	// LevelBeforeEdgeCm (along the edge's normal) short of the first wheel's
-	// window, where a level-in begun standing still ends (AwaitingPlanCap).
+	// kLevelBeforeEdgeCm (along the edge's normal) short of the first wheel's
+	// window, where a level-in begun standing still ends (awaiting_plan_cap).
 	// Already past that line (asked for nearer the curb than it allows): only the
 	// windows -- braked to rest for a line behind it, the robot pitched onto its
 	// fronts and the level-in that followed began from a stop; the executor's
 	// own level-in cap has it on time for what needs the base level.
-	const bool bPastLine = ToFirst <= RammsCurb::LevelBeforeEdgeCm / Cos;
+	const bool bPastLine = ToFirst <= rammp::curb::kLevelBeforeEdgeCm / Cos;
 	if (ToFirst < TNumericLimits<double>::Max() && !bPastLine)
 	{
-		Cap = FMath::Min(Cap, RammsCurb::AwaitingPlanCap(static_cast<float>(ToFirst), static_cast<float>(RammsCurb::LevelBeforeEdgeCm / Cos), Speed, Tuning.Deceleration));
+		Cap = FMath::Min(Cap, rammp::curb::awaiting_plan_cap(static_cast<float>(ToFirst), static_cast<float>(rammp::curb::kLevelBeforeEdgeCm / Cos), Speed, Tuning.Deceleration));
 	}
 	if (OutLevelRoomCm)
 	{
 		*OutLevelRoomCm = ToFirst < TNumericLimits<double>::Max() && !bPastLine
-			? ToFirst - RammsCurb::LevelBeforeEdgeCm / Cos - RammsCurb::LevelCapMarginCm
+			? ToFirst - rammp::curb::kLevelBeforeEdgeCm / Cos - rammp::curb::kLevelCapMarginCm
 			: TNumericLimits<double>::Max();
 	}
 	return Cap;
@@ -7155,8 +7194,8 @@ float URammsCurbNegotiationController::AwaitingBrakingCap(double* OutLevelRoomCm
 
 void URammsCurbNegotiationController::TakeCrossingPlan()
 {
-	RammsCurb::FCurbSchedule Done;
-	if (!ReplanTask || !ReplanTask->Take(Done))
+	rammp::curb::CurbSchedule Done;
+	if (!ReplanTask || !ReplanTask->take(Done))
 	{
 		return;
 	}
@@ -7166,10 +7205,10 @@ void URammsCurbNegotiationController::TakeCrossingPlan()
 	AdoptSeatHeight(*Schedule);
 	AdoptSchedule();
 	const FString Line = FString::Printf(TEXT("t=%5.2fs planned %s in %.0f ms: %s"), Elapsed, bPlanningAtRest ? TEXT("at rest") : TEXT("on the move"),
-		1000.0 * ReplanTask->PendingSeconds(), *Schedule->Summary);
+		1000.0 * ReplanTask->pending_seconds(), *RammsCurb::FromLib(Schedule->summary));
 	StepLog.Add(Line);
 	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *Line);
-	if (!Schedule->IsValid())
+	if (!Schedule->is_valid())
 	{
 		if (bPlanningAtRest)
 		{
@@ -7177,13 +7216,13 @@ void URammsCurbNegotiationController::TakeCrossingPlan()
 			// to the mode it came from, as a refusal in the call would have left it.
 			bHandBackOnFinish = true;
 			bRefusedAtRest = true;
-			Finish(ERammsCurbPhase::Faulted, FString::Printf(TEXT("refused at rest: %s"), *Schedule->Summary), /*bRampDown=*/false);
+			Finish(ERammsCurbPhase::Faulted, FString::Printf(TEXT("refused at rest: %s"), *RammsCurb::FromLib(Schedule->summary)), /*bRampDown=*/false);
 			return;
 		}
 		// Nothing has moved but the wheels: stop, and say why. (The per-axle gait
 		// is not handed a crossing here: started this late, the robot has rolled
 		// on towards the edge in its drive stance.)
-		Finish(ERammsCurbPhase::Faulted, FString::Printf(TEXT("refused on the move: %s"), *Schedule->Summary));
+		Finish(ERammsCurbPhase::Faulted, FString::Printf(TEXT("refused on the move: %s"), *RammsCurb::FromLib(Schedule->summary)));
 		return;
 	}
 	FString Why;
@@ -7201,7 +7240,8 @@ void URammsCurbNegotiationController::LaunchPerWheelReplan(const FString& Why)
 	}
 	FillPlannerInput(*ReplanInput);
 	ReplanTerrain = ActiveTerrain;
-	ReplanTask->Launch(*ReplanInput);
+	ReplanTask->launch(*ReplanInput);
+	SayIfHeld(*ReplanTask);
 	ReplanGeneration = ++PlanGeneration;
 	bReplanning = true;
 	const FString Line = FString::Printf(TEXT("t=%5.2fs re-planning off the game thread: %s"), Elapsed, *Why);
@@ -7211,21 +7251,21 @@ void URammsCurbNegotiationController::LaunchPerWheelReplan(const FString& Why)
 
 void URammsCurbNegotiationController::TakePerWheelReplan()
 {
-	RammsCurb::FCurbSchedule Done;
-	if (!ReplanTask || !ReplanTask->Take(Done))
+	rammp::curb::CurbSchedule Done;
+	if (!ReplanTask || !ReplanTask->take(Done))
 	{
 		return;
 	}
 	bReplanning = false;
-	if (!Done.IsValid())
+	if (!Done.is_valid())
 	{
-		Finish(ERammsCurbPhase::Faulted, FString::Printf(TEXT("the terrain looked at again cannot be crossed: %s"), *Done.Summary));
+		Finish(ERammsCurbPhase::Faulted, FString::Printf(TEXT("the terrain looked at again cannot be crossed: %s"), *RammsCurb::FromLib(Done.summary)));
 		return;
 	}
 	FString Why;
 	// (Its seat at the height that plan holds, for the executor to run it on.)
 	SeatHeightIntoInput(Done, *ReplanInput);
-	if (!Executor->Adopt(*ReplanInput, Done, Why))
+	if (!Executor->adopt(*ReplanInput, Done, RammsCurb::LibOut(Why)))
 	{
 		// The plan in force stays, and so do the terrain and the line it runs
 		// on: what a runtime trigger's ask changed for the re-plan is undone.
@@ -7254,7 +7294,7 @@ void URammsCurbNegotiationController::TakePerWheelReplan()
 	// traces measured them, and their biases start again from there.
 	if (Level)
 	{
-		Level->Refitted(PendingRefitCm);
+		Level->refitted(RammsCurb::ToLib(PendingRefitCm));
 	}
 	PendingRefitCm = FVector2D::ZeroVector;
 	bPendingHeading = false;
@@ -7265,10 +7305,10 @@ void URammsCurbNegotiationController::TakePerWheelReplan()
 	PlannedTerrain = ReplanTerrain;
 	if (Telemetry)
 	{
-		Telemetry->Stats.AddReplan(static_cast<float>(Schedule->VFloor), TOptional<float>(static_cast<float>(Schedule->MinMargin)));
+		Telemetry->stats.add_replan(static_cast<float>(Schedule->v_floor), std::optional<float>(static_cast<float>(Schedule->min_margin)));
 	}
-	const FString Line = FString::Printf(TEXT("t=%5.2fs re-planned in %.0f ms: %s"), Elapsed, 1000.0 * ReplanTask->PendingSeconds(),
-		*Schedule->Summary);
+	const FString Line = FString::Printf(TEXT("t=%5.2fs re-planned in %.0f ms: %s"), Elapsed, 1000.0 * ReplanTask->pending_seconds(),
+		*RammsCurb::FromLib(Schedule->summary));
 	StepLog.Add(Line);
 	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *Line);
 }
@@ -7317,7 +7357,7 @@ void URammsCurbNegotiationController::CommandPerWheelLegs(const TArray<double>& 
 			}
 			if (!FMath::IsNearlyEqual(State.CmdX, X, 1e-3f) || !FMath::IsNearlyEqual(State.CmdZ, Z, 1e-3f))
 			{
-				Executor->SetCommanded(i, State.CmdX, State.CmdZ);
+				Executor->set_commanded(i, State.CmdX, State.CmdZ);
 			}
 			State.ModelX = State.CmdX;
 		}
@@ -7351,11 +7391,11 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	SeatPitchRad += (PitchRad - SeatPitchRad) * FMath::Clamp(DeltaTime / SeatPitchFilterSeconds, 0.0f, 1.0f);
 	StepSeatPitchRef(DeltaTime);
 	FilteredRollRad += (RollRad - FilteredRollRad) * FMath::Clamp(DeltaTime / 0.15f, 0.0f, 1.0f);
-	if (RammsCurb::OverMaxTilt(MeasuredPitchDeg, MeasuredRollDeg, Tuning.MaxTiltDeg))
+	if (rammp::curb::over_max_tilt(MeasuredPitchDeg, MeasuredRollDeg, Tuning.MaxTiltDeg))
 	{
 		FaultHard(
 			FString::Printf(TEXT("inclined %.1f deg (%.1f deg pitch / %.1f deg roll) during %s, over MaxTiltDeg %.1f"),
-				RammsCurb::InclinationDeg(MeasuredPitchDeg, MeasuredRollDeg), MeasuredPitchDeg, MeasuredRollDeg, *Status, Tuning.MaxTiltDeg));
+				rammp::curb::inclination_deg(MeasuredPitchDeg, MeasuredRollDeg), MeasuredPitchDeg, MeasuredRollDeg, *Status, Tuning.MaxTiltDeg));
 		return;
 	}
 	// Timeouts: the approach, a hold, the whole crossing -- none of them
@@ -7369,8 +7409,8 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	// A pause is no hold, and leaves the time a hold has already run as it is:
 	// letting go of the stick and pushing it again does not restart the hold's
 	// timeout.
-	HoldSeconds = RammsCurb::StepHoldSeconds(Phase == ERammsCurbPhase::Hold, Phase == ERammsCurbPhase::Paused, HoldSeconds, DeltaTime);
-	if (HoldSeconds > RammsCurb::HoldTimeoutSeconds)
+	HoldSeconds = rammp::curb::step_hold_seconds(Phase == ERammsCurbPhase::Hold, Phase == ERammsCurbPhase::Paused, HoldSeconds, DeltaTime);
+	if (HoldSeconds > rammp::curb::kHoldTimeoutSeconds)
 	{
 		Finish(ERammsCurbPhase::Faulted, FString::Printf(TEXT("held for %.1f s: %s"), HoldSeconds, *Status));
 		return;
@@ -7385,14 +7425,14 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	// slope rolls as it would in its drive mode, and a crossing begun rolling
 	// back brakes from there.)
 	bool bLevelling = false, bCrossingUp = false;
-	if (!bAwaitingPlan && Executor && Executor->IsRunning())
+	if (!bAwaitingPlan && Executor && Executor->is_running())
 	{
-		const RammsCurb::EExecPhase ExecPhase = Executor->GetPhase();
-		const bool					bCrossing = ExecPhase == RammsCurb::EExecPhase::Cross || ExecPhase == RammsCurb::EExecPhase::Hold;
-		bLevelling = bCrossing || ExecPhase == RammsCurb::EExecPhase::Prepare;
-		for (int32 i = 0; bCrossing && i < LegState.Num() && i < Executor->GetWheels().Num(); ++i)
+		const rammp::curb::ExecPhase ExecPhase = Executor->get_phase();
+		const bool					 bCrossing = ExecPhase == rammp::curb::ExecPhase::CROSS || ExecPhase == rammp::curb::ExecPhase::HOLD;
+		bLevelling = bCrossing || ExecPhase == rammp::curb::ExecPhase::PREPARE;
+		for (int32 i = 0; bCrossing && i < LegState.Num() && i < Executor->get_wheels().size(); ++i)
 		{
-			const ERammsCurbWheelState St = Executor->GetWheels()[i].State;
+			const ERammsCurbWheelState St = RammsCurb::FromLib(Executor->get_wheels()[i].state);
 			bCrossingUp = bCrossingUp || St == ERammsCurbWheelState::Lifting || St == ERammsCurbWheelState::Clear
 				|| St == ERammsCurbWheelState::Planting;
 		}
@@ -7400,28 +7440,28 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	// While the plan of a crossing begun on the move is made, too: the wheels
 	// are this mode's then, braked short of every window, and a chassis that
 	// goes on faster than that is not held by them.
-	const float				  Moving = Telemetry && Telemetry->Motion.IsFull() ? Telemetry->Motion.GetSpeed() : 0.0f;
-	const RammsCurb::ERunaway Runaway = RammsCurb::RunawayStep(RunawayCommand, RunawaySeconds, DriveSpeed, Moving, bLevelling || bAwaitingPlan,
+	const float				   Moving = Telemetry && Telemetry->motion.is_full() ? Telemetry->motion.get_speed() : 0.0f;
+	const rammp::curb::Runaway Runaway = rammp::curb::runaway_step(RunawayCommand, RunawaySeconds, DriveSpeed, Moving, bLevelling || bAwaitingPlan,
 		bCrossingUp, DeltaTime);
-	if (Runaway != RammsCurb::ERunaway::None)
+	if (Runaway != rammp::curb::Runaway::NONE)
 	{
 		// The wheels this crossing drives do not hold the robot: braking it to
 		// rest through them, the rest rolling free, would let it go on. Every
 		// wheel is braked at once.
 		FaultHard(
-			Runaway == RammsCurb::ERunaway::Back
+			Runaway == rammp::curb::Runaway::BACK
 				? FString::Printf(TEXT("rolled back during %s at %.1f cm/s for %.1f s with a wheel off the ground (nothing on the ground holds "
 									   "it); every wheel braked at once"),
-					  *Status, Moving, RunawaySeconds)
+					*Status, Moving, RunawaySeconds)
 				: FString::Printf(TEXT("ran away during %s: commanded %.1f cm/s (%.1f as the chassis follows it), but the chassis moved at "
 									   "%.1f cm/s for %.1f s (nothing on the ground drives it); every wheel braked at once"),
-					  *Status, DriveSpeed, RunawayCommand, Moving, RunawaySeconds),
+					*Status, DriveSpeed, RunawayCommand, Moving, RunawaySeconds),
 			/*bRampDown=*/false);
 		return;
 	}
-	if (Executor && Executor->IsRunning())
+	if (Executor && Executor->is_running())
 	{
-		const double Limit = Tuning.ApproachTimeout + 2.0 * Schedule->PlannedCrossingSeconds + 10.0;
+		const double Limit = Tuning.ApproachTimeout + 2.0 * Schedule->planned_crossing_seconds + 10.0;
 		if (Active > Limit)
 		{
 			Finish(ERammsCurbPhase::Faulted, FString::Printf(TEXT("the crossing took longer than %.0f s (%s)"), Limit, *Status));
@@ -7429,12 +7469,12 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 		}
 	}
 	if (Drive && Telemetry
-		&& Drive->Stall.Tick(DriveSpeed, Telemetry->Motion.GetSpeed(), Telemetry->Motion.IsFull(), DeltaTime, Tuning.StallSeconds))
+		&& Drive->stall.tick(DriveSpeed, Telemetry->motion.get_speed(), Telemetry->motion.is_full(), DeltaTime, Tuning.StallSeconds))
 	{
 		Finish(ERammsCurbPhase::Faulted,
 			FString::Printf(TEXT("stalled during %s: commanded %.1f cm/s, but the chassis moved at %.1f cm/s for %.1f s "
 								 "(wheels slipping, or something holding it)"),
-				*Status, DriveSpeed, Telemetry->Motion.GetSpeed(), Drive->Stall.GetSeconds()));
+				*Status, DriveSpeed, Telemetry->motion.get_speed(), Drive->stall.get_seconds()));
 		return;
 	}
 
@@ -7451,7 +7491,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	// The plan of a crossing begun on the move.
 	if (bAwaitingPlan)
 	{
-		if (ReplanTask && ReplanTask->IsReady())
+		if (ReplanTask && ReplanTask->is_ready())
 		{
 			TakeCrossingPlan();
 			if (!IsNegotiating())
@@ -7518,10 +7558,10 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 				}
 				// (At the rates the plan coming and its run level in and brake with.)
 				const FRammsCurbTuning Crossing = CrossingTuning();
-				const float			   LevelIn = RammsCurb::AwaitingLevelInSeconds(FVector2D(MeasuredPitchDeg, MeasuredRollDeg).Size(),
+				const float			   LevelIn = rammp::curb::awaiting_level_in_seconds(FVector2D(MeasuredPitchDeg, MeasuredRollDeg).Size(),
 							   Crossing.TiltRateDegPerSec, Crossing.TiltAccelDegPerSec2, EffectiveServoLagSeconds(),
-					   bCornersUp ? RammsCurb::LevelInCornersDownSeconds : 0.0f);
-				DriveSpeed = RammsCurb::AwaitingLevelInStep(DriveSpeed, static_cast<float>(LevelRoom), LevelIn, Crossing.Deceleration, DeltaTime);
+					   bCornersUp ? rammp::curb::kLevelInCornersDownSeconds : 0.0f);
+				DriveSpeed = rammp::curb::awaiting_level_in_step(DriveSpeed, static_cast<float>(LevelRoom), LevelIn, Crossing.Deceleration, DeltaTime);
 			}
 			// The rider's stick: let go, braked to rest; held part way, slowed to
 			// its share of the drive speed -- at Deceleration either way.
@@ -7540,9 +7580,9 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	}
 
 	// Before any wheel has begun to cross: look at the terrain again every
-	// RedetectEveryCm, and re-plan off the game thread when it has moved; for as
+	// kRedetectEveryCm, and re-plan off the game thread when it has moved; for as
 	// long as the far side is unconfirmed, too.
-	if (bTerrainDetected && (!Executor->HasCrossingBegun() || bFarDepthPending))
+	if (bTerrainDetected && (!Executor->has_crossing_begun() || bFarDepthPending))
 	{
 		LookAgain(false);
 		if (!IsNegotiating())
@@ -7550,7 +7590,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 			return;
 		}
 	}
-	if (bReplanning && ReplanTask && ReplanTask->IsReady())
+	if (bReplanning && ReplanTask && ReplanTask->is_ready())
 	{
 		TakePerWheelReplan();
 		if (!IsNegotiating())
@@ -7564,17 +7604,17 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	double CommitCap = TNumericLimits<double>::Max();
 	if (bFarDepthPending)
 	{
-		const double SNow = Executor->GetS();
-		CommitCap = RammsCurb::BrakingSpeed(
-			RammsCurb::LagBrakingDistance(static_cast<float>(PerWheelCommitS - SNow), MeasuredWheelSpeed(), RammsCurb::DriveLagSeconds),
+		const double SNow = Executor->get_s();
+		CommitCap = rammp::curb::braking_speed(
+			rammp::curb::lag_braking_distance(static_cast<float>(PerWheelCommitS - SNow), MeasuredWheelSpeed(), rammp::curb::kDriveLagSeconds),
 			Tuning.Deceleration);
-		Executor->SetExternalCap(CommitCap);
+		Executor->set_external_cap(CommitCap);
 		const bool			   bHeld = PerWheelCommitS - SNow <= FarDepthStopCm;
-		const float			   ChassisSpeed = Telemetry ? Telemetry->Motion.GetSpeed() : 0.0f;
-		const RammsCurb::ERest Rest = Drive ? Drive->CommitRest.Tick(bHeld, ChassisSpeed, Telemetry && Telemetry->Motion.IsFull(), DeltaTime,
-												  FarDepthStoppedCmS, FarDepthRestSeconds)
-											: RammsCurb::ERest::Moving;
-		if (Rest != RammsCurb::ERest::Moving)
+		const float				ChassisSpeed = Telemetry ? Telemetry->motion.get_speed() : 0.0f;
+		const rammp::curb::Rest Rest = Drive ? Drive->commit_rest.tick(bHeld, ChassisSpeed, Telemetry && Telemetry->motion.is_full(), DeltaTime,
+										   FarDepthStoppedCmS, FarDepthRestSeconds)
+											 : rammp::curb::Rest::MOVING;
+		if (Rest != rammp::curb::Rest::MOVING)
 		{
 			LookAgain(true);
 			if (!IsNegotiating())
@@ -7590,21 +7630,21 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	}
 	else
 	{
-		Executor->SetExternalCap(TNumericLimits<double>::Max());
+		Executor->set_external_cap(TNumericLimits<double>::Max());
 	}
 
 	// The executor: wheel states, leg commands, the speed -- and its runtime
 	// checks, on the terrain traced ahead of and under every wheel.
-	RammsCurb::FExecMeasure M;
+	rammp::curb::ExecMeasure M;
 	ReadLegEfforts(DeltaTime);
 	GatherExecMeasure(DeltaTime, M);
 	RecordDebugProbes(M);
-	RammsCurb::FExecCommand Cmd;
-	Executor->SetOperator(StickScale, bStickPaused);
-	Executor->Tick(M, *Level, Cmd);
-	CommandPerWheelLegs(Cmd.LegZ, Cmd.LegX);
+	rammp::curb::ExecCommand Cmd;
+	Executor->set_operator(StickScale, bStickPaused);
+	Executor->tick(M, *Level, Cmd);
+	CommandPerWheelLegs(RammsCurb::FromLib(Cmd.leg_z), RammsCurb::FromLib(Cmd.leg_x));
 	ApplyLoadCaps(Cmd);
-	CommandSeat(Cmd.SeatX, DeltaTime);
+	CommandSeat(Cmd.seat_x, DeltaTime);
 	// A re-plan a runtime trigger asks for before any wheel has begun to cross:
 	// the surfaces re-fitted by what the traces found, the heading held the
 	// chassis' own where it turned from the plan's -- undone if the re-plan
@@ -7614,141 +7654,141 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	// once it is not.
 	if (!bReplanning && !bAwaitingPlan)
 	{
-		RammsCurb::FExecutor::FReplanAsk Ask;
-		if (Executor->TakeReplanAsk(Ask))
+		rammp::curb::Executor::ReplanAsk Ask;
+		if (Executor->take_replan_ask(Ask))
 		{
-			ActiveTerrain.Near.Origin.Z += Ask.RefitCm.X;
-			ActiveTerrain.Far.Origin.Z += Ask.RefitCm.Y;
-			ActiveTerrain.EdgePoint.Z += Ask.RefitCm.X;
-			ActiveTerrain.StepHeightCm += static_cast<float>(Ask.RefitCm.Y - Ask.RefitCm.X);
-			PendingRefitCm = Ask.RefitCm;
-			bPendingHeading = Ask.bHeading;
-			if (Ask.bHeading)
+			ActiveTerrain.Near.Origin.Z += Ask.refit_cm.x();
+			ActiveTerrain.Far.Origin.Z += Ask.refit_cm.y();
+			ActiveTerrain.EdgePoint.Z += Ask.refit_cm.x();
+			ActiveTerrain.StepHeightCm += static_cast<float>(Ask.refit_cm.y() - Ask.refit_cm.x());
+			PendingRefitCm = RammsCurb::FromLib(Ask.refit_cm);
+			bPendingHeading = Ask.heading;
+			if (Ask.heading)
 			{
 				PendingHeadingWas = Heading;
 				PendingCrossTrackOriginWas = CrossTrackOrigin;
 				Heading = Horizontal(FVector(ChassisForward.X, ChassisForward.Y, 0.0)).GetSafeNormal();
 				CrossTrackOrigin = ChassisOriginXY;
 			}
-			LaunchPerWheelReplan(Ask.Why);
+			LaunchPerWheelReplan(RammsCurb::FromLib(Ask.why));
 		}
 	}
-	const TArray<RammsCurb::FExecWheel>& Wheels = Executor->GetWheels();
+	const TArray<rammp::curb::ExecWheel>& Wheels = RammsCurb::FromLib(Executor->get_wheels());
 	for (int32 i = 0; i < Legs.Num() && i < Wheels.Num(); ++i)
 	{
 		FLegState& State = LegState[i];
-		State.GoalZ = static_cast<float>(Wheels[i].TargetZ);
-		State.AttitudeDz = static_cast<float>(Wheels[i].AttitudeDz);
-		State.WheelBottom = static_cast<float>(Wheels[i].BottomCm);
-		State.bOnFar = Wheels[i].Plane == 1 || (Wheels[i].State != ERammsCurbWheelState::Planted && Wheels[i].PastEdgeCm >= 0.0);
+		State.GoalZ = static_cast<float>(Wheels[i].target_z);
+		State.AttitudeDz = static_cast<float>(Wheels[i].attitude_dz);
+		State.WheelBottom = static_cast<float>(Wheels[i].bottom_cm);
+		State.bOnFar = Wheels[i].plane == 1 || (Wheels[i].state != rammp::curb::WheelState::PLANTED && Wheels[i].past_edge_cm >= 0.0);
 	}
 	// The chassis height over the surface under its origin, measured and
 	// commanded (GetBaseHeight).
 	{
 		const double Under = ActiveTerrain.SurfaceAt(ChassisOriginXY);
 		MeasuredBaseHeight = static_cast<float>(MeasuredOriginZ - Under);
-		BaseHeightCmd = static_cast<float>(Executor->GetBaseCommand() - Under);
+		BaseHeightCmd = static_cast<float>(Executor->get_base_command() - Under);
 		CorridorShiftCmd = 0.0f;
 	}
-	TArray<FString> Lines;
-	Executor->TakeLog(Lines);
-	for (const FString& Line : Lines)
+	std::vector<std::string> Lines;
+	Executor->take_log(Lines);
+	for (const std::string& Line : Lines)
 	{
-		const FString Stamped = FString::Printf(TEXT("t=%5.2fs %s"), Elapsed, *Line);
+		const FString Stamped = FString::Printf(TEXT("t=%5.2fs %s"), Elapsed, *RammsCurb::FromLib(Line));
 		StepLog.Add(Stamped);
 		UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *Stamped);
 	}
-	switch (Executor->GetPhase())
+	switch (Executor->get_phase())
 	{
-		case RammsCurb::EExecPhase::Approach:
+		case rammp::curb::ExecPhase::APPROACH:
 			Phase = ERammsCurbPhase::Approach;
 			break;
-		case RammsCurb::EExecPhase::Prepare:
+		case rammp::curb::ExecPhase::PREPARE:
 			Phase = ERammsCurbPhase::Prepare;
 			break;
-		case RammsCurb::EExecPhase::Cross:
+		case rammp::curb::ExecPhase::CROSS:
 			Phase = ERammsCurbPhase::Cross;
 			break;
-		case RammsCurb::EExecPhase::Hold:
+		case rammp::curb::ExecPhase::HOLD:
 			Phase = ERammsCurbPhase::Hold;
 			break;
-		case RammsCurb::EExecPhase::Settle:
+		case rammp::curb::ExecPhase::SETTLE:
 			Phase = ERammsCurbPhase::Settle;
 			break;
-		case RammsCurb::EExecPhase::Halted:
+		case rammp::curb::ExecPhase::HALTED:
 			// A runtime check faulted (below).
 			break;
 		default:
 			Phase = ERammsCurbPhase::Settle;
 			break;
 	}
-	Status = Executor->GetStatus();
+	Status = RammsCurb::FromLib(Executor->get_status());
 	// Paused by the rider's stick: whatever the executor is at (before Done, or
 	// a fault), the crossing waits on the rider. Finishing in place, its phase
 	// is the executor's (crossing, settling), and the rider's line says what it
 	// does and that the stick takes over at the end.
-	const bool bFinishingInPlace = Executor->IsFinishingInPlace();
-	if (bStickPaused && Executor->GetPhase() != RammsCurb::EExecPhase::Halted && Executor->GetPhase() != RammsCurb::EExecPhase::Done)
+	const bool bFinishingInPlace = Executor->is_finishing_in_place();
+	if (bStickPaused && Executor->get_phase() != rammp::curb::ExecPhase::HALTED && Executor->get_phase() != rammp::curb::ExecPhase::DONE)
 	{
 		Phase = ERammsCurbPhase::Paused;
 		Status = StickWhy;
 	}
-	else if (bFinishingInPlace && !StickWhy.IsEmpty() && Executor->GetPhase() != RammsCurb::EExecPhase::Halted
-		&& Executor->GetPhase() != RammsCurb::EExecPhase::Done)
+	else if (bFinishingInPlace && !StickWhy.IsEmpty() && Executor->get_phase() != rammp::curb::ExecPhase::HALTED
+		&& Executor->get_phase() != rammp::curb::ExecPhase::DONE)
 	{
 		Status = StickWhy;
 	}
 	// Done with the stick pulled back: not handed back -- the mode handed back
 	// to would reverse the robot at once, over the curb it has just crossed --
 	// but held here, at rest, until the stick leaves back (below).
-	const bool bHandBackWait = Executor->GetPhase() == RammsCurb::EExecPhase::Done && Stick.bRequired && Drive && RammsCurb::HandBackWaits(Drive->Stick);
+	const bool bHandBackWait = Executor->get_phase() == rammp::curb::ExecPhase::DONE && Stick.bRequired && Drive && rammp::curb::hand_back_waits(Drive->stick);
 	if (bHandBackWait)
 	{
-		Status = RammsCurb::HandBackWaitWhy();
+		Status = RammsCurb::FromLib(rammp::curb::hand_back_wait_why());
 	}
 	if (Telemetry)
 	{
-		const RammsCurb::FExecCounts& C = Executor->GetCounts();
-		for (; CountedHolds < C.Holds; ++CountedHolds)
+		const rammp::curb::ExecCounts& C = Executor->get_counts();
+		for (; CountedHolds < C.holds; ++CountedHolds)
 		{
-			Telemetry->Stats.AddHold();
+			Telemetry->stats.add_hold();
 		}
-		for (; CountedPlannedStops < C.PlannedStops; ++CountedPlannedStops)
+		for (; CountedPlannedStops < C.planned_stops; ++CountedPlannedStops)
 		{
-			Telemetry->Stats.AddPlannedStop();
+			Telemetry->stats.add_planned_stop();
 		}
 	}
 	// The next tick is taken to be as long as this one.
 	PredictLegRates(DeltaTime);
-	DriveSpeed = static_cast<float>(Cmd.DriveSpeed);
-	const float YawRate = PerWheelSteering(DeltaTime, FMath::Min(Executor->GetDiag().Braking, CommitCap));
+	DriveSpeed = static_cast<float>(Cmd.drive_speed);
+	const float YawRate = PerWheelSteering(DeltaTime, FMath::Min(Executor->get_diag().braking, CommitCap));
 	// Held still (the command at rest: a level-in standing still, a planned
 	// stop, a hold, a cap at zero; paused, or finishing in place, to the end of
 	// Settle -- and done, waiting for the stick to leave back): the chassis
 	// held where it was when that began, the wheels rolling as the legs move
 	// the base over them.
 	float	   WheelSpeed = DriveSpeed;
-	const auto ExecPhase = Executor->GetPhase();
+	const auto ExecPhase = Executor->get_phase();
 	const bool bStickStopped = bStickPaused || bFinishingInPlace || bHandBackWait;
-	const bool bStill = CVarRammsCurbRestHold.GetValueOnGameThread() != 0 && Telemetry && Telemetry->Motion.HasSample() && Cmd.DriveSpeed <= 0.0
-		&& (ExecPhase == RammsCurb::EExecPhase::Prepare || ExecPhase == RammsCurb::EExecPhase::Cross || ExecPhase == RammsCurb::EExecPhase::Hold
+	const bool bStill = CVarRammsCurbRestHold.GetValueOnGameThread() != 0 && Telemetry && Telemetry->motion.has_sample() && Cmd.drive_speed <= 0.0
+		&& (ExecPhase == rammp::curb::ExecPhase::PREPARE || ExecPhase == rammp::curb::ExecPhase::CROSS || ExecPhase == rammp::curb::ExecPhase::HOLD
 			|| (bStickStopped
-				&& (ExecPhase == RammsCurb::EExecPhase::Approach || ExecPhase == RammsCurb::EExecPhase::Settle || ExecPhase == RammsCurb::EExecPhase::Done)));
+				&& (ExecPhase == rammp::curb::ExecPhase::APPROACH || ExecPhase == rammp::curb::ExecPhase::SETTLE || ExecPhase == rammp::curb::ExecPhase::DONE)));
 	if (bStill)
 	{
-		const FVector2D At = Telemetry->Motion.GetPosition();
+		const FVector2D At = RammsCurb::FromLib(Telemetry->motion.get_position());
 		// Paused by the rider (or finishing in place), held where the chassis
 		// comes to rest, not where the command reached 0: the chassis runs on a
 		// drive lag past that, and held there it would be rolled back after every
 		// pause. Followed forward only: rolling back, it is brought back to where
 		// it stopped.
-		const bool bSettling = bStickStopped && Telemetry->Motion.IsFull() && Telemetry->Motion.GetSpeed() >= RammsCurb::StopSpeedCmS;
+		const bool bSettling = bStickStopped && Telemetry->motion.is_full() && Telemetry->motion.get_speed() >= rammp::curb::kStopSpeedCmS;
 		if (!bRestHold || bSettling)
 		{
 			bRestHold = true;
 			RestHoldAt = At;
 		}
-		WheelSpeed = static_cast<float>(RammsCurb::RestHoldSpeed(FVector2D::DotProduct(At - RestHoldAt, FVector2D(Heading.X, Heading.Y).GetSafeNormal())));
+		WheelSpeed = static_cast<float>(rammp::curb::rest_hold_speed(FVector2D::DotProduct(At - RestHoldAt, FVector2D(Heading.X, Heading.Y).GetSafeNormal())));
 	}
 	else
 	{
@@ -7756,18 +7796,18 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	}
 	// Paused by the rider (or done, waiting for the stick to leave back) with
 	// nothing moving -- at rest, no wheel lifting, landing or taking load, the
-	// level-in done or not begun -- for PauseHoldSeconds: every wheel held
+	// level-in done or not begun -- for kPauseHoldSeconds: every wheel held
 	// where it stands, braked where it has a brake, until the stick takes the
 	// robot on.
-	bool bQuiet = (bStickPaused || bHandBackWait) && bStill && Telemetry->Motion.IsFull()
-		&& FMath::Abs(Telemetry->Motion.GetSpeed()) < RammsCurb::StopSpeedCmS && (!Executor->HasLevelInBegun() || Level->bLevelled);
-	for (const RammsCurb::FExecWheel& W : Executor->GetWheels())
+	bool bQuiet = (bStickPaused || bHandBackWait) && bStill && Telemetry->motion.is_full()
+		&& FMath::Abs(Telemetry->motion.get_speed()) < rammp::curb::kStopSpeedCmS && (!Executor->has_level_in_begun() || Level->levelled);
+	for (const rammp::curb::ExecWheel& W : Executor->get_wheels())
 	{
-		bQuiet = bQuiet && W.State != ERammsCurbWheelState::Lifting && W.State != ERammsCurbWheelState::Planting
-			&& W.State != ERammsCurbWheelState::Loading;
+		bQuiet = bQuiet && W.state != rammp::curb::WheelState::LIFTING && W.state != rammp::curb::WheelState::PLANTING
+			&& W.state != rammp::curb::WheelState::LOADING;
 	}
 	PausedStillSeconds = bQuiet ? PausedStillSeconds + DeltaTime : 0.0;
-	if (PausedStillSeconds >= RammsCurb::PauseHoldSeconds)
+	if (PausedStillSeconds >= rammp::curb::kPauseHoldSeconds)
 	{
 		if (!bHoldingWheels)
 		{
@@ -7780,15 +7820,15 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 		CommandWheels(WheelSpeed, YawRate, static_cast<float>(SpeedTrim), static_cast<float>(LateralCmd));
 	}
 	RecordRunTick(DeltaTime, LegError);
-	if (Executor->HasFault())
+	if (Executor->has_fault())
 	{
 		// A runtime check: the executor has halted itself; it brakes the robot
 		// to rest from here (StepStopping), naming the check.
-		bFaultSafety = Executor->IsSafetyFault();
-		Finish(ERammsCurbPhase::Faulted, Executor->GetFaultWhy());
+		bFaultSafety = Executor->is_safety_fault();
+		Finish(ERammsCurbPhase::Faulted, RammsCurb::FromLib(Executor->get_fault_why()));
 		return;
 	}
-	if (Executor->GetPhase() == RammsCurb::EExecPhase::Done)
+	if (Executor->get_phase() == rammp::curb::ExecPhase::DONE)
 	{
 		if (bHandBackWait)
 		{
@@ -7818,13 +7858,13 @@ void URammsCurbNegotiationController::UpdateWheelSurfaces(float DeltaTime)
 	{
 		return;
 	}
-	const FVector2D Bias = Level ? Level->GetBias() : FVector2D::ZeroVector;
+	const FVector2D Bias = Level ? RammsCurb::FromLib(Level->get_bias()) : FVector2D::ZeroVector;
 	// Each wheel where it will be a servo lag from now, so the legs follow the
 	// terrain without falling behind it (none while planning: nothing moves).
 	const float		Ahead = DeltaTime > 0.0f ? DriveSpeed * EffectiveServoLagSeconds() : 0.0f;
 	const FVector2D Forward(ChassisForward.X, ChassisForward.Y);
 
-	TArray<RammsCurb::FTerrainLeg, TInlineAllocator<8>> Wheels;
+	TArray<rammp::curb::TerrainLeg, TInlineAllocator<8>> Wheels;
 	TArray<double, TInlineAllocator<8>>					Offsets;
 	Wheels.SetNum(Legs.Num());
 	Offsets.SetNum(Legs.Num());
@@ -7832,17 +7872,17 @@ void URammsCurbNegotiationController::UpdateWheelSurfaces(float DeltaTime)
 	{
 		const FRammsCurbLeg&	Leg = Legs[i];
 		const FLegState&		State = LegState[i];
-		RammsCurb::FTerrainLeg& W = Wheels[i];
+		rammp::curb::TerrainLeg& W = Wheels[i];
 		const FAxleGoal			Goal = LegGoal(i);
-		W.XY = FVector2D(State.WheelWorld.X, State.WheelWorld.Y) + Forward * Ahead;
+		W.xy = RammsCurb::ToLib(FVector2D(State.WheelWorld.X, State.WheelWorld.Y) + Forward * Ahead);
 		// A lifted wheel counts the surface under it; a planted one the one
 		// its step says it stands on (near until its axle crosses, far after).
-		W.bFar = Goal.Goal == ELegGoal::Swing ? ActiveTerrain.DistancePastEdge(W.XY) >= 0.0 : Goal.bFar;
-		W.RadiusCm = Leg.WheelRadiusCm;
-		W.ContactWidthCm = RammsCurb::ContactWidth(Leg.TyreWidthCm, Leg.ContactWidthCm);
-		W.RollDirection = RollDirectionOf(Leg, ChassisForward);
+		W.far_side = Goal.Goal == ELegGoal::Swing ? ActiveTerrain.DistancePastEdge(RammsCurb::FromLib(W.xy)) >= 0.0 : Goal.bFar;
+		W.radius_cm = Leg.WheelRadiusCm;
+		W.contact_width_cm = rammp::curb::contact_width(Leg.TyreWidthCm, Leg.ContactWidthCm);
+		W.roll_direction = RammsCurb::ToLib(RollDirectionOf(Leg, ChassisForward));
 	}
-	TerrainReference = RammsCurb::TerrainOffsets(ActiveTerrain, Wheels, GroundZ, PlanStepHeight, Bias, Offsets);
+	TerrainReference = rammp::curb::terrain_offsets(RammsCurb::ToLib(ActiveTerrain), RammsCurb::ToLib(Wheels), GroundZ, PlanStepHeight, RammsCurb::ToLib(Bias), RammsCurb::ToLib(Offsets));
 	// The chassis follows the reference no faster than it may rise or sink; a
 	// plan (no time) leaves it where BuildPlan put it.
 	if (DeltaTime > 0.0f)
@@ -7858,11 +7898,11 @@ void URammsCurbNegotiationController::UpdateWheelSurfaces(float DeltaTime)
 		const FRammsCurbLeg&   Leg = Legs[i];
 		FLegState&			   State = LegState[i];
 		const FAxleGoal		   Goal = LegGoal(i);
-		const bool			   bFar = Wheels[i].bFar;
+		const bool			   bFar = Wheels[i].far_side;
 		const FRammsCurbPlane& Plane = bFar ? ActiveTerrain.Far : ActiveTerrain.Near;
 		const float			   PlaneBias = static_cast<float>(bFar ? Bias.Y : Bias.X);
-		const double		   Rho = RammsCurb::WheelCentreHeight(Leg.WheelRadiusCm, Wheels[i].ContactWidthCm, Plane.Gradient,
-					  Wheels[i].RollDirection);
+		const double		   Rho = rammp::curb::wheel_centre_height(Leg.WheelRadiusCm, Wheels[i].contact_width_cm, RammsCurb::ToLib(Plane.Gradient),
+					  Wheels[i].roll_direction);
 		State.bOnFar = bFar;
 		if (!State.bHasWorld)
 		{
@@ -7878,7 +7918,7 @@ void URammsCurbNegotiationController::UpdateWheelSurfaces(float DeltaTime)
 				// Carried clear of the terrain on its way (SwingCentreZ), over
 				// the world: against the commanded reference, which moves.
 				const double LevelZ = Goal.Level + Leg.WheelRadiusCm + Tuning.SwingClearance;
-				const double Clear = SwingCentreZ(i, Wheels[i].XY, ToLandCm(i)) - GroundZ;
+				const double Clear = SwingCentreZ(i, RammsCurb::FromLib(Wheels[i].xy), ToLandCm(i)) - GroundZ;
 				State.TerrainOffset = static_cast<float>(Clear - TerrainReferenceCmd - LevelZ);
 				break;
 			}
@@ -7894,8 +7934,8 @@ void URammsCurbNegotiationController::UpdateWheelSurfaces(float DeltaTime)
 	}
 	if (Level && DeltaTime > 0.0f)
 	{
-		Level->NearBias.Tick(NearResiduals, DeltaTime);
-		Level->FarBias.Tick(FarResiduals, DeltaTime);
+		Level->near_bias.tick(RammsCurb::ToLib(NearResiduals), DeltaTime);
+		Level->far_bias.tick(RammsCurb::ToLib(FarResiduals), DeltaTime);
 	}
 }
 
@@ -7903,7 +7943,7 @@ double URammsCurbNegotiationController::ClearBottomZ(int32 LegIndex) const
 {
 	const FLegState& State = LegState[LegIndex];
 	const FVector2D	 P(State.WheelWorld.X, State.WheelWorld.Y);
-	const FVector2D	 Bias = Level ? Level->GetBias() : FVector2D::ZeroVector;
+	const FVector2D	 Bias = Level ? RammsCurb::FromLib(Level->get_bias()) : FVector2D::ZeroVector;
 	const double	 Half = 0.5 * Tuning.SwingClearance;
 	if (ActiveProfile.StepHeightCm > 0.0f)
 	{
@@ -7946,11 +7986,11 @@ void URammsCurbNegotiationController::UpdateAttitude(float DeltaTime)
 				++Planted;
 			}
 		}
-		bIntegrate = Planted >= RammsCurb::MinPlantedForIntegral && !bLoading;
+		bIntegrate = Planted >= rammp::curb::kMinPlantedForIntegral && !bLoading;
 	}
 	// The per-axle gait holds the base level: a planned attitude of 0.
-	const FVector2D Correction = Level->TickAttitude(FVector2D(MeasuredPitchDeg, MeasuredRollDeg), FVector2D::ZeroVector, DeltaTime,
-		bIntegrate, Tuning);
+	const FVector2D Correction = RammsCurb::FromLib(
+		Level->tick_attitude(rammp::Vec2d(MeasuredPitchDeg, MeasuredRollDeg), rammp::Vec2d{}, DeltaTime, bIntegrate, RammsCurb::ToLib(Tuning)));
 
 	// Each support leg's share: a pure rotation about their middle.
 	TArray<FVector2D, TInlineAllocator<8>> XY;
@@ -7962,7 +8002,7 @@ void URammsCurbNegotiationController::UpdateAttitude(float DeltaTime)
 		Support.Add(LegGoal(i).Goal == ELegGoal::Support);
 	}
 	Dz.Init(0.0f, Legs.Num());
-	RammsCurb::AttitudeOffsets(XY, Support, Correction, Dz);
+	rammp::curb::attitude_offsets(RammsCurb::ToLib(XY), RammsCurb::ToLib(Support), RammsCurb::ToLib(Correction), RammsCurb::ToLib(Dz));
 	for (int32 i = 0; i < Legs.Num(); ++i)
 	{
 		LegState[i].AttitudeDz = Dz[i];
@@ -8019,22 +8059,22 @@ void URammsCurbNegotiationController::UpdateCorridor(float DeltaTime)
 
 void URammsCurbNegotiationController::UpdateLevelIn()
 {
-	if (!Level || Level->bLevelled || LegState.Num() != Legs.Num())
+	if (!Level || Level->levelled || LegState.Num() != Legs.Num())
 	{
 		return;
 	}
 	// Under way once the first Prepare has begun; the support legs' commands
 	// where the terrain wants them; then the attitude loop trims the base
-	// level (RammsCurb::FLevelState::TickLevelIn).
+	// level (rammp::curb::LevelState::tick_level_in).
 	bool bCaughtUp = true;
 	for (int32 i = 0; i < Legs.Num() && bCaughtUp; ++i)
 	{
 		bCaughtUp = LegGoal(i).Goal != ELegGoal::Support || FMath::Abs(LegState[i].CmdZ - LegState[i].GoalZ) <= CaughtUpCm;
 	}
-	const bool		bWasActive = Level->bAttitudeActive;
-	const bool		bDone = Level->TickLevelIn(StepIndex >= 1, bCaughtUp);
-	const FVector2D Attitude = Level->FilteredAttitudeDeg;
-	if (Level->bAttitudeActive && !bWasActive)
+	const bool		bWasActive = Level->attitude_active;
+	const bool		bDone = Level->tick_level_in(StepIndex >= 1, bCaughtUp);
+	const FVector2D Attitude = RammsCurb::FromLib(Level->filtered_attitude_deg);
+	if (Level->attitude_active && !bWasActive)
 	{
 		const FString Line = FString::Printf(TEXT("t=%5.2fs levelling in: legs on the terrain, pitch %+.2f, roll %+.2f deg; the "
 												  "attitude loop takes the rest"),
@@ -8053,7 +8093,7 @@ void URammsCurbNegotiationController::UpdateLevelIn()
 
 float URammsCurbNegotiationController::LevelInSeconds() const
 {
-	if (!Level || Level->bLevelled)
+	if (!Level || Level->levelled)
 	{
 		return 0.0f;
 	}
@@ -8069,7 +8109,7 @@ float URammsCurbNegotiationController::LevelInSeconds() const
 		const FLegState& State = LegState[i];
 		if (LegGoal(i).Goal == ELegGoal::Support)
 		{
-			Seconds = FMath::Max(Seconds, RammsCurb::LegMoveSeconds(State.GoalZ - State.CmdZ, Tuning.LegSpeed, State.MeasuredZ - State.CmdZ, EffectiveServoLagSeconds(), 0.5f * Tuning.SettleTolerance));
+			Seconds = FMath::Max(Seconds, rammp::curb::leg_move_seconds(State.GoalZ - State.CmdZ, Tuning.LegSpeed, State.MeasuredZ - State.CmdZ, EffectiveServoLagSeconds(), 0.5f * Tuning.SettleTolerance));
 		}
 	}
 	return Seconds;
@@ -8077,7 +8117,7 @@ float URammsCurbNegotiationController::LevelInSeconds() const
 
 float URammsCurbNegotiationController::LateLevelCap() const
 {
-	if (!Level || Level->bLevelled || Steps.Num() < 2 || !Steps.IsValidIndex(StepIndex))
+	if (!Level || Level->levelled || Steps.Num() < 2 || !Steps.IsValidIndex(StepIndex))
 	{
 		return TNumericLimits<float>::Max();
 	}
@@ -8087,8 +8127,8 @@ float URammsCurbNegotiationController::LateLevelCap() const
 	const float Gate = StepIndex == 0 ? FMath::Max(0.0f, Steps[0].ApproachTo - AxleProgress(ERammsCurbAxle::Front)) : 0.0f;
 	// The chassis runs a lag behind its command: braked on the raw distance
 	// it would come to rest past the line, by that lag times its speed.
-	return RammsCurb::LateLevelSpeed(Distance, ActiveTerrain.ApproachAngleDeg, Gate, LevelInSeconds(), Tuning.Deceleration,
-		MeasuredWheelSpeed(), RammsCurb::DriveLagSeconds);
+	return rammp::curb::late_level_speed(Distance, ActiveTerrain.ApproachAngleDeg, Gate, LevelInSeconds(), Tuning.Deceleration,
+		MeasuredWheelSpeed(), rammp::curb::kDriveLagSeconds);
 }
 
 void URammsCurbNegotiationController::TickComponent(float DeltaTime, ELevelTick TickType,
@@ -8364,12 +8404,12 @@ void URammsCurbNegotiationController::TrackChassisMotion()
 		}
 		Now = World->GetTimeSeconds();
 	}
-	Telemetry->Motion.Add(Now, Centre, Forward);
+	Telemetry->motion.add(Now, RammsCurb::ToLib(Centre), RammsCurb::ToLib(Forward));
 	FTransform Platform;
 	if (Seat.IsSet() && !Seat.TiltMotor.IsNone() && Base->GetMotorTransform(Seat.TiltMotor, Platform))
 	{
 		const FVector At = Platform.GetLocation();
-		Telemetry->Rider.Add(Now, FVector2D(At.X, At.Y), Forward);
+		Telemetry->rider.add(Now, rammp::Vec2d(At.X, At.Y), RammsCurb::ToLib(Forward));
 	}
 }
 
@@ -8384,11 +8424,11 @@ float URammsCurbNegotiationController::AdvanceLegLag(float DeltaTime)
 	{
 		FLegState&		State = LegState[i];
 		const FVector2D Before(State.LagX, State.LagZ);
-		State.LagZ = RammsCurb::LagStep(State.LagZ, State.CmdZ, DeltaTime, Tau);
+		State.LagZ = rammp::curb::lag_step(State.LagZ, State.CmdZ, DeltaTime, Tau);
 		float Error = FMath::Abs(State.MeasuredZ - State.LagZ);
 		if (State.FiveBar)
 		{
-			State.LagX = RammsCurb::LagStep(State.LagX, State.CmdX, DeltaTime, Tau);
+			State.LagX = rammp::curb::lag_step(State.LagX, State.CmdX, DeltaTime, Tau);
 			Error = FMath::Sqrt(FMath::Square(Error) + FMath::Square(State.MeasuredX - State.LagX));
 		}
 		else if (Legs[i].Kind == ERammsCurbLegKind::FourBar)
@@ -8412,7 +8452,7 @@ bool URammsCurbNegotiationController::MeasureSwingClearance(float& OutCm) const
 	{
 		return false;
 	}
-	const bool	   bPerWheel = bPerWheelCrossing && Executor && Executor->IsRunning() && Executor->GetWheels().Num() == Legs.Num();
+	const bool	   bPerWheel = bPerWheelCrossing && Executor && Executor->is_running() && Executor->get_wheels().size() == Legs.Num();
 	ERammsCurbAxle CarriedAxle = ERammsCurbAxle::Front;
 	if (!bPerWheel)
 	{
@@ -8431,7 +8471,7 @@ bool URammsCurbNegotiationController::MeasureSwingClearance(float& OutCm) const
 	for (int32 i = 0; i < Legs.Num(); ++i)
 	{
 		const FLegState& State = LegState[i];
-		const bool		 bCarried = bPerWheel ? Executor->GetWheels()[i].State == ERammsCurbWheelState::Clear : Legs[i].Axle == CarriedAxle;
+		const bool		 bCarried = bPerWheel ? Executor->get_wheels()[i].state == rammp::curb::WheelState::CLEAR : Legs[i].Axle == CarriedAxle;
 		if (!bCarried || !State.bHasWorld)
 		{
 			continue;
@@ -8469,7 +8509,7 @@ bool URammsCurbNegotiationController::MeasureStabilityMargin(float& OutCm) const
 	{
 		return false;
 	}
-	OutCm = static_cast<float>(Reading.Margin.DynamicCm);
+	OutCm = static_cast<float>(Reading.Margin.dynamic_cm);
 	return true;
 }
 
@@ -8482,47 +8522,48 @@ bool URammsCurbNegotiationController::MeasureStability(RammsCurb::FStabilityRead
 	// each where its tread, as the chassis tilts it, meets the surface it
 	// stands on; braking or speeding up along the chassis' heading.
 	Out = RammsCurb::FStabilityReading();
-	if (!Model || Model->Legs.Num() != Legs.Num() || LegState.Num() != Legs.Num())
+	if (!Model || Model->legs.size() != Legs.Num() || LegState.Num() != Legs.Num())
 	{
 		return false;
 	}
 	Out.bCrossing = true;
-	Out.Frame.Origin = ChassisOriginWorld;
-	Out.Frame.X = ChassisAxisX;
-	Out.Frame.Y = ChassisAxisY;
-	Out.Frame.Z = ChassisAxisZ;
+	Out.Frame.origin = RammsCurb::ToLib(ChassisOriginWorld);
+	Out.Frame.x = RammsCurb::ToLib(ChassisAxisX);
+	Out.Frame.y = RammsCurb::ToLib(ChassisAxisY);
+	Out.Frame.z = RammsCurb::ToLib(ChassisAxisZ);
 	TArray<FVector2D, TInlineAllocator<8>>				   XZ;
-	TArray<RammsCurb::FMeasuredWheel, TInlineAllocator<8>> Wheels;
+	TArray<rammp::curb::MeasuredWheel, TInlineAllocator<8>> Wheels;
 	for (int32 i = 0; i < Legs.Num(); ++i)
 	{
 		const FLegState& State = LegState[i];
 		XZ.Add(FVector2D(State.MeasuredX, State.MeasuredZ));
-		RammsCurb::FMeasuredWheel& W = Wheels.AddDefaulted_GetRef();
-		W.Centre = State.WheelWorld;
-		W.bSupport = State.bHasWorld && IsLegPlanted(i);
-		W.Gradient = (State.bOnFar ? ActiveTerrain.Far : ActiveTerrain.Near).Gradient;
-		Out.Support.Add(W.bSupport);
+		rammp::curb::MeasuredWheel& W = Wheels.AddDefaulted_GetRef();
+		W.centre = RammsCurb::ToLib(State.WheelWorld);
+		W.support = State.bHasWorld && IsLegPlanted(i);
+		W.gradient = RammsCurb::ToLib((State.bOnFar ? ActiveTerrain.Far : ActiveTerrain.Near).Gradient);
+		Out.Support.Add(W.support);
 	}
 	MeasuredSeat(Out.Seat);
 	// (The running crossing's, as its plan and executor take them -- the
 	// slider moved since shapes the next crossing.)
 	FVector2D MarginDyn = RammsCurb::MarginDynamics(Tuning, IsNegotiating() ? (bPerWheelCrossing ? CrossingTuning() : Tuning) : GetCrossingTuning());
-	if (bPerWheelCrossing && Executor && Executor->IsRunning())
+	if (bPerWheelCrossing && Executor && Executor->is_running())
 	{
-		const RammsCurb::FPlannerInput& EIn = Executor->GetInput();
-		MarginDyn = FVector2D(FMath::Max(static_cast<double>(EIn.Tuning.Acceleration), EIn.MarginAcceleration),
-			FMath::Max(static_cast<double>(EIn.Tuning.Deceleration), EIn.MarginDeceleration));
+		const rammp::curb::PlannerInput& EIn = Executor->get_input();
+		MarginDyn = FVector2D(FMath::Max(static_cast<double>(EIn.tuning.acceleration), EIn.margin_acceleration),
+			FMath::Max(static_cast<double>(EIn.tuning.deceleration), EIn.margin_deceleration));
 	}
 	Out.Heading = FVector2D(ChassisForward.X, ChassisForward.Y);
 	Out.Acceleration = MarginDyn.X;
 	Out.Deceleration = MarginDyn.Y;
-	Out.Margin = RammsCurb::MeasuredMargin(*Model, Out.Frame, XZ, Wheels, Out.Seat, Out.Heading, Out.Acceleration, Out.Deceleration, &Out.Contacts);
+	Out.Margin = rammp::curb::measured_margin(*Model, Out.Frame, RammsCurb::ToLib(XZ), RammsCurb::ToLib(Wheels), Out.Seat, RammsCurb::ToLib(Out.Heading),
+		Out.Acceleration, Out.Deceleration, &Out.Contacts);
 	if (bSeatAtZero)
 	{
 		Out.MarginSeatAtZero =
-			RammsCurb::MeasuredMargin(*Model, Out.Frame, XZ, Wheels, RammsCurb::FMeasuredSeat(), Out.Heading, Out.Acceleration, Out.Deceleration);
+			rammp::curb::measured_margin(*Model, Out.Frame, RammsCurb::ToLib(XZ), RammsCurb::ToLib(Wheels), rammp::curb::MeasuredSeat(), RammsCurb::ToLib(Out.Heading), Out.Acceleration, Out.Deceleration);
 	}
-	Out.bValid = Out.Margin.Support > 0;
+	Out.bValid = Out.Margin.support > 0;
 	return Out.bValid;
 }
 
@@ -8556,7 +8597,7 @@ bool URammsCurbNegotiationController::MeasureIdleStability(RammsCurb::FStability
 		S.IdleSeat = Seat;
 		S.bIdleModel = false;
 		S.IdleModelWhy.Reset();
-		S.IdleModel = RammsCurb::FRobotModel();
+		S.IdleModel = rammp::curb::RobotModel();
 		S.IdleFiveBars.Init(nullptr, Legs.Num());
 		TArray<FVector2D> ZeroPoses;
 		ZeroPoses.Init(FVector2D::ZeroVector, Legs.Num());
@@ -8581,15 +8622,15 @@ bool URammsCurbNegotiationController::MeasureIdleStability(RammsCurb::FStability
 				S.IdleModelWhy = FString::Printf(TEXT("leg '%s': no 5-bar controller named '%s'"), *Legs[i].Name.ToString(), *Legs[i].FiveBarComponent.ToString());
 			}
 		}
-		if (S.IdleModelWhy.IsEmpty() && RammsCurb::BuildRobotModel(Legs, Tuning, ZeroPoses, S.IdleModel, S.IdleModelWhy))
+		if (S.IdleModelWhy.IsEmpty() && rammp::curb::build_robot_model(RammsCurb::ToLib(Legs), RammsCurb::ToLib(Tuning), RammsCurb::ToLib(ZeroPoses), S.IdleModel, RammsCurb::LibOut(S.IdleModelWhy)))
 		{
 			if (Seat.IsSet())
 			{
-				const RammsCurb::FSeatPose Zero = RammsCurb::SeatForward(Seat, FVector2D::ZeroVector);
-				if (Zero.bValid)
+				const rammp::curb::SeatPose Zero = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Seat), rammp::Vec2d{});
+				if (Zero.valid)
 				{
-					RammsCurb::ModelSeatLumps(Seat, Zero.Pivot, S.IdleModel.Seat);
-					S.IdleSeatLinkAngle0 = Zero.LinkAngle;
+					rammp::curb::model_seat_lumps(RammsCurb::GeometryToLib(Seat), Zero.pivot, S.IdleModel.seat);
+					S.IdleSeatLinkAngle0 = Zero.link_angle;
 				}
 			}
 			S.bIdleModel = true;
@@ -8602,7 +8643,7 @@ bool URammsCurbNegotiationController::MeasureIdleStability(RammsCurb::FStability
 				*S.IdleModelWhy);
 		}
 	}
-	if (!S.bIdleModel || S.IdleModel.Legs.Num() != Legs.Num())
+	if (!S.bIdleModel || S.IdleModel.legs.size() != Legs.Num())
 	{
 		return false;
 	}
@@ -8614,12 +8655,12 @@ bool URammsCurbNegotiationController::MeasureIdleStability(RammsCurb::FStability
 	{
 		return false;
 	}
-	Out.Frame = RammsCurb::ChassisFrameFrom(A.Forward, A.PitchRad, A.RollRad, A.SumWorld / A.Count,
-		FVector(A.MeanLocal.X, A.SumWheelY / A.Count, A.MeanLocal.Y));
+	Out.Frame = rammp::curb::chassis_frame_from(RammsCurb::ToLib(A.Forward), A.PitchRad, A.RollRad, RammsCurb::ToLib(A.SumWorld / A.Count),
+		RammsCurb::ToLib(FVector(A.MeanLocal.X, A.SumWheelY / A.Count, A.MeanLocal.Y)));
 
 	// Each leg where its motors put it, its wheel where it is, on the ground where it stands on it.
 	TArray<FVector2D, TInlineAllocator<8>>				   XZ;
-	TArray<RammsCurb::FMeasuredWheel, TInlineAllocator<8>> Wheels;
+	TArray<rammp::curb::MeasuredWheel, TInlineAllocator<8>> Wheels;
 	for (int32 i = 0; i < Legs.Num(); ++i)
 	{
 		const FRammsCurbLeg& Leg = Legs[i];
@@ -8648,29 +8689,29 @@ bool URammsCurbNegotiationController::MeasureIdleStability(RammsCurb::FStability
 			return false;
 		}
 		XZ.Add(At);
-		RammsCurb::FMeasuredWheel& W = Wheels.AddDefaulted_GetRef();
-		W.Centre = Wheel.GetLocation();
+		rammp::curb::MeasuredWheel& W = Wheels.AddDefaulted_GetRef();
+		W.centre = RammsCurb::ToLib(Wheel.GetLocation());
 		// On the ground when its bottom is within the contact tolerance of the surface traced under it; the surface's
 		// slope from the trace too (its normal there), as the crossing takes its contacts' from the terrain it found --
 		// never from the physics, so the model's reading is its own whatever the view compares it with.
 		double	Ground = 0.0;
 		FVector N = FVector::ZeroVector;
-		W.bSupport = TraceSurface(W.Centre, W.Centre.Z + Leg.WheelRadiusCm, W.Centre.Z - Leg.WheelRadiusCm - 100.0, Ground, &N)
-			&& W.Centre.Z - Leg.WheelRadiusCm - Ground <= ContactToleranceCm;
-		W.Gradient = W.bSupport && N.Z > 0.1 ? FVector2D(-N.X / N.Z, -N.Y / N.Z) : FVector2D::ZeroVector;
-		Out.Support.Add(W.bSupport);
+		W.support = TraceSurface(RammsCurb::FromLib(W.centre), W.centre.z() + Leg.WheelRadiusCm, W.centre.z() - Leg.WheelRadiusCm - 100.0, Ground, &N)
+			&& W.centre.z() - Leg.WheelRadiusCm - Ground <= ContactToleranceCm;
+		W.gradient = RammsCurb::ToLib(W.support && N.Z > 0.1 ? FVector2D(-N.X / N.Z, -N.Y / N.Z) : FVector2D::ZeroVector);
+		Out.Support.Add(W.support);
 	}
 
 	// The seat, as MeasuredSeat reads it.
-	if (S.IdleModel.Seat.bHas)
+	if (S.IdleModel.seat.has)
 	{
 		const FVector2D			   Angles(Base->GetMotorValue(Seat.Linkage.ProximalMotorA), Base->GetMotorValue(Seat.Linkage.ProximalMotorB));
-		const RammsCurb::FSeatPose P = RammsCurb::SeatForward(Seat, Angles);
-		if (P.bValid)
+		const rammp::curb::SeatPose P = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Seat), RammsCurb::ToLib(Angles));
+		if (P.valid)
 		{
-			Out.Seat.bValid = true;
-			Out.Seat.Pivot = P.Pivot;
-			Out.Seat.PitchRad = RammsCurb::SeatPlatformPitch(Seat, P.LinkAngle, S.IdleSeatLinkAngle0,
+			Out.Seat.valid = true;
+			Out.Seat.pivot = P.pivot;
+			Out.Seat.pitch_rad = rammp::curb::seat_platform_pitch(RammsCurb::GeometryToLib(Seat), P.link_angle, S.IdleSeatLinkAngle0,
 				Seat.TiltMotor.IsNone() ? 0.0 : static_cast<double>(Base->GetMotorValue(Seat.TiltMotor)));
 		}
 	}
@@ -8678,13 +8719,14 @@ bool URammsCurbNegotiationController::MeasureIdleStability(RammsCurb::FStability
 	Out.Heading = FVector2D(A.Forward.X, A.Forward.Y).GetSafeNormal();
 	Out.Acceleration = MarginDyn.X;
 	Out.Deceleration = MarginDyn.Y;
-	Out.Margin = RammsCurb::MeasuredMargin(S.IdleModel, Out.Frame, XZ, Wheels, Out.Seat, Out.Heading, Out.Acceleration, Out.Deceleration, &Out.Contacts);
+	Out.Margin = rammp::curb::measured_margin(S.IdleModel, Out.Frame, RammsCurb::ToLib(XZ), RammsCurb::ToLib(Wheels), Out.Seat, RammsCurb::ToLib(Out.Heading),
+		Out.Acceleration, Out.Deceleration, &Out.Contacts);
 	if (bSeatAtZero)
 	{
-		Out.MarginSeatAtZero = RammsCurb::MeasuredMargin(S.IdleModel, Out.Frame, XZ, Wheels, RammsCurb::FMeasuredSeat(), Out.Heading,
+		Out.MarginSeatAtZero = rammp::curb::measured_margin(S.IdleModel, Out.Frame, RammsCurb::ToLib(XZ), RammsCurb::ToLib(Wheels), rammp::curb::MeasuredSeat(), RammsCurb::ToLib(Out.Heading),
 			Out.Acceleration, Out.Deceleration);
 	}
-	Out.bValid = Out.Margin.Support > 0;
+	Out.bValid = Out.Margin.support > 0;
 	return Out.bValid;
 }
 
@@ -8694,56 +8736,56 @@ void URammsCurbNegotiationController::RecordRunTick(float DeltaTime, float LegEr
 	{
 		return;
 	}
-	RammsCurb::FRunTick T;
-	T.DeltaSeconds = DeltaTime;
-	T.Elapsed = Elapsed;
-	T.CommandedSpeed = DriveSpeed;
-	T.MeasuredSpeed = Telemetry->Motion.GetSpeed();
-	T.bMeasuredSpeedValid = Telemetry->Motion.IsFull();
-	T.PitchDeg = MeasuredPitchDeg;
-	T.RollDeg = MeasuredRollDeg;
+	rammp::curb::RunTick T;
+	T.delta_seconds = DeltaTime;
+	T.elapsed = Elapsed;
+	T.commanded_speed = DriveSpeed;
+	T.measured_speed = Telemetry->motion.get_speed();
+	T.measured_speed_valid = Telemetry->motion.is_full();
+	T.pitch_deg = MeasuredPitchDeg;
+	T.roll_deg = MeasuredRollDeg;
 	// The gait holds the chassis level once the level-in has brought it there
 	// from the stance the robot drove up in, which the approach holds whatever
 	// its attitude. Until then the attitude is that stance's, or on its way
 	// from it, and no error.
-	T.bAttitudePlanned = Level && Level->bLevelled;
-	if (bPerWheelCrossing && Executor && Executor->IsRunning())
+	T.attitude_planned = Level && Level->levelled;
+	if (bPerWheelCrossing && Executor && Executor->is_running())
 	{
 		// The per-wheel plan's attitude where the robot is (a planned tilt).
-		T.PlannedPitchDeg = static_cast<float>(Executor->GetPlannedAttitude().X);
-		T.PlannedRollDeg = static_cast<float>(Executor->GetPlannedAttitude().Y);
+		T.planned_pitch_deg = static_cast<float>(Executor->get_planned_attitude().x());
+		T.planned_roll_deg = static_cast<float>(Executor->get_planned_attitude().y());
 	}
 	for (const FLegState& State : LegState)
 	{
 		if (FMath::Abs(State.CmdZ - State.InitialZ) > LegMovedCm
 			|| (State.FiveBar && FMath::Abs(State.CmdX - State.InitialX) > LegMovedCm))
 		{
-			T.bLegsMoved = true;
+			T.legs_moved = true;
 			break;
 		}
 	}
-	T.LegErrorCm = LegErrorCm;
+	T.leg_error_cm = LegErrorCm;
 	float Cm = 0.0f;
 	if (MeasureSwingClearance(Cm))
 	{
-		T.SwingClearanceCm = Cm;
+		T.swing_clearance_cm = Cm;
 	}
 	if (MeasureStabilityMargin(Cm))
 	{
-		T.MeasuredMarginCm = Cm;
+		T.measured_margin_cm = Cm;
 		LiveMarginCm = Cm;
 	}
-	if (Telemetry->Motion.HasSample())
+	if (Telemetry->motion.has_sample())
 	{
-		const FVector2D F0 = Telemetry->StartForward;
-		const FVector2D F = Telemetry->Motion.GetForward();
-		const FVector2D D = Telemetry->Motion.GetPosition() - Telemetry->StartPosition;
+		const FVector2D F0 = RammsCurb::FromLib(Telemetry->start_forward);
+		const FVector2D F = RammsCurb::FromLib(Telemetry->motion.get_forward());
+		const FVector2D D = RammsCurb::FromLib(Telemetry->motion.get_position() - Telemetry->start_position);
 		// Towards +Y of the starting heading: its right, in Unreal's frame.
-		T.LateralDriftCm = static_cast<float>(D.Y * F0.X - D.X * F0.Y);
-		T.YawChangeDeg = FMath::FindDeltaAngleDegrees(static_cast<float>(FMath::RadiansToDegrees(FMath::Atan2(F0.Y, F0.X))),
+		T.lateral_drift_cm = static_cast<float>(D.Y * F0.X - D.X * F0.Y);
+		T.yaw_change_deg = FMath::FindDeltaAngleDegrees(static_cast<float>(FMath::RadiansToDegrees(FMath::Atan2(F0.Y, F0.X))),
 			static_cast<float>(FMath::RadiansToDegrees(FMath::Atan2(F.Y, F.X))));
 	}
-	Telemetry->Stats.Tick(T);
+	Telemetry->stats.tick(T);
 }
 
 // --- detection -------------------------------------------------------------------
@@ -8777,14 +8819,14 @@ bool URammsCurbNegotiationController::TraceSurface(const FVector& At, double Abo
 bool URammsCurbNegotiationController::DetectStepAhead(FRammsCurbProfile& OutProfile, FString& OutReason) const
 {
 	FRammsCurbTerrain			Terrain;
-	RammsCurb::FTerrainFitInput In;
+	rammp::curb::TerrainFitInput In;
 	const bool					bFound = DetectTerrain(/*bBeforeStart=*/true, Terrain, OutReason, &In);
 	DetectionText = OutReason;
 	if (!bFound)
 	{
 		return false;
 	}
-	RammsCurb::FillLegacyProfile(Terrain, In.Wheels, In.Origin, In.Heading, OutProfile);
+	rammp::curb::fill_legacy_profile(RammsCurb::ToLib(Terrain), In.wheels, In.origin, In.heading, RammsCurb::LibOut(OutProfile));
 	return true;
 }
 
@@ -8795,9 +8837,9 @@ bool URammsCurbNegotiationController::DetectTerrainAhead(FRammsCurbTerrain& OutT
 	return bFound;
 }
 
-void URammsCurbNegotiationController::GatherTerrainWheels(TArray<RammsCurb::FTerrainWheel>& Out) const
+void URammsCurbNegotiationController::GatherTerrainWheels(std::vector<rammp::curb::TerrainWheel>& Out) const
 {
-	Out.Reset();
+	Out.clear();
 	for (int32 i = 0; i < Legs.Num() && i < LegState.Num(); ++i)
 	{
 		if (!LegState[i].bHasWorld)
@@ -8805,17 +8847,17 @@ void URammsCurbNegotiationController::GatherTerrainWheels(TArray<RammsCurb::FTer
 			continue;
 		}
 		const FRammsCurbLeg&	  Leg = Legs[i];
-		RammsCurb::FTerrainWheel& W = Out.AddDefaulted_GetRef();
-		W.Name = Leg.Name;
-		W.Centre = LegState[i].WheelWorld;
-		W.RadiusCm = Leg.WheelRadiusCm;
-		W.TyreWidthCm = Leg.TyreWidthCm;
-		W.ContactWidthCm = RammsCurb::ContactWidth(Leg.TyreWidthCm, Leg.ContactWidthCm);
-		W.bFront = Leg.Axle == ERammsCurbAxle::Front;
+		rammp::curb::TerrainWheel& W = Out.emplace_back();
+		W.name = RammsCurb::ToLib(Leg.Name);
+		W.centre = RammsCurb::ToLib(LegState[i].WheelWorld);
+		W.radius_cm = Leg.WheelRadiusCm;
+		W.tyre_width_cm = Leg.TyreWidthCm;
+		W.contact_width_cm = rammp::curb::contact_width(Leg.TyreWidthCm, Leg.ContactWidthCm);
+		W.front = Leg.Axle == ERammsCurbAxle::Front;
 	}
 }
 
-void URammsCurbNegotiationController::GatherFarDepthNeed(RammsCurb::FFarDepthNeed& Out) const
+void URammsCurbNegotiationController::GatherFarDepthNeed(rammp::curb::FarDepthNeed& Out) const
 {
 	// The corner wheels bound the robot fore and aft: the front ones as far
 	// forward as their 4-bars carry them, the rear ones as far aft, at any
@@ -8866,20 +8908,20 @@ void URammsCurbNegotiationController::GatherFarDepthNeed(RammsCurb::FFarDepthNee
 			RearRadius = FMath::Max(RearRadius, Leg.WheelRadiusCm);
 		}
 	}
-	Out = RammsCurb::FFarDepthNeed();
+	Out = rammp::curb::FarDepthNeed();
 	if (FrontX > RearX)
 	{
-		Out.WheelbaseCm = static_cast<float>(FrontX - RearX);
+		Out.wheelbase_cm = static_cast<float>(FrontX - RearX);
 	}
 	if (YHi > YLo)
 	{
-		Out.TrackCm = static_cast<float>(YHi - YLo);
+		Out.track_cm = static_cast<float>(YHi - YLo);
 	}
-	Out.ExtraCm = RearRadius + Tuning.FinishClearance + RammsCurb::FarDepthMarginCm;
+	Out.extra_cm = RearRadius + Tuning.FinishClearance + rammp::curb::kFarDepthMarginCm;
 }
 
 bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCurbTerrain& OutTerrain, FString& OutReason,
-	RammsCurb::FTerrainFitInput* OutInput) const
+	rammp::curb::TerrainFitInput* OutInput) const
 {
 	OutTerrain = FRammsCurbTerrain();
 	URammsRobotBaseComponent* Base = EnsureBase();
@@ -8895,9 +8937,9 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 	// heading from the rear ones to the front -- and every wheel: all of them,
 	// or no answer, since a wheel that cannot be located would leave the scan
 	// short of the robot's footprint.
-	RammsCurb::FTerrainFitInput In;
-	In.SetTuning(Tuning);
-	In.bCheckWheels = bBeforeStart;
+	rammp::curb::TerrainFitInput In;
+	In.set_tuning(RammsCurb::ToLib(Tuning));
+	In.check_wheels = bBeforeStart;
 	FVector	  FrontPivots = FVector::ZeroVector, RearPivots = FVector::ZeroVector;
 	FVector2D PivotSum = FVector2D::ZeroVector;
 	int32	  NF = 0, NR = 0;
@@ -8922,16 +8964,16 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 			OutReason = FString::Printf(TEXT("the '%s' wheel cannot be located"), *Leg.Name.ToString());
 			return false;
 		}
-		RammsCurb::FTerrainWheel& W = In.Wheels.AddDefaulted_GetRef();
-		W.Name = Leg.Name;
-		W.Centre = Xf.GetLocation();
-		W.RadiusCm = Leg.WheelRadiusCm;
-		W.TyreWidthCm = Leg.TyreWidthCm;
-		W.ContactWidthCm = RammsCurb::ContactWidth(Leg.TyreWidthCm, Leg.ContactWidthCm);
-		W.bFront = Leg.Axle == ERammsCurbAxle::Front;
-		Ground = FMath::Min(Ground, W.Centre.Z - Leg.WheelRadiusCm);
+		rammp::curb::TerrainWheel& W = In.wheels.emplace_back();
+		W.name = RammsCurb::ToLib(Leg.Name);
+		W.centre = RammsCurb::ToLib(Xf.GetLocation());
+		W.radius_cm = Leg.WheelRadiusCm;
+		W.tyre_width_cm = Leg.TyreWidthCm;
+		W.contact_width_cm = rammp::curb::contact_width(Leg.TyreWidthCm, Leg.ContactWidthCm);
+		W.front = Leg.Axle == ERammsCurbAxle::Front;
+		Ground = FMath::Min(Ground, W.centre.z() - Leg.WheelRadiusCm);
 	}
-	if (NF == 0 || NR == 0 || In.Wheels.Num() == 0)
+	if (NF == 0 || NR == 0 || In.wheels.size() == 0)
 	{
 		OutReason = TEXT("the robot's wheels and pivots cannot be located yet");
 		return false;
@@ -8942,11 +8984,11 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 		OutReason = TEXT("the robot's heading cannot be told from its pivots");
 		return false;
 	}
-	In.Origin = PivotSum / (NF + NR);
-	In.Heading = FVector2D(Along.X, Along.Y).GetSafeNormal();
+	In.origin = RammsCurb::ToLib(PivotSum / (NF + NR));
+	In.heading = RammsCurb::ToLib(FVector2D(Along.X, Along.Y).GetSafeNormal());
 	if (bBeforeStart)
 	{
-		GatherFarDepthNeed(In.FarDepthNeed);
+		GatherFarDepthNeed(In.far_depth_need);
 	}
 
 	// Trace straight down past the robot itself, over a band about the lowest
@@ -8967,7 +9009,8 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 		DebugState->Capture.Reset();
 		Record = &DebugState->Capture;
 	}
-	auto SurfaceAt = [&](const FVector2D& P, double& OutZ) {
+	auto SurfaceAt = [&](const rammp::Vec2d& At, double& OutZ) {
+		const FVector2D P = RammsCurb::FromLib(At);
 		FHitResult Hit;
 		const bool bHit = World->LineTraceSingleByChannel(Hit, FVector(P.X, P.Y, Ground + Reach), FVector(P.X, P.Y, Ground - Reach),
 			ECC_Visibility, Params);
@@ -8982,11 +9025,11 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 		OutZ = Hit.ImpactPoint.Z;
 		return true;
 	};
-	RammsCurb::FTerrainFitReport Report;
+	rammp::curb::TerrainFitReport Report;
 	const double				 Start = FPlatformTime::Seconds();
-	const bool					 bFound = RammsCurb::FitTerrain(In, SurfaceAt, OutTerrain, OutReason, &Report);
+	const bool					  bFound = rammp::curb::fit_terrain(In, SurfaceAt, RammsCurb::LibOut(OutTerrain), RammsCurb::LibOut(OutReason), &Report);
 	const double				 Ms = 1000.0 * (FPlatformTime::Seconds() - Start);
-	UE_LOG(LogRammsCurb, Verbose, TEXT("[Curb] '%s' detection: %d traces in %.1f ms: %s"), *GetNameSafe(Owner), Report.Traces, Ms,
+	UE_LOG(LogRammsCurb, Verbose, TEXT("[Curb] '%s' detection: %d traces in %.1f ms: %s"), *GetNameSafe(Owner), Report.traces, Ms,
 		*OutReason);
 	if (Record)
 	{
@@ -8997,11 +9040,11 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 		Scan.bFound = bFound;
 		Scan.Why = OutReason;
 		Scan.Terrain = bFound ? OutTerrain : FRammsCurbTerrain();
-		Scan.Origin = In.Origin;
-		Scan.Heading = In.Heading;
+		Scan.Origin = RammsCurb::FromLib(In.origin);
+		Scan.Heading = RammsCurb::FromLib(In.heading);
 		Scan.Samples = MoveTemp(DebugState->Capture);
-		Scan.Lanes = Report.Lanes;
-		Scan.TrackHalfWidthCm = Report.TrackHalfWidthCm;
+		Scan.Lanes = Report.lanes;
+		Scan.TrackHalfWidthCm = Report.track_half_width_cm;
 		Scan.Ms = Ms;
 		Scan.ResidualCm = Tuning.MaxPlaneResidualCm;
 		DebugState->Capture.Reset();
@@ -9020,7 +9063,7 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 	{
 		return;
 	}
-	if (!bForce && bHasLastLook && FVector2D::Distance(Centre, LastLookCentre) < RammsCurb::RedetectEveryCm)
+	if (!bForce && bHasLastLook && FVector2D::Distance(Centre, LastLookCentre) < rammp::curb::kRedetectEveryCm)
 	{
 		return;
 	}
@@ -9047,25 +9090,25 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 		return;
 	}
 	LastLookFailure.Reset();
-	// A look that moved anything more than RedetectRejectCm (the traces and fits
-	// good to TerrainToleranceCm) is thrown away: a glitch, not a refinement.
+	// A look that moved anything more than kRedetectRejectCm (the traces and fits
+	// good to kTerrainToleranceCm) is thrown away: a glitch, not a refinement.
 	// But one look after another finding a surface or the edge further off
 	// than TerrainMismatchCm is no glitch: the terrain is not as the crossing
 	// was planned on, and it stops.
-	const RammsCurb::FTerrainChange Change = RammsCurb::CompareTerrain(ActiveTerrain, Seen);
-	if (Change.MaxCm() > RammsCurb::RedetectRejectCm + RammsCurb::TerrainToleranceCm || Change.MaxDeg() > RammsCurb::RedetectRejectDeg)
+	const rammp::curb::TerrainChange Change = rammp::curb::compare_terrain(RammsCurb::ToLib(ActiveTerrain), RammsCurb::ToLib(Seen));
+	if (Change.max_cm() > rammp::curb::kRedetectRejectCm + rammp::curb::kTerrainToleranceCm || Change.max_deg() > rammp::curb::kRedetectRejectDeg)
 	{
-		Note(FString::Printf(TEXT("looked again and threw it away: it moved %s"), *Change.Describe()));
-		if (bPerWheelCrossing && Change.MaxCm() > Tuning.TerrainMismatchCm + RammsCurb::TerrainToleranceCm)
+		Note(FString::Printf(TEXT("looked again and threw it away: it moved %s"), *RammsCurb::FromLib(Change.describe())));
+		if (bPerWheelCrossing && Change.max_cm() > Tuning.TerrainMismatchCm + rammp::curb::kTerrainToleranceCm)
 		{
 			++LookMismatches;
-			LookMismatchCm = FMath::Max(LookMismatchCm, Change.MaxCm());
+			LookMismatchCm = FMath::Max(LookMismatchCm, Change.max_cm());
 			if (LookMismatches >= LookMismatchLooks)
 			{
 				Finish(ERammsCurbPhase::Faulted,
 					FString::Printf(TEXT("terrain not as detected: looking again on the approach, %d times in a row, the terrain was %s from the one the "
 										 "crossing runs on (up to %.1f cm, more than TerrainMismatchCm %.1f)"),
-						LookMismatches, *Change.Describe(), LookMismatchCm, Tuning.TerrainMismatchCm));
+						LookMismatches, *RammsCurb::FromLib(Change.describe()), LookMismatchCm, Tuning.TerrainMismatchCm));
 			}
 		}
 		else
@@ -9077,8 +9120,9 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 	LookMismatches = 0;
 	// Before the first lift the whole terrain is refined; after it -- the far
 	// side still unconfirmed -- only how deep that is.
-	const bool		  bBeforeLift = bPerWheelCrossing ? (Executor && !Executor->HasCrossingBegun()) : StepIndex <= 1;
-	FRammsCurbTerrain Blended = RammsCurb::BlendTerrain(ActiveTerrain, Seen, RammsCurb::RedetectBlend, FVector2D(Heading.X, Heading.Y));
+	const bool		  bBeforeLift = bPerWheelCrossing ? (Executor && !Executor->has_crossing_begun()) : StepIndex <= 1;
+	FRammsCurbTerrain Blended = RammsCurb::FromLib(rammp::curb::blend_terrain(
+		RammsCurb::ToLib(ActiveTerrain), RammsCurb::ToLib(Seen), rammp::curb::kRedetectBlend, rammp::Vec2d(Heading.X, Heading.Y)));
 	if (bBeforeLift)
 	{
 		ActiveTerrain = Blended;
@@ -9092,15 +9136,15 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 	if (bFarDepthPending)
 	{
 		FString Verdict;
-		switch (RammsCurb::FarDepthVerdict(ActiveTerrain, FarDepthNeededCm, &Verdict))
+		switch (rammp::curb::far_depth_verdict(RammsCurb::ToLib(ActiveTerrain), FarDepthNeededCm, RammsCurb::LibOut(Verdict).Pointer()))
 		{
-			case RammsCurb::EFarDepth::Enough:
+			case rammp::curb::FarDepth::ENOUGH:
 				bFarDepthPending = false;
 				FarDepthWhy.Reset();
 				Note(FString::Printf(TEXT("far side confirmed: %.0f cm deep%s, the robot needs %.0f"), ActiveTerrain.FarDepthCm,
 					ActiveTerrain.bFarDepthObserved ? TEXT("") : TEXT(" at least"), FarDepthNeededCm));
 				break;
-			case RammsCurb::EFarDepth::TooShallow:
+			case rammp::curb::FarDepth::TOO_SHALLOW:
 				// Seen to be too shallow: the stop at the commit point stands,
 				// and the crossing refuses there.
 				if (FarDepthWhy != Verdict)
@@ -9115,15 +9159,15 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 		}
 	}
 
-	const RammsCurb::FTerrainChange Drift = RammsCurb::CompareTerrain(PlannedTerrain, ActiveTerrain);
-	if (bBeforeLift && (Drift.MaxCm() > RammsCurb::ReplanCm || Drift.MaxDeg() > RammsCurb::ReplanDeg) && bPerWheelCrossing)
+	const rammp::curb::TerrainChange Drift = rammp::curb::compare_terrain(RammsCurb::ToLib(PlannedTerrain), RammsCurb::ToLib(ActiveTerrain));
+	if (bBeforeLift && (Drift.max_cm() > rammp::curb::kReplanCm || Drift.max_deg() > rammp::curb::kReplanDeg) && bPerWheelCrossing)
 	{
 		if (!bReplanning && !bAwaitingPlan)
 		{
-			LaunchPerWheelReplan(FString::Printf(TEXT("the terrain having moved %s"), *Drift.Describe()));
+			LaunchPerWheelReplan(FString::Printf(TEXT("the terrain having moved %s"), *RammsCurb::FromLib(Drift.describe())));
 		}
 	}
-	else if (bBeforeLift && (Drift.MaxCm() > RammsCurb::ReplanCm || Drift.MaxDeg() > RammsCurb::ReplanDeg))
+	else if (bBeforeLift && (Drift.max_cm() > rammp::curb::kReplanCm || Drift.max_deg() > rammp::curb::kReplanDeg))
 	{
 		FString Failed;
 		if (!Replan(Failed))
@@ -9141,10 +9185,10 @@ bool URammsCurbNegotiationController::Replan(FString& OutReason)
 		OutReason = TEXT("the chassis cannot be located");
 		return false;
 	}
-	TArray<RammsCurb::FTerrainWheel> Wheels;
+	std::vector<rammp::curb::TerrainWheel> Wheels;
 	GatherTerrainWheels(Wheels);
 	FRammsCurbProfile Profile = ActiveProfile;
-	RammsCurb::FillLegacyProfile(ActiveTerrain, Wheels, Centre, FVector2D(Heading.X, Heading.Y), Profile);
+	rammp::curb::fill_legacy_profile(RammsCurb::ToLib(ActiveTerrain), Wheels, RammsCurb::ToLib(Centre), rammp::Vec2d(Heading.X, Heading.Y), RammsCurb::LibOut(Profile));
 	if (FMath::Abs(Profile.StepHeightCm) < Tuning.MinStepHeight || FMath::Abs(Profile.StepHeightCm) > Tuning.MaxStepHeight)
 	{
 		OutReason = FString::Printf(TEXT("the step is now %.1f cm"), Profile.StepHeightCm);
@@ -9163,7 +9207,7 @@ bool URammsCurbNegotiationController::Replan(FString& OutReason)
 	const float						OldStepHeight = PlanStepHeight;
 	const FVector2D					OldOrigin = PlanOriginXY;
 	const float						OldCommit = CommitTo;
-	const RammsCurb::FTerrainChange Drift = RammsCurb::CompareTerrain(PlannedTerrain, ActiveTerrain);
+	const rammp::curb::TerrainChange Drift = rammp::curb::compare_terrain(RammsCurb::ToLib(PlannedTerrain), RammsCurb::ToLib(ActiveTerrain));
 	const double					Start = FPlatformTime::Seconds();
 	FString							Summary;
 	if (!BuildSteps(Profile, Summary))
@@ -9200,10 +9244,10 @@ bool URammsCurbNegotiationController::Replan(FString& OutReason)
 	}
 	if (Telemetry)
 	{
-		Telemetry->Stats.AddReplan(PlannedMinSpeed, bPlannedMargin ? TOptional<float>(PlannedMinMargin) : TOptional<float>());
+		Telemetry->stats.add_replan(PlannedMinSpeed, bPlannedMargin ? std::optional<float>(PlannedMinMargin) : std::optional<float>());
 	}
 	const FString Line = FString::Printf(TEXT("t=%5.2fs re-planned in %.1f ms, the terrain having moved %s: %s"), Elapsed, Ms,
-		*Drift.Describe(), *Summary);
+		*RammsCurb::FromLib(Drift.describe()), *Summary);
 	StepLog.Add(Line);
 	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *Line);
 	for (const FString& Plan : PlanLines)
@@ -9426,7 +9470,7 @@ FString URammsCurbNegotiationController::GetStatusLine(ERammsControlTextSeverity
 				For = TEXT("a wheel's turn to go on");
 			}
 			OutSeverity = ESeverity::Attention;
-			return HoldSeconds >= 1.0 ? FString::Printf(TEXT("Waiting (%.0f of %.0f s): %s"), HoldSeconds, RammsCurb::HoldTimeoutSeconds, *For)
+			return HoldSeconds >= 1.0 ? FString::Printf(TEXT("Waiting (%.0f of %.0f s): %s"), HoldSeconds, rammp::curb::kHoldTimeoutSeconds, *For)
 									  : TEXT("Waiting: ") + For;
 		}
 		const FString SeatWords = SeatHeightWords();
@@ -9479,7 +9523,7 @@ bool URammsCurbNegotiationController::CrossingBegun() const
 	}
 	if (bPerWheelCrossing)
 	{
-		return Executor && Executor->IsRunning() && Executor->HasCrossingBegun();
+		return Executor && Executor->is_running() && Executor->has_crossing_begun();
 	}
 	// Per axle: any step reached so far past an approach or a prepare. Each axle has its own Prepare, so the current
 	// step alone does not say whether an earlier axle has already gone over.
@@ -9586,7 +9630,7 @@ void URammsCurbNegotiationController::StepRetry(float DeltaTime)
 	{
 		const double Dt = Now - RetryLastTime;
 		const double Speed = FVector2D::Distance(Centre, RetryLastXY) / Dt;
-		RetryWaitSeconds = Speed < RammsCurb::StopSpeedCmS ? RetryWaitSeconds + Dt : 0.0;
+		RetryWaitSeconds = Speed < rammp::curb::kStopSpeedCmS ? RetryWaitSeconds + Dt : 0.0;
 		RetryElapsedSeconds += Dt;
 	}
 	else if (RetryLastTime >= 0.0 && Now < RetryLastTime)
@@ -9774,10 +9818,10 @@ void URammsCurbNegotiationController::ReadLegEfforts(float DeltaTime)
 	{
 		return;
 	}
-	const bool	 bCrossing = bPerWheelCrossing && Executor && Executor->IsRunning();
+	const bool	 bCrossing = bPerWheelCrossing && Executor && Executor->is_running();
 	const double Window = FMath::Clamp(static_cast<double>(DeltaTime), 0.002, 0.5);
 	const double MinJz = FMath::Max(1e-3, static_cast<double>(CVarRammsCurbLoadCapMinJz.GetValueOnGameThread()));
-	const double Weight = Model && Model->MassKg > 0.0 ? Model->MassKg * 9.80665 : 0.0;
+	const double Weight = Model && Model->mass_kg > 0.0 ? Model->mass_kg * 9.80665 : 0.0;
 	double		 Latest = -1.0;
 	bool		 bWouldBind = false;
 	for (int32 i = 0; i < Legs.Num(); ++i)
@@ -9792,7 +9836,7 @@ void URammsCurbNegotiationController::ReadLegEfforts(float DeltaTime)
 		if (Leg.Kind == ERammsCurbLegKind::FourBar)
 		{
 			FVector2D Rate = FVector2D::ZeroVector;
-			if (RammsCurb::FourBarWheelRate(Leg.FourBar, S.CrankAngle, Rate))
+			if (rammp::curb::four_bar_wheel_rate(RammsCurb::GeometryToLib(Leg.FourBar), S.CrankAngle, RammsCurb::LibOut(Rate)))
 			{
 				S.JxCmPerRad = FVector2D(Rate.X, 0.0);
 				S.JzCmPerRad = FVector2D(Rate.Y, 0.0);
@@ -9900,7 +9944,7 @@ void URammsCurbNegotiationController::ReadLegEfforts(float DeltaTime)
 	}
 }
 
-void URammsCurbNegotiationController::ApplyLoadCaps(const RammsCurb::FExecCommand& Cmd)
+void URammsCurbNegotiationController::ApplyLoadCaps(const rammp::curb::ExecCommand& Cmd)
 {
 	URammsRobotBaseComponent* Base = EnsureBase();
 	if (!Base || LegState.Num() != Legs.Num())
@@ -9915,20 +9959,20 @@ void URammsCurbNegotiationController::ApplyLoadCaps(const RammsCurb::FExecComman
 	for (int32 i = 0; i < Legs.Num(); ++i)
 	{
 		FLegState&	 S = LegState[i];
-		const double CapN = Cmd.LegLoadCapN.IsValidIndex(i) ? Cmd.LegLoadCapN[i] : 0.0;
+		const double CapN = rammp::has(Cmd.leg_load_cap_n, i) ? Cmd.leg_load_cap_n[i] : 0.0;
 		FVector2D	 Want = FVector2D::ZeroVector;
 		if (Mode != 0 && CapN > 0.0 && S.bJacobian)
 		{
 			// The drive's reaction on a 5-bar's hips: the link its wheel hangs from
 			// turns as the hips do (the wheel feed's fit), so the wheel's drive
 			// torque leans on them.
-			const FVector2D Gains = S.FiveBar && Drive && Drive->Feeds.IsValidIndex(i) ? Drive->Feeds[i].GetFit().GetGains() : FVector2D::ZeroVector;
+			const FVector2D Gains = S.FiveBar && Drive && rammp::has(Drive->feeds, i) ? RammsCurb::FromLib(Drive->feeds[i].get_fit().get_gains()) : FVector2D::ZeroVector;
 			for (int32 k = 0; k < S.NumLoadMotors; ++k)
 			{
 				const double Reaction = Legs[i].WheelRadiusCm * FMath::Abs(Gains.X * S.JxCmPerRad[k] + Gains.Y * S.JzCmPerRad[k]);
 				double		 CapNm = 0.0;
 				int32		 Sign = 0;
-				if (RammsCurb::PressTorqueCap(S.JxCmPerRad[k], S.JzCmPerRad[k], CapN, Ratio, Reaction, MinJz, CapNm, Sign))
+				if (rammp::curb::press_torque_cap(S.JxCmPerRad[k], S.JzCmPerRad[k], CapN, Ratio, Reaction, MinJz, CapNm, Sign))
 				{
 					Want[k] = Sign * CapNm;
 				}
@@ -9995,7 +10039,7 @@ void URammsCurbNegotiationController::EndExecutor()
 {
 	if (Executor)
 	{
-		Executor->End();
+		Executor->end();
 	}
 	ClearLoadCaps();
 }
@@ -10053,8 +10097,8 @@ void URammsCurbNegotiationController::LogMotorEfforts()
 		}
 	}
 	const int32					  Mode = CVarRammsCurbLoadCap.GetValueOnGameThread();
-	const RammsCurb::FExecCounts  NoCounts;
-	const RammsCurb::FExecCounts& C = Executor ? Executor->GetCounts() : NoCounts;
+	const rammp::curb::ExecCounts  NoCounts;
+	const rammp::curb::ExecCounts& C = Executor ? Executor->get_counts() : NoCounts;
 	const TCHAR*				  How = Mode == 0 ? TEXT("off") : bLoadCapsRefused ? TEXT("unsupported")
 						 : Mode == 1											   ? TEXT("on")
 																				   : TEXT("shadow");
@@ -10063,7 +10107,7 @@ void URammsCurbNegotiationController::LogMotorEfforts()
 						: FString(TEXT("no wheel's load estimated"));
 	Emit(FString::Printf(TEXT("        load caps: %s; sent %d times, in force on %d ticks; bound on %d ticks, released %d times, off on %d ticks (no static "
 							  "share); the shadow caps would bind on %d ticks; %s"),
-		How, LoadCapSends, LoadCapTicks, C.LoadCapBoundTicks, C.LoadCapReleases, C.LoadCapOffTicks, LoadCapWouldBindTicks, *Most));
+		How, LoadCapSends, LoadCapTicks, C.load_cap_bound_ticks, C.load_cap_releases, C.load_cap_off_ticks, LoadCapWouldBindTicks, *Most));
 	if (SnapshotAgeMs.Num() > 0)
 	{
 		TArray<float> Ages = SnapshotAgeMs;

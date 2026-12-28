@@ -46,13 +46,4 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Ramms|5-Bar")
 	static FVector2D ComputeEndpoint(const FRamms5BarLinkageSpec& Spec, FVector2D JointAnglesAB, bool& bValid);
-
-private:
-	/** 2-link IK for one arm: joint angle (rad) reaching Target from Pivot.
-	 *  bReachable false when out of the annulus (angle clamps to closest). */
-	static double SolveArm(FVector2D Pivot, double ProximalLen, double DistalLen,
-		double ZeroDir, double Sign, bool bElbowUp, FVector2D Target, bool& bReachable);
-
-	/** Knee position for one arm at a given joint angle. */
-	static FVector2D KneePosition(FVector2D Pivot, double ProximalLen, double ZeroDir, double Sign, double JointAngle);
 };

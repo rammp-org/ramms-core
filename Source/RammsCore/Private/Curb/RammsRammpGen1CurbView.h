@@ -3,7 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "Curb/RammsCurbRunStats.h"
+#include "Curb/RammsCurbLibrary.h"
 #include "Curb/RammsCurbScope.h"
 #include "Curb/RammsCurbStabilityView.h"
 #include "Curb/RammsRammpGen1Curb.h"
@@ -46,8 +46,8 @@ namespace RammsRammpGen1Curb
 	{
 		/** The chassis' and the rider's ground speed, along the chassis' heading, sampled while the view is on (the rider
 		 *  at the config's RiderOffsetCm on its SeatBody, as the measurements take it). */
-		RammsCurb::FMotionWindow ChassisMotion;
-		RammsCurb::FMotionWindow RiderMotion;
+		rammp::curb::MotionWindow ChassisMotion;
+		rammp::curb::MotionWindow RiderMotion;
 
 		/** The terrain layer's last look ahead, while no crossing runs. */
 		FViewCurb Preview;
