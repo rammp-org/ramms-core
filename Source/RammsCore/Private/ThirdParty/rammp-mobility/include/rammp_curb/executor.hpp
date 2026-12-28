@@ -378,34 +378,6 @@ constexpr double kEmergencyOverCmS = 2.0;
  * asks for it), and over this plus 1 the hold is over.
  */
 constexpr double kHoldSpeedCmS = 2.0;
-/**
- * The chassis this much faster (cm/s) than its command -- the command as the chassis can follow it
- * (kRunawayLagSeconds: the drive's lag and half the speed's measuring window) -- or rolling back
- * faster than kRollBackCmS, for this long (s), runs away: nothing on the ground drives it (on a
- * slope, with its driven wheels lifted).
- */
-constexpr double kRunawayCmS = 15.0;
-constexpr double kRollBackCmS = 5.0;
-constexpr double kRunawaySeconds = 0.4;
-constexpr double kRunawayLagSeconds = 0.3;
-/** What the runaway watch found (runaway_step). */
-enum class Runaway : std::uint8_t {
-  NONE,
-  /** kRunawayCmS faster than the command as the chassis can follow it. */
-  AHEAD,
-  /** Rolling back faster than kRollBackCmS. */
-  BACK,
-};
-/**
- * One tick of the runaway watch: followed_cm_s (the command as the chassis can follow it: through
- * kRunawayLagSeconds) moved on towards command_cm_s, and seconds the time the chassis has been
- * running away -- measured_cm_s more than kRunawayCmS over followed_cm_s (where ahead_armed), or
- * rolling back faster than kRollBackCmS (where back_armed). Which of the two once that has lasted
- * more than kRunawaySeconds (rolling back first), else None. Seconds starts again from 0 on a tick
- * with neither.
- */
-Runaway runaway_step(double &followed_cm_s, double &seconds, double command_cm_s,
-                     double measured_cm_s, bool ahead_armed, bool back_armed, double dt);
 /** A leg's command within this (cm) of its target has caught up. */
 constexpr double kExecCaughtUpCm = 0.05;
 /**
@@ -775,8 +747,8 @@ struct ExecWheel {
    * long it has been Planting other than at its reach (s). Its action logged late; it found no
    * ground and goes back up clear (on a halt); its window's drift from the plan logged.
    */
-  Persist leg_error;
-  Persist swing_low;
+  LegWatch leg_error;
+  SwingWatch swing_low;
   Persist land_high;
   Persist no_ground;
   Persist load_touch;
@@ -1584,30 +1556,22 @@ private:
   bool halted_ = false;
   /** The last measurement, or what stood in for it (stand_in). */
   ExecMeasure seen_;
-  /** How long (s) something was not measured, less some for when all was; and that was logged. */
-  double unmeasured_seconds_ = 0.0;
-  bool unmeasured_said_ = false;
+  /** What was not measured. */
+  ReadingWatch reading_watch_;
   double halt_decel_ = 0.0;
   bool halt_set_up_ = false;
   bool stopped_ = false;
   bool legs_home_ = false;
   Persist at_rest_;
   /**
-   * The clocks: the terrain off its planes, a surface's planted wheels all above it (near, far),
-   * the base off its planned attitude (faulting, and slowing), the measured margin under
-   * kMarginFaultCm.
+   * What is watched: the terrain off its planes, a surface's planted wheels all above it (near,
+   * far), the base off its planned attitude, the measured margin (which holds the robot under
+   * min_live_stability_margin_cm); and the margin measured this tick (cm).
    */
-  Persist terrain_off_;
+  TerrainWatch terrain_watch_;
   Persist planted_high_[2];
-  Persist attitude_off_;
-  Persist attitude_slow_;
-  bool attitude_is_slow_ = false;
+  AttitudeWatch attitude_watch_;
   MarginWatch margin_watch_;
-  /**
-   * Holding on the measured margin (under min_live_stability_margin_cm), and
-   * the margin measured this tick (cm).
-   */
-  bool margin_hold_ = false;
   double live_margin_cm_ = 0.0;
   /** A clear wheel's rim too near the terrain: the robot stopped for it. */
   bool swing_stop_ = false;

@@ -1,7 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 // A development console command that evaluates a curb controller's robot model
-// (rammp_curb/robot_model.hpp) at poses read from a file, so the model a
+// (rammp_curb/robot_model.hpp, rammp_stability) at poses read from a file, so the model a
 // robot is set up with -- its legs' kinematics, the centre of mass and moving
 // masses its tuning gives it -- can be checked against an offline reference at
 // poses no crossing reaches. Not in shipping builds.

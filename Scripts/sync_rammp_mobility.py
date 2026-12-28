@@ -28,9 +28,11 @@ import tempfile
 URLS = {"rammp-mobility": "https://github.com/rammp-org/rammp-mobility.git", "espp": "https://github.com/esp-cpp/espp.git"}
 COPY = pathlib.Path(__file__).resolve().parent.parent / "Source/RammsCore/Private/ThirdParty/rammp-mobility"
 # What is taken: from, under the checkout; to, under the copy.
-COMPONENTS = ("rammp_math", "rammp_motion", "rammp_level", "rammp_support", "rammp_linkage", "rammp_curb", "rammp_curb_sim")
+COMPONENTS = ("rammp_math", "rammp_motion", "rammp_level", "rammp_support", "rammp_linkage", "rammp_terrain", "rammp_stability",
+              "rammp_monitor", "rammp_curb", "rammp_curb_sim")
+HEADERS_ALONE = ("rammp_math", "rammp_terrain")
 SOURCES = [(f"components/{name}/include/{name}", f"include/{name}") for name in COMPONENTS] \
-    + [(f"components/{name}/src", f"src/{name}") for name in COMPONENTS if name != "rammp_math"]
+    + [(f"components/{name}/src", f"src/{name}") for name in COMPONENTS if name not in HEADERS_ALONE]
 FILES = {
     "rammp-mobility": [("LICENSE", "LICENSE")] + SOURCES,
     "espp": [("LICENSE", "espp/LICENSE")] + [(f"components/math/include/{name}.hpp", f"espp/{name}.hpp")
