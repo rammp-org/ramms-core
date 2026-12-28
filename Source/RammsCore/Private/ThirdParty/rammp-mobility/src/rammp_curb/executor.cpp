@@ -641,8 +641,7 @@ bool Executor::begin(const PlannerInput &in_input, const CurbSchedule &in_plan,
   phase_ = ExecPhase::APPROACH;
   status_ = "Approach";
   elapsed_ = 0.0;
-  unmeasured_seconds_ = 0.0;
-  unmeasured_said_ = false;
+  reading_watch_.reset();
   tick_dt_ = 0.0;
   tick_cadence_ = rammp::motion::CommandInterval();
   tick_cadence_.delay_intervals = measure.follow_delay_intervals;
@@ -710,14 +709,11 @@ bool Executor::begin(const PlannerInput &in_input, const CurbSchedule &in_plan,
   stopped_ = false;
   legs_home_ = false;
   at_rest_.reset();
-  terrain_off_.reset();
+  terrain_watch_.reset();
   planted_high_[0].reset();
   planted_high_[1].reset();
-  attitude_off_.reset();
-  attitude_slow_.reset();
-  attitude_is_slow_ = false;
+  attitude_watch_.reset();
   margin_watch_.reset();
-  margin_hold_ = false;
   live_margin_cm_ = 0.0;
   swing_stop_ = false;
   level_in_from_ = -1.0;
@@ -1870,7 +1866,7 @@ bool Executor::lift_permit(int leg, const ExecMeasure &measure, const LevelState
     out_why = "the level-in is not done";
     return false;
   }
-  if (margin_hold_) {
+  if (margin_watch_.hold) {
     out_why = text("the robot is measured %.2f cm inside its wheels, under "
                    "MinLiveStabilityMarginCm %.1f: holding",
                    live_margin_cm_, t.min_live_stability_margin_cm);
@@ -2525,19 +2521,12 @@ const ExecMeasure &Executor::stand_in(const ExecMeasure &measure) {
 }
 
 void Executor::watch_measuring(const char *lost, double dt) {
-  if (!lost) {
-    // (Forgotten slowly: a sensor that loses every few readings is not one to cross by either.)
-    unmeasured_seconds_ = max(0.0, unmeasured_seconds_ - kUnmeasuredRecovery * max(0.0, dt));
-    unmeasured_said_ = unmeasured_said_ && unmeasured_seconds_ > 0.0;
-    return;
-  }
-  if (!unmeasured_said_) {
-    unmeasured_said_ = true;
+  const bool was_losing = reading_watch_.losing;
+  const Verdict verdict = reading_watch_.tick(lost != nullptr, dt);
+  if (lost && !was_losing) {
     log(text("not measured: %s: gone on from what was, and from what was commanded since", lost));
   }
-  // (However long the tick: three such are not ridden out, two are.)
-  unmeasured_seconds_ += clamp(dt, 1e-6, kUnmeasuredSeconds / 2.5);
-  if (unmeasured_seconds_ < kUnmeasuredSeconds || fault_) {
+  if (verdict != Verdict::FAULT || fault_) {
     return;
   }
   const std::string why = text("not measured, too often or for too long: %s", lost);
@@ -2684,25 +2673,26 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
                                        static_cast<double>(kMaxPlaneBiasCm))
                                  : static_cast<double>(t.terrain_mismatch_cm);
     const double limit = allowed + kTerrainToleranceCm;
-    if (tc.worst_leg != kNone && abs(tc.worst_cm) > abs(counts_.terrain_off_cm)) {
+    if (tc.any && abs(tc.worst_cm) > abs(counts_.terrain_off_cm)) {
       counts_.terrain_off_cm = tc.worst_cm;
       counts_.terrain_off_plane = tc.worst_plane;
       counts_.terrain_off_ahead_cm = tc.worst_ahead_cm;
     }
-    if (terrain_off_.tick(tc.worst_leg != kNone && abs(tc.worst_cm) > limit, dt,
-                          kTerrainMismatchSeconds)) {
+    if (terrain_watch_.tick(tc, allowed, dt) == Verdict::FAULT) {
       const int leg = tc.worst_leg;
+      const std::string whose = has(in_.legs, leg) ? text("'%s' (%s)", in_.legs[leg].name,
+                                                          wheel_state_name(wheels_[leg].state))
+                                                   : std::string("no wheel in particular");
       const bool taken_up = allowed < t.terrain_mismatch_cm;
       const std::string beyond = taken_up ? text("more than the %.1f cm a plane's bias takes up, "
                                                  "with the crossing begun (too late to re-plan)",
                                                  allowed)
                                           : text("more than TerrainMismatchCm %.1f", allowed);
-      fault(text("terrain not as detected: the %s surface %.1f cm %s than detected %.0f cm %s '%s' "
-                 "(%s), %s",
+      fault(text("terrain not as detected: the %s surface %.1f cm %s than detected %.0f cm %s %s, "
+                 "%s",
                  tc.worst_plane == 1 ? "far" : "near", abs(tc.worst_cm),
                  tc.worst_cm > 0.0 ? "higher" : "lower", abs(tc.worst_ahead_cm),
-                 tc.worst_ahead_cm >= 0.0 ? "ahead of" : "behind", in_.legs[leg].name,
-                 wheel_state_name(wheels_[leg].state), beyond));
+                 tc.worst_ahead_cm >= 0.0 ? "ahead of" : "behind", whose, beyond));
       tick_halted(measure, level, out, dt, /*wheels_measured=*/true);
       return;
     }
@@ -2784,26 +2774,25 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
   if (level.levelled) {
     const double err = attitude_error_deg(measure.attitude_deg, planned_attitude_);
     counts_.attitude_off_deg = max(counts_.attitude_off_deg, err);
-    if (attitude_off_.tick(err > t.attitude_fault_deg, dt, kAttitudeFaultSeconds)) {
+    const double filtered = attitude_error_deg(level.filtered_attitude_deg, planned_attitude_);
+    const bool was_slow = attitude_watch_.slow;
+    if (attitude_watch_.tick(err, filtered, t.attitude_fault_deg, dt) == Verdict::FAULT) {
       fault(text("the base %.1f deg off its planned attitude for %.2f s (pitch %+.1f, roll %+.1f "
                  "deg; planned %+.1f / %+.1f), more than AttitudeFaultDeg %.1f",
-                 err, attitude_off_.seconds, measure.attitude_deg.x(), measure.attitude_deg.y(),
-                 planned_attitude_.x(), planned_attitude_.y(), t.attitude_fault_deg),
+                 err, attitude_watch_.off.seconds, measure.attitude_deg.x(),
+                 measure.attitude_deg.y(), planned_attitude_.x(), planned_attitude_.y(),
+                 t.attitude_fault_deg),
             /* safety= */ true);
       tick_halted(measure, level, out, dt, /*wheels_measured=*/true);
       return;
     }
-    const double filtered = attitude_error_deg(level.filtered_attitude_deg, planned_attitude_);
-    const double slow = 0.5 * t.attitude_fault_deg;
-    if (!attitude_is_slow_ && attitude_slow_.tick(filtered > slow, dt, kAttitudeSlowSeconds)) {
-      attitude_is_slow_ = true;
+    if (attitude_watch_.slow && !was_slow) {
       log(text("the base %.1f deg off its planned attitude (half AttitudeFaultDeg): half the "
                "plan's speed",
                filtered));
-    } else if (attitude_is_slow_ && filtered < slow - 0.25) {
-      attitude_is_slow_ = false;
-      attitude_slow_.reset();
-      log(text("the base back within %.1f deg of its planned attitude", slow - 0.25));
+    } else if (was_slow && !attitude_watch_.slow) {
+      log(text("the base back within %.1f deg of its planned attitude",
+               AttitudeWatch::release_deg(t.attitude_fault_deg)));
     }
   }
 
@@ -2812,9 +2801,8 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
   // kMarginFaultCm, a fault.
   live_margin_cm_ = margin_without(measure, 0);
   if (level.levelled) {
-    const bool was_holding = margin_hold_;
-    if (margin_watch_.tick(live_margin_cm_, t.min_live_stability_margin_cm, dt) ==
-        MarginVerdict::FAULT) {
+    const bool was_holding = margin_watch_.hold;
+    if (margin_watch_.tick(live_margin_cm_, t.min_live_stability_margin_cm, dt) == Verdict::FAULT) {
       fault(
           text("the robot measured %.2f cm inside its wheels for %.2f s, under %.1f: near tipping",
                live_margin_cm_, margin_watch_.low.seconds, kMarginFaultCm),
@@ -2822,13 +2810,12 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
       tick_halted(measure, level, out, dt, /*wheels_measured=*/true);
       return;
     }
-    margin_hold_ = margin_watch_.hold;
-    if (margin_hold_ && !was_holding) {
+    if (margin_watch_.hold && !was_holding) {
       ++counts_.margin_holds;
       log(text("the robot measured %.2f cm inside its wheels, under MinLiveStabilityMarginCm %.1f: "
                "no wheel lifts, braking",
                live_margin_cm_, t.min_live_stability_margin_cm));
-    } else if (!margin_hold_ && was_holding) {
+    } else if (!margin_watch_.hold && was_holding) {
       log(text("the robot measured %.2f cm inside its wheels again: going on", live_margin_cm_));
     }
   }
@@ -2839,11 +2826,11 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
     const ExecLeg &l = measure.legs[i];
     const double err = l.lag_x_known ? sqrt(square(l.xz.y() - l.lag_z) + square(l.xz.x() - l.lag_x))
                                      : abs(l.xz.y() - l.lag_z);
-    if (wheels_[i].leg_error.tick(l.valid && err > kLegErrorFaultCm, dt, kLegErrorFaultSeconds)) {
+    if (wheels_[i].leg_error.tick(l.valid ? err : 0.0, dt) == Verdict::FAULT) {
       fault(text(
           "'%s' (%s) %.1f cm off where its servo lag model has it for %.1f s, more than %.0f cm",
-          in_.legs[i].name, wheel_state_name(wheels_[i].state), err, wheels_[i].leg_error.seconds,
-          kLegErrorFaultCm));
+          in_.legs[i].name, wheel_state_name(wheels_[i].state), err,
+          wheels_[i].leg_error.off.seconds, kLegErrorFaultCm));
       tick_halted(measure, level, out, dt, /*wheels_measured=*/true);
       return;
     }
@@ -2858,7 +2845,7 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
                                               t.servo_lag_seconds + kLevelInSpareSeconds
                                         : 0.0);
     const double took = elapsed_ - level_in_from_;
-    if (took > kActionTimeoutFactor * planned + kActionTimeoutExtraSeconds) {
+    if (is_overdue(took, planned)) {
       fault(text("the level-in took %.1f s, more than %.0f x its planned %.2f s + %.0f (pitch "
                  "%+.2f, roll %+.2f deg%s)",
                  took, kActionTimeoutFactor, planned, kActionTimeoutExtraSeconds,
@@ -3210,7 +3197,7 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
         // up must still stand; if not -- or holding on the measured margin -- it goes back down,
         // and its lift waits for its permit again.
         const double margin = margin_without(measure, 0);
-        if (margin < t.min_live_stability_margin_cm - kAbortHysteresisCm || margin_hold_) {
+        if (margin < t.min_live_stability_margin_cm - kAbortHysteresisCm || margin_watch_.hold) {
           ++counts_.lifts_aborted;
           w.blocked = true;
           w.blocked_why = text("with it up the robot stood %.2f cm inside its wheels "
@@ -3222,9 +3209,8 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
       } else if (m_->is_climb()
                  // (From the lift's start, or the last tick it stood at its aim:
                  // aimed higher at once, it has its time to get up there.)
-                 && elapsed_ - max(w.since, w.at_aim_at) >
-                        kActionTimeoutFactor * (p.t_lift_min > 0.0 ? p.t_lift_min : p.t_lift) +
-                            p.t_ease + kActionTimeoutExtraSeconds) {
+                 && is_overdue(elapsed_ - max(w.since, w.at_aim_at),
+                               p.t_lift_min > 0.0 ? p.t_lift_min : p.t_lift, p.t_ease)) {
         // A climb's lift is the leg's rise to clear the curb top: it
         // never got there.
         fault(
@@ -3334,7 +3320,7 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
       // Planting too long (its time at its reach, waiting on the chassis, left out):
       // kActionTimeoutFactor times its planned plant plus kActionTimeoutExtraSeconds.
       w.planting_for += w.reach_clamped ? 0.0 : dt;
-      if (w.planting_for > kActionTimeoutFactor * p.t_plant + kActionTimeoutExtraSeconds) {
+      if (is_overdue(w.planting_for, p.t_plant)) {
         w.land_fault = true;
         fault(text("'%s' (planting) took %.1f s and did not touch down, more than %.0f x its "
                    "planned %.2f s + %.0f (its bottom %+.1f cm over where it was to land)",
@@ -4038,15 +4024,15 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
     }
     const double gap = rim_gap(i, measure.legs[i].wheel_world, m_->radius(i), m_->roll_direction(i),
                                m_->tyre_width(i), measure.probes);
-    const bool low = gap < kSwingFaultCm;
-    if (w.swing_low.tick(low, dt, kSwingFaultSeconds)) {
+    const Verdict verdict = w.swing_low.tick(gap, dt);
+    if (verdict == Verdict::FAULT) {
       fault(text("'%s' (clear) %.2f cm over the terrain under it, %.1f cm past the edge inside its "
                  "window, for %.1f s (under %.1f)",
-                 in_.legs[i].name, gap, w.past_edge_cm, w.swing_low.seconds, kSwingFaultCm));
+                 in_.legs[i].name, gap, w.past_edge_cm, w.swing_low.low.seconds, kSwingFaultCm));
       tick_halted(measure, level, out, dt, /*wheels_measured=*/true);
       return;
     }
-    if (low && (!swing_stop_ || gap < swing_gap)) {
+    if (verdict == Verdict::HOLD && (!swing_stop_ || gap < swing_gap)) {
       swing_stop_ = true;
       swing_leg = i;
       swing_gap = gap;
@@ -4297,11 +4283,11 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
   // The runtime checks' caps: the base off its planned attitude, half the plan's speed; the
   // measured margin under the floor, or a clear wheel's rim at the terrain, a stop (braked, for the
   // margin, at half Deceleration: braking shifts the robot's weight forward).
-  if (attitude_is_slow_) {
+  if (attitude_watch_.slow) {
     limit(kAttitudeSlowShare * plan_here_v, ExecTerm::ATTITUDE);
     ++counts_.attitude_slow_ticks;
   }
-  if (margin_hold_) {
+  if (margin_watch_.hold) {
     limit(0.0, ExecTerm::MARGIN);
   }
   if (swing_stop_) {
@@ -4622,7 +4608,7 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
         ", finishing in place: the legs and the seat to the plan's end pose where the robot stands";
   }
   if (phase_ == ExecPhase::HOLD) {
-    if (margin_hold_) {
+    if (margin_watch_.hold) {
       status_ +=
           text(": the robot measured %.2f cm inside its wheels (MinLiveStabilityMarginCm %.1f)",
                live_margin_cm_, t.min_live_stability_margin_cm);
@@ -4839,19 +4825,6 @@ void Executor::tick_halted(const ExecMeasure &measure, LevelState &level, ExecCo
     log(text("halted at rest (%.1f cm/s measured), every leg on its target",
              measure.speed_valid ? measure.speed_cm_s : 0.0));
   }
-}
-
-Runaway runaway_step(double &followed_cm_s, double &seconds, double command_cm_s,
-                     double measured_cm_s, bool ahead_armed, bool back_armed, double dt) {
-  const double step = max(0.0, dt);
-  followed_cm_s += (command_cm_s - followed_cm_s) * clamp(step / kRunawayLagSeconds, 0.0, 1.0);
-  const bool ahead = ahead_armed && measured_cm_s - followed_cm_s > kRunawayCmS;
-  const bool back = back_armed && measured_cm_s < -kRollBackCmS;
-  seconds = ahead || back ? seconds + step : 0.0;
-  if (seconds > kRunawaySeconds) {
-    return back ? Runaway::BACK : Runaway::AHEAD;
-  }
-  return Runaway::NONE;
 }
 
 // --- the closed-loop dry run ------------------------------------------------------------

@@ -33,7 +33,6 @@ namespace rammp::curb
 	struct FinishStance;
 	struct FiveBarGridCache;
 	struct LevelState;
-	struct MeasuredSeat;
 	struct PlannerInput;
 	struct RobotModel;
 	struct RunTelemetry;
@@ -42,6 +41,10 @@ namespace rammp::curb
 	class Executor;
 	class PlanTask;
 } // namespace rammp::curb
+namespace rammp::stability
+{
+	struct MeasuredSeat;
+} // namespace rammp::stability
 namespace RammsCurb
 {
 	struct FDebugPainter;
@@ -1844,7 +1847,7 @@ private:
 	 *  robot without one resolves to none. */
 	bool ResolveSeat(FString& OutReason);
 	/** The seat as measured now: its motors read through the kinematics. */
-	void MeasuredSeat(rammp::curb::MeasuredSeat& Out) const;
+	void MeasuredSeat(rammp::stability::MeasuredSeat& Out) const;
 	/** Hold the seat's pivot at fore/aft X (cm, chassis frame) at its
 	 *  crossing height, the platform pitched against the base's (filtered)
 	 *  pitch to keep the rider level; nothing on a robot without a seat. Taken
