@@ -2,6 +2,7 @@
 
 #include "Curb/RammsCurbAssist.h"
 
+#include "RammsControlIds.h"
 #include "RammsCurbNegotiationTypes.h"
 
 namespace RammsCurb
@@ -106,5 +107,21 @@ namespace RammsCurb
 	{
 		bArmed = bFinished;
 		ScanLeft = 0.0;
+	}
+
+	FStickPairs StickPairs(FName SideAxis)
+	{
+		FStickPairs Out;
+		if (SideAxis == RammsControlIds::Drive::Strafe())
+		{
+			Out.Forward = RammsControlIds::Drive::Strafe();
+			Out.Strafe = RammsControlIds::Drive::Forward();
+		}
+		else
+		{
+			Out.Forward = RammsControlIds::Drive::Turn();
+			Out.Turn = RammsControlIds::Drive::Forward();
+		}
+		return Out;
 	}
 } // namespace RammsCurb

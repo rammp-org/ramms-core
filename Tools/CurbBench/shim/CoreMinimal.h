@@ -717,6 +717,56 @@ struct TShimPointer<TObjectPtr<T>> : std::true_type
 {
 };
 
+/** Where a loop over an array is: like Unreal's own, no pointer, so that an array is not taken for one of the standard
+ *  library's ranges here (as a std::span, say) where Unreal's would not be. */
+template <typename T>
+class TShimIterator
+{
+public:
+	using iterator_category = std::random_access_iterator_tag;
+	using value_type = std::remove_const_t<T>;
+	using difference_type = std::ptrdiff_t;
+	using pointer = T*;
+	using reference = T&;
+
+	TShimIterator() = default;
+	explicit TShimIterator(T* InAt)
+		: At(InAt) {}
+	T&			   operator*() const { return *At; }
+	T*			   operator->() const { return At; }
+	T&			   operator[](std::ptrdiff_t N) const { return At[N]; }
+	TShimIterator& operator++()
+	{
+		++At;
+		return *this;
+	}
+	TShimIterator& operator--()
+	{
+		--At;
+		return *this;
+	}
+	TShimIterator  operator++(int) { return TShimIterator(At++); }
+	TShimIterator  operator--(int) { return TShimIterator(At--); }
+	TShimIterator& operator+=(std::ptrdiff_t N)
+	{
+		At += N;
+		return *this;
+	}
+	TShimIterator& operator-=(std::ptrdiff_t N)
+	{
+		At -= N;
+		return *this;
+	}
+	TShimIterator		 operator+(std::ptrdiff_t N) const { return TShimIterator(At + N); }
+	TShimIterator		 operator-(std::ptrdiff_t N) const { return TShimIterator(At - N); }
+	friend TShimIterator operator+(std::ptrdiff_t N, TShimIterator I) { return I + N; }
+	std::ptrdiff_t		 operator-(TShimIterator O) const { return At - O.At; }
+	auto				 operator<=>(const TShimIterator&) const = default;
+
+private:
+	T* At = nullptr;
+};
+
 /** An array; the first few of a TInlineAllocator's are in it. */
 template <typename T, typename Allocator = FDefaultAllocator>
 class TArray
@@ -799,10 +849,10 @@ public:
 	}
 	T&		 Last(int32 Back = 0) { return (*this)[Count - 1 - Back]; }
 	const T& Last(int32 Back = 0) const { return (*this)[Count - 1 - Back]; }
-	T*		 begin() { return Data; }
-	T*		 end() { return Data + Count; }
-	const T* begin() const { return Data; }
-	const T* end() const { return Data + Count; }
+	TShimIterator<T>	   begin() { return TShimIterator<T>(Data); }
+	TShimIterator<T>	   end() { return TShimIterator<T>(Data + Count); }
+	TShimIterator<const T> begin() const { return TShimIterator<const T>(Data); }
+	TShimIterator<const T> end() const { return TShimIterator<const T>(Data + Count); }
 
 	void Reserve(int32 N)
 	{
@@ -1266,8 +1316,8 @@ public:
 		return Data[i];
 	}
 	T&		   Last(int32 Back = 0) const { return (*this)[Count - 1 - Back]; }
-	T*		   begin() const { return Data; }
-	T*		   end() const { return Data + Count; }
+	TShimIterator<T> begin() const { return TShimIterator<T>(Data); }
+	TShimIterator<T> end() const { return TShimIterator<T>(Data + Count); }
 	TArrayView Slice(int32 At, int32 N) const
 	{
 		SHIM_CHECK(At >= 0 && N >= 0 && At + N <= Count);

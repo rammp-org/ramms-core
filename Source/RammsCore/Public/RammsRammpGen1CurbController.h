@@ -19,9 +19,12 @@ class APlayerController;
 /** The automation tests' way to the controller's private steps (a crossing committed, begun and ended), which no
  *  public call reaches without a whole crossing run in a simulator. Defined only in the plugin's own tests. */
 struct FRammsRammpGen1CurbTestAccess;
+namespace rammp::curb
+{
+	class StickGate;
+} // namespace rammp::curb
 namespace RammsCurb
 {
-	class FStickGate;
 	class FAssistWatch;
 	struct FDebugPainter;
 } // namespace RammsCurb
@@ -786,7 +789,7 @@ private:
 
 	// The stick and curb assist.
 	FVector							   StickInput = FVector::ZeroVector; // drive.forward, .turn, .strafe while the curb mode has the robot
-	TPimplPtr<RammsCurb::FStickGate>   StickGate;
+	TPimplPtr<rammp::curb::StickGate>  StickGate;
 	TPimplPtr<RammsCurb::FAssistWatch> AssistWatch;
 	bool							   bStickPaused = false;
 	bool							   bLegsMoved = false;	   // the stick has let the crossing go on at least once

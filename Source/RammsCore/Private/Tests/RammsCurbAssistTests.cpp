@@ -1,7 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
+#include "Curb/RammsCurbLibrary.h"
 #include "Curb/RammsCurbAssist.h"
-#include "Curb/RammsCurbSpeedLaw.h"
 #include "Misc/AutomationTest.h"
 #include "RammsCurbNegotiationTypes.h"
 
@@ -132,17 +132,17 @@ bool FRammsCurbAssistRoomTest::RunTest(const FString& Parameters)
 
 	// The speed that gets the chassis to a point no sooner than a time: with no lag, the distance over the time; with one,
 	// the run on from a faster speed taken off, and rolling on at it, there just as the time runs out.
-	TestEqual(TEXT("arrival, no lag: 60 cm in 2 s"), ArrivalSpeed(60.0f, 100.0f, 2.0f, 0.0f), 30.0f, 1e-3f);
-	TestEqual(TEXT("arrival: there already"), ArrivalSpeed(0.0f, 10.0f, 1.0f, 0.25f), 0.0f, 1e-6f);
-	TestEqual(TEXT("arrival: so fast it gets there sooner even stopped now"), ArrivalSpeed(20.0f, 120.0f, 2.0f, 0.25f), 0.0f, 1e-6f);
+	TestEqual(TEXT("arrival, no lag: 60 cm in 2 s"), rammp::curb::arrival_speed(60.0f, 100.0f, 2.0f, 0.0f), 30.0f, 1e-3f);
+	TestEqual(TEXT("arrival: there already"), rammp::curb::arrival_speed(0.0f, 10.0f, 1.0f, 0.25f), 0.0f, 1e-6f);
+	TestEqual(TEXT("arrival: so fast it gets there sooner even stopped now"), rammp::curb::arrival_speed(20.0f, 120.0f, 2.0f, 0.25f), 0.0f, 1e-6f);
 	{
 		const double K = 0.25 * (1.0 - FMath::Exp(-8.0));
-		TestEqual(TEXT("arrival from 100 cm/s, 0.25 s lag: (60 - 100 k) / (2 - k)"), ArrivalSpeed(60.0f, 100.0f, 2.0f, 0.25f), static_cast<float>((60.0 - 100.0 * K) / (2.0 - K)), 1e-2f);
+		TestEqual(TEXT("arrival from 100 cm/s, 0.25 s lag: (60 - 100 k) / (2 - k)"), rammp::curb::arrival_speed(60.0f, 100.0f, 2.0f, 0.25f), static_cast<float>((60.0 - 100.0 * K) / (2.0 - K)), 1e-2f);
 	}
 	for (const double From : { 100.0, 20.0 })
 	{
 		// Held at it from now, the lagging chassis gets 60 cm on in 2 s, not before.
-		const float	 C = ArrivalSpeed(60.0f, static_cast<float>(From), 2.0f, 0.25f);
+		const float	 C = rammp::curb::arrival_speed(60.0f, static_cast<float>(From), 2.0f, 0.25f);
 		double		 X2 = 0.0, V2 = From, T2 = 0.0;
 		const double Step = 1.0 / 1000.0;
 		while (X2 < 60.0 && T2 < 10.0)
@@ -155,11 +155,11 @@ bool FRammsCurbAssistRoomTest::RunTest(const FString& Parameters)
 	}
 	// ...and braking no harder than 212 cm/s^2: a big slowdown runs on further than the lag alone says. Held at it, the
 	// chassis braked at most that hard gets there no sooner than asked (and not much later).
-	TestEqual(TEXT("arrival from 150 cm/s braked at most 212: 56 cm is too short to take 3 s"), ArrivalSpeed(56.0f, 150.0f, 3.0f, 0.25f, 212.0f), 0.0f, 1e-6f);
+	TestEqual(TEXT("arrival from 150 cm/s braked at most 212: 56 cm is too short to take 3 s"), rammp::curb::arrival_speed(56.0f, 150.0f, 3.0f, 0.25f, 212.0f), 0.0f, 1e-6f);
 	for (const double From : { 90.0, 120.0, 40.0 })
 	{
-		const float	 Lagged = ArrivalSpeed(56.0f, static_cast<float>(From), 3.0f, 0.25f);
-		const float	 C = ArrivalSpeed(56.0f, static_cast<float>(From), 3.0f, 0.25f, 212.0f);
+		const float	 Lagged = rammp::curb::arrival_speed(56.0f, static_cast<float>(From), 3.0f, 0.25f);
+		const float	 C = rammp::curb::arrival_speed(56.0f, static_cast<float>(From), 3.0f, 0.25f, 212.0f);
 		double		 X2 = 0.0, V2 = From, T2 = 0.0;
 		const double Step = 1.0 / 1000.0;
 		while (X2 < 56.0 && T2 < 10.0)
@@ -171,7 +171,7 @@ bool FRammsCurbAssistRoomTest::RunTest(const FString& Parameters)
 		TestTrue(FString::Printf(TEXT("arrival from %.0f cm/s braked at most 212: held at %.1f cm/s (%.1f by the lag alone) it gets there at %.3f s (3 s asked)"), From, C, Lagged, T2),
 			C <= Lagged + 1e-3f && T2 >= 3.0 - 0.01 && T2 <= 3.5);
 	}
-	TestEqual(TEXT("arrival: too fast to get there no sooner even braked at once"), ArrivalSpeed(30.0f, 150.0f, 2.0f, 0.25f, 212.0f), 0.0f, 1e-6f);
+	TestEqual(TEXT("arrival: too fast to get there no sooner even braked at once"), rammp::curb::arrival_speed(30.0f, 150.0f, 2.0f, 0.25f, 212.0f), 0.0f, 1e-6f);
 	return true;
 }
 

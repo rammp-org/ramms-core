@@ -130,7 +130,7 @@ namespace RammsRammpGen1Curb
 	inline constexpr float NoSupportMarginCm = -1.0e4f;
 
 	/** The stability margin (cm): how far inside the wheels on the ground -- the convex hull of where they touch
-	 *  it, Contacts -- the centre of mass stands, straight down (RammsCurb::HullMargin: negative outside it, and
+	 *  it, Contacts -- the centre of mass stands, straight down (rammp::curb::hull_margin: negative outside it, and
 	 *  with fewer than three contacts off one line, at best 0); NoSupportMarginCm with none. */
 	float SupportMarginCm(TConstArrayView<FVector2D> Contacts, const FVector2D& ComXY);
 

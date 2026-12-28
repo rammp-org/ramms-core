@@ -143,14 +143,20 @@ namespace RammsMotion
 		Interval += IntervalSmoothing * (Gap - Interval);
 	}
 
+	void FollowSettings(double& OutDelayIntervals, double& OutJitterMargin)
+	{
+		OutDelayIntervals = FMath::Max(0.0f, CVarFollowDelayIntervals.GetValueOnAnyThread());
+		OutJitterMargin = FMath::Max(0.0f, CVarFollowJitterMargin.GetValueOnAnyThread());
+	}
+
 	double FCommandInterval::Delay() const
 	{
 		if (Interval <= 0.0)
 		{
 			return 0.0;
 		}
-		const double Intervals = FMath::Max(0.0f, CVarFollowDelayIntervals.GetValueOnAnyThread());
-		const double Margin = FMath::Max(0.0f, CVarFollowJitterMargin.GetValueOnAnyThread());
+		double Intervals = 0.0, Margin = 0.0;
+		FollowSettings(Intervals, Margin);
 		return FMath::Min(Intervals * Interval + Margin * Jitter, MaxInterpolationGapSeconds);
 	}
 

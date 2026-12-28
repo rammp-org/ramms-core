@@ -2,7 +2,7 @@
 
 #include "Curb/RammsRammpGen1CurbMeter.h"
 
-#include "Curb/RammsCurbRunStats.h"
+#include "Curb/RammsCurbLibrary.h"
 #include "Curb/RammsRammpGen1Curb.h"
 
 namespace RammsRammpGen1Curb
@@ -28,7 +28,7 @@ namespace RammsRammpGen1Curb
 		}
 		Stats.MaxAbsPitchDeg = FMath::Max(Stats.MaxAbsPitchDeg, FMath::Abs(S.PitchDeg));
 		Stats.MaxAbsRollDeg = FMath::Max(Stats.MaxAbsRollDeg, FMath::Abs(S.RollDeg));
-		Stats.MaxInclinationDeg = FMath::Max(Stats.MaxInclinationDeg, static_cast<float>(RammsCurb::InclinationDeg(S.PitchDeg, S.RollDeg)));
+		Stats.MaxInclinationDeg = FMath::Max(Stats.MaxInclinationDeg, static_cast<float>(rammp::curb::inclination_deg(S.PitchDeg, S.RollDeg)));
 
 		// The stability margin, against the wheels on the ground (none: the robot is off it, the lowest margin).
 		const float Margin = SupportMarginCm(S.Contacts, S.ComXY);

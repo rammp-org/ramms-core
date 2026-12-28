@@ -3,7 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "Curb/RammsCurbRobotModel.h"
+#include "Curb/RammsCurbLibrary.h"
 
 struct FRammsGroundSupport;
 
@@ -31,16 +31,16 @@ namespace RammsCurb
 		/** From the crossing's own measurement (its legs, its support -- what it decides by); else measured afresh for
 		 *  the view while no crossing runs. */
 		bool		  bCrossing = false;
-		FChassisFrame Frame;
+		rammp::curb::ChassisFrame Frame;
 		/** The seat as measured (bValid false: the robot has none, or it does not read). */
-		FMeasuredSeat Seat;
+		rammp::curb::MeasuredSeat Seat;
 		/** The margins (CenterOfMass in the world): with the seat where it is measured. */
-		FPoseMargin Margin;
+		rammp::curb::PoseMargin Margin;
 		/** The same with the seat at its zero pose, level: what the model gives without the seat's measure. */
-		FPoseMargin MarginSeatAtZero;
+		rammp::curb::PoseMargin MarginSeatAtZero;
 		/** Each leg's wheel: on the ground carrying the robot, and its contact (world; meaningful where it supports). */
 		TArray<bool, TInlineAllocator<8>>	 Support;
-		TArray<FVector, TInlineAllocator<8>> Contacts;
+		rammp::SmallVector<rammp::Vec3d, 8>	 Contacts;
 		/** The heading the dynamic margin brakes or speeds up along (unit, horizontal) and at what (cm/s^2). */
 		FVector2D Heading = FVector2D(1.0, 0.0);
 		double	  Acceleration = 0.0;
@@ -63,9 +63,9 @@ namespace RammsCurb
 		 *  which wheel each is (INDEX_NONE: another body). */
 		TArray<FVector, TInlineAllocator<16>> Points;
 		TArray<int32, TInlineAllocator<16>>	  Wheel;
-		/** The margins: standing (HullMargin of the centre of mass's ground point inside the bearing points) and braking
-		 *  or speeding up (DynamicMargin, its height over the points' mean height); Support the points. */
-		FPoseMargin Margin;
+		/** The margins: standing (hull_margin of the centre of mass's ground point inside the bearing points) and braking
+		 *  or speeding up (dynamic_margin, its height over the points' mean height); Support the points. */
+		rammp::curb::PoseMargin Margin;
 	};
 
 	/**
@@ -79,7 +79,7 @@ namespace RammsCurb
 		double Deceleration, FPhysicsStability& Out);
 
 	/** Where a world point is in a chassis frame (cm). */
-	FVector ToChassis(const FChassisFrame& Frame, const FVector& World);
+	FVector ToChassis(const rammp::curb::ChassisFrame& Frame, const FVector& World);
 
 	/** The development stability trace (console variable Ramms.Curb.StabilityTrace, a file path; empty off): the file
 	 *  each controller appends a line of JSON to every tick, as set, or empty. Development and debug builds only: always
@@ -97,6 +97,6 @@ namespace RammsCurb
 	/** JSON for a vector, rounded to 0.01 cm. */
 	FString TraceVector(const FVector& V);
 	/** JSON for the trace: a frame, a margin. */
-	FString TraceFrame(const FChassisFrame& Frame);
-	FString TraceMargin(const FPoseMargin& Margin);
+	FString TraceFrame(const rammp::curb::ChassisFrame& Frame);
+	FString TraceMargin(const rammp::curb::PoseMargin& Margin);
 } // namespace RammsCurb

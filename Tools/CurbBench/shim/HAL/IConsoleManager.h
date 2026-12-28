@@ -11,6 +11,14 @@ enum EConsoleVariableFlags : uint32
 	ECVF_SetByConsole = 0x0f000000
 };
 
+class IConsoleVariable;
+/** What is called with one that has been set. */
+struct FConsoleVariableDelegate
+{
+	static FConsoleVariableDelegate		   CreateLambda(std::function<void(IConsoleVariable*)> Do) { return { MoveTemp(Do) }; }
+	std::function<void(IConsoleVariable*)> Do;
+};
+
 class IConsoleVariable
 {
 public:
@@ -40,7 +48,18 @@ public:
 	{
 		SetNumber(static_cast<double>(Value));
 	}
+	void		SetOnChangedCallback(FConsoleVariableDelegate Delegate) { OnChanged = MoveTemp(Delegate); }
 	std::string Name, Help;
+
+protected:
+	void Changed()
+	{
+		if (OnChanged.Do)
+		{
+			OnChanged.Do(this);
+		}
+	}
+	FConsoleVariableDelegate OnChanged;
 };
 
 /** Every console variable there is, by name. */
@@ -63,7 +82,18 @@ public:
 		}
 		return nullptr;
 	}
+	/** One that is not a TAutoConsoleVariable; none where the name is taken. */
+	template <typename T>
+	IConsoleVariable* RegisterConsoleVariable(const char* Name, T Default, const char* Help, uint32 Flags = ECVF_Default);
+	void			  UnregisterConsoleObject(IConsoleVariable* Variable, bool = true)
+	{
+		Variables.erase(std::remove(Variables.begin(), Variables.end(), Variable), Variables.end());
+		Registered.erase(std::remove_if(Registered.begin(), Registered.end(), [&](const auto& One) { return One.get() == Variable; }), Registered.end());
+	}
 	std::vector<IConsoleVariable*> Variables;
+
+private:
+	std::vector<std::unique_ptr<IConsoleVariable>> Registered;
 };
 
 template <typename T>
@@ -82,13 +112,29 @@ public:
 	IConsoleVariable* operator->() { return this; }
 	IConsoleVariable* AsVariable() { return this; }
 	double			  GetNumber() const override { return static_cast<double>(GetValueOnAnyThread()); }
-	void			  SetNumber(double V) override { Value.store(static_cast<T>(V), std::memory_order_relaxed); }
-	void			  Reset() override { Value.store(First, std::memory_order_relaxed); }
+	void			  SetNumber(double V) override { Put(static_cast<T>(V)); }
+	void			  Reset() override { Put(First); }
 
 private:
+	void Put(T V)
+	{
+		Value.store(V, std::memory_order_relaxed);
+		Changed();
+	}
 	std::atomic<T> Value;
 	const T		   First;
 };
+
+template <typename T>
+IConsoleVariable* IConsoleManager::RegisterConsoleVariable(const char* Name, T Default, const char* Help, uint32 Flags)
+{
+	if (FindConsoleVariable(Name))
+	{
+		return nullptr;
+	}
+	Registered.push_back(std::make_unique<TAutoConsoleVariable<T>>(Name, Default, Help, Flags)); // (it puts itself among the Variables)
+	return Registered.back().get();
+}
 
 /** One that holds words. */
 template <>

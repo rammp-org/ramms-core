@@ -40,8 +40,8 @@ constexpr espp::Vector2d<To> cast(const espp::Vector2d<From> &v) {
 /// @brief No index: no leg, no point.
 inline constexpr int kNone = -1;
 
-using std::abs, std::atan, std::atan2, std::ceil, std::cos, std::floor, std::sin, std::sqrt,
-    std::tan;
+using std::abs, std::atan, std::atan2, std::ceil, std::cos, std::exp, std::floor, std::log,
+    std::sin, std::sqrt, std::tan;
 
 /**
  * @brief The larger of two.
@@ -87,6 +87,20 @@ template <std::floating_point T> T acos(T x) { return std::acos(clamp(x, T(-1), 
 template <std::floating_point T> T round(T x) { return floor(x + T(0.5)); }
 template <std::floating_point T> int round_to_int(T x) { return static_cast<int>(round(x)); }
 template <std::floating_point T> int ceil_to_int(T x) { return static_cast<int>(ceil(x)); }
+template <std::floating_point T> int floor_to_int(T x) { return static_cast<int>(floor(x)); }
+
+/// @brief The same angle (rad) within half a turn of 0.
+template <std::floating_point T> constexpr T unwind_radians(T angle) {
+  while (angle > std::numbers::pi_v<T>) {
+    angle -= T(2) * std::numbers::pi_v<T>;
+  }
+  while (angle < -std::numbers::pi_v<T>) {
+    angle += T(2) * std::numbers::pi_v<T>;
+  }
+  return angle;
+}
+/// @brief How far to turn (rad), the short way, to come from one angle to another.
+constexpr double angle_between(double from, double to) { return unwind_radians(to - from); }
 
 /**
  * @brief x is a number, and not infinite.
@@ -119,6 +133,15 @@ bool nearly_equal(const espp::Vector2d<T> &a, const espp::Vector2d<T> &b,
   return nearly_equal(a.x(), b.x(), tolerance) && nearly_equal(a.y(), b.y(), tolerance);
 }
 template <std::floating_point T>
+bool nearly_equal(const espp::Vector3d<T> &a, const espp::Vector3d<T> &b,
+                  std::type_identity_t<T> tolerance) {
+  return nearly_equal(a.x(), b.x(), tolerance) && nearly_equal(a.y(), b.y(), tolerance) &&
+         nearly_equal(a.z(), b.z(), tolerance);
+}
+template <std::floating_point T> bool nearly_zero(T value, std::type_identity_t<T> tolerance) {
+  return abs(value) <= tolerance;
+}
+template <std::floating_point T>
 bool nearly_zero(const espp::Vector2d<T> &v, std::type_identity_t<T> tolerance = T(1e-4)) {
   return abs(v.x()) <= tolerance && abs(v.y()) <= tolerance;
 }
@@ -128,8 +151,24 @@ constexpr T dot(const espp::Vector2d<T> &a, const espp::Vector2d<T> &b) {
   return a.dot(b);
 }
 template <std::floating_point T>
+constexpr T dot(const espp::Vector3d<T> &a, const espp::Vector3d<T> &b) {
+  return a.dot(b);
+}
+template <std::floating_point T>
 constexpr T cross(const espp::Vector2d<T> &a, const espp::Vector2d<T> &b) {
   return a.x() * b.y() - a.y() * b.x();
+}
+template <std::floating_point T>
+constexpr espp::Vector3d<T> cross(const espp::Vector3d<T> &a, const espp::Vector3d<T> &b) {
+  return espp::Vector3d<T>(a.y() * b.z() - a.z() * b.y(), a.z() * b.x() - a.x() * b.z(),
+                           a.x() * b.y() - a.y() * b.x());
+}
+
+/// @brief From a (t 0) to b (t 1).
+template <std::floating_point T>
+espp::Vector2d<T> lerp(const espp::Vector2d<T> &a, const espp::Vector2d<T> &b,
+                       std::type_identity_t<T> t) {
+  return a + (b - a) * t;
 }
 
 /**
@@ -145,6 +184,10 @@ template <std::floating_point T> T length(const espp::Vector3d<T> &v) {
   return sqrt(v.magnitude_squared());
 }
 template <std::floating_point T>
+T distance(const espp::Vector2d<T> &a, const espp::Vector2d<T> &b) {
+  return length(a - b);
+}
+template <std::floating_point T>
 T distance(const espp::Vector3d<T> &a, const espp::Vector3d<T> &b) {
   return length(a - b);
 }
@@ -154,6 +197,13 @@ T distance(const espp::Vector3d<T> &a, const espp::Vector3d<T> &b) {
 template <std::floating_point T> espp::Vector2d<T> unit(const espp::Vector2d<T> &v) {
   const T squared = v.magnitude_squared();
   return squared > T(1e-8) ? v * (T(1) / sqrt(squared)) : espp::Vector2d<T>{};
+}
+template <std::floating_point T> espp::Vector3d<T> unit(const espp::Vector3d<T> &v) {
+  const T squared = v.magnitude_squared();
+  return squared > T(1e-8) ? v * (T(1) / sqrt(squared)) : espp::Vector3d<T>{};
+}
+template <typename T> constexpr T component(const espp::Vector2d<T> &v, int index) {
+  return index == 0 ? v.x() : v.y();
 }
 template <typename T> constexpr espp::Vector2d<T> xy(const espp::Vector3d<T> &v) {
   return espp::Vector2d<T>(v.x(), v.y());

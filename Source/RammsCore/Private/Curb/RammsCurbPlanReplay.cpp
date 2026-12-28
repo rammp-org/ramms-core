@@ -7,9 +7,8 @@
 // exactly, as often as wanted (the planner is pure: the same input gives the
 // same plan). The tools are not in shipping builds.
 
-#include "Curb/RammsCurbPlanner.h"
+#include "Curb/RammsCurbPlanReplay.h"
 
-#include "Curb/RammsCurbExecutor.h"
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformTime.h"
@@ -31,7 +30,7 @@ namespace RammsCurb
 	namespace
 	{
 		constexpr uint32 PlanInputMagic = 0x49504352; // "RCPI"
-		/** 2: the robot moving as it asked (FPlannerInput::bOnTheMove); a version-1
+		/** 2: the robot moving as it asked (PlannerInput::on_the_move); a version-1
 		 *  file reads with it false. */
 		constexpr int32 PlanInputVersion = 9; // 3: the model's seat; 4: its aft speed-up, fore slow-down and shift easing; 5: the finish stance; 6: the seat reach share; 7: the margin dynamics; 8: the command delay; 9: the seat's fallback height
 
@@ -44,7 +43,67 @@ namespace RammsCurb
 			TStruct::StaticStruct()->SerializeItem(Proxy, &Value, nullptr);
 		}
 
-		bool SerializeInput(FArchive& Ar, FPlannerInput& In)
+		/** The library's own types, written as what they were before they were the
+		 *  library's: a file keeps its format. */
+		template <typename TUnreal, typename TLib>
+		void SerializeAs(FArchive& Ar, TLib& Value)
+		{
+			TUnreal Unreal = FromLib(Value);
+			Ar << Unreal;
+			Value = ToLib(Unreal);
+		}
+		void Field(FArchive& Ar, rammp::Vec2d& V)
+		{
+			SerializeAs<FVector2D>(Ar, V);
+		}
+		void Field(FArchive& Ar, rammp::Vec3d& V)
+		{
+			SerializeAs<FVector>(Ar, V);
+		}
+		template <typename T>
+		requires std::is_arithmetic_v<T>
+		void Field(FArchive& Ar, T& V)
+		{
+			Ar << V;
+		}
+		template <typename T>
+		requires std::is_arithmetic_v<T>
+		void Field(FArchive& Ar, std::vector<T>& Values)
+		{
+			TArray<T> Array = FromLib(Values);
+			Ar << Array;
+			Values.assign(Array.GetData(), Array.GetData() + Array.Num());
+		}
+		void Field(FArchive& Ar, std::vector<bool>& Values)
+		{
+			TBitArray<> Bits;
+			for (const bool bValue : Values)
+			{
+				Bits.Add(bValue);
+			}
+			Ar << Bits;
+			Values.resize(Bits.Num());
+			for (int32 i = 0; i < Bits.Num(); ++i)
+			{
+				Values[i] = Bits[i];
+			}
+		}
+		void Field(FArchive& Ar, rammp::curb::FourBarTable& Table)
+		{
+			Table.fields([&Ar](auto& Value) { Field(Ar, Value); });
+		}
+		void Field(FArchive& Ar, rammp::curb::FiveBarGrid& Grid)
+		{
+			Grid.fields([&Ar](auto& Value) { Field(Ar, Value); });
+		}
+		/** One after another. */
+		template <typename... TValues>
+		void Fields(FArchive& Ar, TValues&... Values)
+		{
+			(Field(Ar, Values), ...);
+		}
+
+		bool SerializeInput(FArchive& Ar, rammp::curb::PlannerInput& In)
 		{
 			uint32 Magic = PlanInputMagic;
 			int32  Version = PlanInputVersion;
@@ -53,7 +112,7 @@ namespace RammsCurb
 			{
 				return false;
 			}
-			int32 NumModelLegs = In.Model.Legs.Num();
+			int32 NumModelLegs = In.model.legs.size();
 			Ar << NumModelLegs;
 			if (Ar.IsLoading())
 			{
@@ -61,29 +120,29 @@ namespace RammsCurb
 				{
 					return false;
 				}
-				In.Model.Legs.SetNum(NumModelLegs);
+				In.model.legs.resize(NumModelLegs);
 			}
-			for (FModelLeg& L : In.Model.Legs)
+			for (rammp::curb::ModelLeg& L : In.model.legs)
 			{
-				uint8 Kind = static_cast<uint8>(L.Kind);
-				uint8 Axle = static_cast<uint8>(L.Axle);
-				Ar << Kind << Axle << L.Y << L.RadiusCm << L.ContactWidthCm << L.MovingMassKg << L.ZeroPose << L.RollDirection << L.FourBar;
-				L.Kind = static_cast<ERammsCurbLegKind>(Kind);
-				L.Axle = static_cast<ERammsCurbAxle>(Axle);
+				uint8 Kind = static_cast<uint8>(L.kind);
+				uint8 Axle = static_cast<uint8>(L.axle);
+				Fields(Ar, Kind, Axle, L.y, L.radius_cm, L.contact_width_cm, L.moving_mass_kg, L.zero_pose, L.roll_direction, L.four_bar);
+				L.kind = static_cast<rammp::curb::LegKind>(Kind);
+				L.axle = static_cast<rammp::curb::Axle>(Axle);
 			}
-			Ar << In.Model.CenterOfMass << In.Model.MassKg << In.Model.BellyHalfExtent << In.Model.BellyUndersideCm;
+			Fields(Ar, In.model.center_of_mass, In.model.mass_kg, In.model.belly_half_extent, In.model.belly_underside_cm);
 			if (Version >= 3)
 			{
-				FModelSeat& S = In.Model.Seat;
-				Ar << S.bHas << S.ZeroPivot << S.MechanismMassKg << S.PayloadMassKg << S.PayloadOffset << S.HeightCm << S.XRange << S.MaxPitchRad
-				   << S.bTilts << S.ShiftSpeedCmS;
+				rammp::curb::ModelSeat& S = In.model.seat;
+				Fields(Ar, S.has, S.zero_pivot, S.mechanism_mass_kg, S.payload_mass_kg, S.payload_offset, S.height_cm, S.x_range, S.max_pitch_rad, S.tilts,
+					S.shift_speed_cm_s);
 			}
 			if (Version >= 4)
 			{
-				FModelSeat& S = In.Model.Seat;
-				Ar << S.AftSpeedUpCmS << S.ForeSlowDownCmS << S.ShiftAccelCmS2;
+				rammp::curb::ModelSeat& S = In.model.seat;
+				Ar << S.aft_speed_up_cm_s << S.fore_slow_down_cm_s << S.shift_accel_cm_s2;
 			}
-			int32 NumLegs = In.Legs.Num();
+			int32 NumLegs = In.legs.size();
 			Ar << NumLegs;
 			if (Ar.IsLoading())
 			{
@@ -91,52 +150,56 @@ namespace RammsCurb
 				{
 					return false;
 				}
-				In.Legs.SetNum(NumLegs);
+				In.legs.resize(NumLegs);
 			}
-			for (FPlannerLeg& L : In.Legs)
+			for (rammp::curb::PlannerLeg& L : In.legs)
 			{
-				FString Name = L.Name.ToString();
-				Ar << Name << L.TyreWidthCm << L.PreloadCm << L.Measured << L.bOffGround << L.MaxCrankRateRadS << L.Grid;
-				L.Name = FName(*Name);
+				FString Name = FromLib(L.name);
+				Ar << Name;
+				Fields(Ar, L.tyre_width_cm, L.preload_cm, L.measured, L.off_ground, L.max_crank_rate_rad_s, L.grid);
+				L.name = ToLib(Name);
 			}
-			SerializeTagged(Ar, In.Terrain);
-			SerializeTagged(Ar, In.Tuning);
-			Ar << In.Origin << In.OriginZ << In.Heading << In.AttitudeDeg << In.EntrySpeedCmS << In.bTryNoWalk << In.bTryKnots << In.bTrySearch;
+			FRammsCurbTerrain Terrain = FromLib(In.terrain);
+			FRammsCurbTuning  Tuning = FromLib(In.tuning);
+			SerializeTagged(Ar, Terrain);
+			SerializeTagged(Ar, Tuning);
+			In.terrain = ToLib(Terrain);
+			In.tuning = ToLib(Tuning);
+			Fields(Ar, In.origin, In.origin_z, In.heading, In.attitude_deg, In.entry_speed_cm_s, In.try_no_walk, In.try_knots, In.try_search);
 			if (Version >= 2)
 			{
-				Ar << In.bOnTheMove;
+				Ar << In.on_the_move;
 			}
 			if (Version >= 5)
 			{
-				FFinishStance& F = In.Finish;
-				Ar << F.bValid << F.Lift << F.LiftZ << F.bHasCentreX << F.CentreX << F.bHasSeatX << F.SeatX;
+				rammp::curb::FinishStance& F = In.finish;
+				Fields(Ar, F.valid, F.lift, F.lift_z, F.has_centre_x, F.centre_x, F.has_seat_x, F.seat_x);
 			}
 			if (Version >= 6)
 			{
-				Ar << In.SeatReachShare;
+				Ar << In.seat_reach_share;
 			}
 			if (Version >= 7)
 			{
-				Ar << In.MarginAcceleration << In.MarginDeceleration;
+				Ar << In.margin_acceleration << In.margin_deceleration;
 			}
 			if (Version >= 8)
 			{
-				Ar << In.CommandDelaySeconds;
+				Ar << In.command_delay_seconds;
 			}
 			if (Version >= 9)
 			{
-				FPlannerInput::FSeatFallback& F = In.SeatFallback;
-				Ar << F.bSet << F.HeightCm << F.XRange;
+				Fields(Ar, In.seat_fallback.set, In.seat_fallback.height_cm, In.seat_fallback.x_range);
 			}
 			return !Ar.IsError();
 		}
 	} // namespace
 
-	bool SavePlannerInput(const FPlannerInput& In, const FString& Path, FString& OutWhy)
+	bool SavePlannerInput(const rammp::curb::PlannerInput& In, const FString& Path, FString& OutWhy)
 	{
 		TArray<uint8>  Bytes;
 		FMemoryWriter  Writer(Bytes);
-		FPlannerInput& Copy = const_cast<FPlannerInput&>(In); // saving reads it only
+		rammp::curb::PlannerInput& Copy = const_cast<rammp::curb::PlannerInput&>(In); // saving reads it only
 		if (!SerializeInput(Writer, Copy))
 		{
 			OutWhy = TEXT("the planner input could not be written");
@@ -150,7 +213,7 @@ namespace RammsCurb
 		return true;
 	}
 
-	bool LoadPlannerInput(const FString& Path, FPlannerInput& Out, FString& OutWhy)
+	bool LoadPlannerInput(const FString& Path, rammp::curb::PlannerInput& Out, FString& OutWhy)
 	{
 		TArray<uint8> Bytes;
 		if (!FFileHelper::LoadFileToArray(Bytes, *Path))
@@ -159,7 +222,7 @@ namespace RammsCurb
 			return false;
 		}
 		FMemoryReader Reader(Bytes);
-		Out = FPlannerInput();
+		Out = rammp::curb::PlannerInput();
 		if (!SerializeInput(Reader, Out))
 		{
 			OutWhy = FString::Printf(TEXT("%s is not a planner input (or not this version of one)"), *Path);
@@ -248,7 +311,7 @@ namespace RammsCurb
 			{
 				TSharedRef<FJsonObject> Row = MakeShared<FJsonObject>();
 				Row->SetStringField(TEXT("file"), FPaths::GetCleanFilename(File));
-				FPlannerInput In;
+				rammp::curb::PlannerInput In;
 				FString		  Why;
 				if (!LoadPlannerInput(File, In, Why))
 				{
@@ -256,19 +319,21 @@ namespace RammsCurb
 					Rows.Add(MakeShared<FJsonValueObject>(Row));
 					continue;
 				}
+				FRammsCurbTuning Tuning = FromLib(In.tuning);
 				for (const TPair<FProperty*, FString>& O : Overrides)
 				{
-					if (!O.Key->ImportText_InContainer(*O.Value, &In.Tuning, nullptr, PPF_None))
+					if (!O.Key->ImportText_InContainer(*O.Value, &Tuning, nullptr, PPF_None))
 					{
 						Row->SetStringField(TEXT("error"), FString::Printf(TEXT("cannot set %s to '%s'"), *O.Key->GetName(), *O.Value));
 					}
 				}
+				In.tuning = ToLib(Tuning);
 				const double CrankRate = CVarCurbReplayCrankRate.GetValueOnGameThread();
 				if (CrankRate >= 0.0)
 				{
-					for (FPlannerLeg& L : In.Legs)
+					for (rammp::curb::PlannerLeg& L : In.legs)
 					{
-						L.MaxCrankRateRadS = CrankRate;
+						L.max_crank_rate_rad_s = CrankRate;
 					}
 					Row->SetNumberField(TEXT("crank_rate"), CrankRate);
 				}
@@ -278,8 +343,8 @@ namespace RammsCurb
 					FString Fore, Accel;
 					if (SeatArgs.Split(TEXT(","), &Fore, &Accel))
 					{
-						In.Model.Seat.ForeSlowDownCmS = FCString::Atod(*Fore);
-						In.Model.Seat.ShiftAccelCmS2 = FCString::Atod(*Accel);
+						In.model.seat.fore_slow_down_cm_s = FCString::Atod(*Fore);
+						In.model.seat.shift_accel_cm_s2 = FCString::Atod(*Accel);
 						Row->SetStringField(TEXT("seat"), SeatArgs);
 					}
 				}
@@ -288,97 +353,97 @@ namespace RammsCurb
 				{
 					// Further back along the heading by Shift, at the near surface's
 					// height there; the pose, the attitude and the terrain as recorded.
-					const FVector2D Was = In.Origin;
-					In.Origin -= In.Heading.GetSafeNormal() * Shift;
-					In.OriginZ += In.Terrain.Near.HeightAt(In.Origin) - In.Terrain.Near.HeightAt(Was);
+					const rammp::Vec2d Was = In.origin;
+					In.origin -= rammp::unit(In.heading) * Shift;
+					In.origin_z += In.terrain.near_side.height_at(In.origin) - In.terrain.near_side.height_at(Was);
 					Row->SetNumberField(TEXT("shift_cm"), Shift);
 				}
 				const double		Started = FPlatformTime::Seconds();
-				const FCurbSchedule S = PlanCrossing(In);
+				const rammp::curb::CurbSchedule S = rammp::curb::plan_crossing(In);
 				Row->SetNumberField(TEXT("wall_ms"), 1000.0 * (FPlatformTime::Seconds() - Started));
 				{
 					// What the input held (the start the plan was made from), to tell two
 					// starts apart.
 					TSharedRef<FJsonObject> Start = MakeShared<FJsonObject>();
 					Start->SetNumberField(TEXT("to_edge_cm"),
-						-In.Terrain.DistancePastEdge(In.Origin) / FMath::Max(1e-3, FVector2D::DotProduct(In.Heading.GetSafeNormal(), In.Terrain.EdgeNormal)));
-					Start->SetNumberField(TEXT("origin_z"), In.OriginZ);
-					Start->SetNumberField(TEXT("pitch"), In.AttitudeDeg.X);
-					Start->SetNumberField(TEXT("roll"), In.AttitudeDeg.Y);
-					Start->SetNumberField(TEXT("entry_speed"), In.EntrySpeedCmS);
-					Start->SetNumberField(TEXT("seat_reach_share"), In.SeatReachShare);
-					Start->SetNumberField(TEXT("margin_acceleration"), In.MarginAcceleration);
-					Start->SetNumberField(TEXT("margin_deceleration"), In.MarginDeceleration);
-					Start->SetNumberField(TEXT("heading_deg"), FMath::RadiansToDegrees(FMath::Atan2(In.Heading.Y, In.Heading.X)));
-					Start->SetNumberField(TEXT("step_cm"), In.Terrain.StepHeightCm);
-					Start->SetNumberField(TEXT("approach_deg"), In.Terrain.ApproachAngleDeg);
+						-In.terrain.distance_past_edge(In.origin) / FMath::Max(1e-3, rammp::dot(rammp::unit(In.heading), In.terrain.edge_normal)));
+					Start->SetNumberField(TEXT("origin_z"), In.origin_z);
+					Start->SetNumberField(TEXT("pitch"), In.attitude_deg.x());
+					Start->SetNumberField(TEXT("roll"), In.attitude_deg.y());
+					Start->SetNumberField(TEXT("entry_speed"), In.entry_speed_cm_s);
+					Start->SetNumberField(TEXT("seat_reach_share"), In.seat_reach_share);
+					Start->SetNumberField(TEXT("margin_acceleration"), In.margin_acceleration);
+					Start->SetNumberField(TEXT("margin_deceleration"), In.margin_deceleration);
+					Start->SetNumberField(TEXT("heading_deg"), FMath::RadiansToDegrees(FMath::Atan2(In.heading.y(), In.heading.x())));
+					Start->SetNumberField(TEXT("step_cm"), In.terrain.step_height_cm);
+					Start->SetNumberField(TEXT("approach_deg"), In.terrain.approach_angle_deg);
 					TArray<TSharedPtr<FJsonValue>> Legs;
-					for (const FPlannerLeg& L : In.Legs)
+					for (const rammp::curb::PlannerLeg& L : In.legs)
 					{
-						Legs.Add(MakeShared<FJsonValueString>(FString::Printf(TEXT("%s %.2f %.2f%s"), *L.Name.ToString(), L.Measured.X, L.Measured.Y,
-							L.bOffGround ? TEXT(" off") : TEXT(""))));
+						Legs.Add(MakeShared<FJsonValueString>(FString::Printf(TEXT("%s %.2f %.2f%s"), *FromLib(L.name), L.measured.x(), L.measured.y(),
+							L.off_ground ? TEXT(" off") : TEXT(""))));
 					}
 					Start->SetArrayField(TEXT("legs"), Legs);
 					Row->SetObjectField(TEXT("start"), Start);
 				}
-				Row->SetStringField(TEXT("class"), PlanClassName(S.Class));
-				Row->SetStringField(TEXT("summary"), S.Summary);
-				Row->SetNumberField(TEXT("floor"), S.VFloor);
-				Row->SetNumberField(TEXT("tilt"), S.PlannedMaxTiltDeg);
-				Row->SetNumberField(TEXT("pitch"), S.PlannedTiltDeg.X);
-				Row->SetNumberField(TEXT("roll"), S.PlannedTiltDeg.Y);
-				Row->SetNumberField(TEXT("stops"), S.PlannedStops);
-				Row->SetNumberField(TEXT("margin"), S.MinMargin);
-				Row->SetNumberField(TEXT("corridor"), S.NarrowestCorridorCm);
-				Row->SetNumberField(TEXT("seconds"), S.PlannedCrossingSeconds);
-				Row->SetNumberField(TEXT("plan_ms"), S.PlanMs);
-				Row->SetNumberField(TEXT("approach_margin"), S.ApproachMarginCm);
-				Row->SetBoolField(TEXT("level_in_at_rest"), S.bLevelInAtRest);
+				Row->SetStringField(TEXT("class"), FromLib(rammp::curb::plan_class_name(S.plan_class)));
+				Row->SetStringField(TEXT("summary"), FromLib(S.summary));
+				Row->SetNumberField(TEXT("floor"), S.v_floor);
+				Row->SetNumberField(TEXT("tilt"), S.planned_max_tilt_deg);
+				Row->SetNumberField(TEXT("pitch"), S.planned_tilt_deg.x());
+				Row->SetNumberField(TEXT("roll"), S.planned_tilt_deg.y());
+				Row->SetNumberField(TEXT("stops"), S.planned_stops);
+				Row->SetNumberField(TEXT("margin"), S.min_margin);
+				Row->SetNumberField(TEXT("corridor"), S.narrowest_corridor_cm);
+				Row->SetNumberField(TEXT("seconds"), S.planned_crossing_seconds);
+				Row->SetNumberField(TEXT("plan_ms"), S.plan_ms);
+				Row->SetNumberField(TEXT("approach_margin"), S.approach_margin_cm);
+				Row->SetBoolField(TEXT("level_in_at_rest"), S.level_in_at_rest);
 				TArray<TSharedPtr<FJsonValue>> Lines;
-				for (const FString& L : S.Lines)
+				for (const std::string& L : S.lines)
 				{
-					Lines.Add(MakeShared<FJsonValueString>(L));
+					Lines.Add(MakeShared<FJsonValueString>(FromLib(L)));
 				}
 				Row->SetArrayField(TEXT("schedule"), Lines);
 				const double ExecDt = CVarCurbReplayExecDt.GetValueOnGameThread();
-				if (ExecDt > 0.0 && S.IsValid())
+				if (ExecDt > 0.0 && S.is_valid())
 				{
 					// The executor on this plan, closed round its kinematic robot at the
 					// tick asked (the controller ticks once per frame).
-					FExecDryRunOptions Options;
-					Options.Dt = ExecDt;
-					Options.TraceEvery = FMath::Max(0, CVarCurbReplayExecTrace.GetValueOnGameThread());
-					const FExecDryRunResult R = ExecDryRun(In, S, Options);
+					rammp::curb::ExecDryRunOptions Options;
+					Options.dt = ExecDt;
+					Options.trace_every = FMath::Max(0, CVarCurbReplayExecTrace.GetValueOnGameThread());
+					const rammp::curb::ExecDryRunResult R = rammp::curb::exec_dry_run(In, S, Options);
 					TSharedRef<FJsonObject> Exec = MakeShared<FJsonObject>();
-					Exec->SetBoolField(TEXT("done"), R.bDone);
-					Exec->SetNumberField(TEXT("seconds"), R.Seconds);
-					Exec->SetNumberField(TEXT("min_speed"), R.MinSpeedCmS);
-					Exec->SetNumberField(TEXT("stops"), R.Stops);
-					Exec->SetNumberField(TEXT("holds"), R.Counts.Holds);
-					Exec->SetNumberField(TEXT("deadline_legs"), R.Counts.DeadlineLegs);
-					Exec->SetNumberField(TEXT("braking_ticks"), R.Counts.BrakingTicks);
-					Exec->SetNumberField(TEXT("max_tilt"), R.MaxTiltDeg);
-					Exec->SetNumberField(TEXT("deadline_under_plan"), R.MaxDeadlineUnderPlanCmS);
-					Exec->SetNumberField(TEXT("final_pitch"), R.FinalAttitudeDeg.X);
-					Exec->SetNumberField(TEXT("final_roll"), R.FinalAttitudeDeg.Y);
-					Exec->SetNumberField(TEXT("min_margin"), R.MinMarginCm);
-					Exec->SetBoolField(TEXT("faulted"), R.bFaulted);
-					Exec->SetStringField(TEXT("fault"), R.FaultWhy);
-					auto Strings = [](const TArray<FString>& In) {
+					Exec->SetBoolField(TEXT("done"), R.done);
+					Exec->SetNumberField(TEXT("seconds"), R.seconds);
+					Exec->SetNumberField(TEXT("min_speed"), R.min_speed_cm_s);
+					Exec->SetNumberField(TEXT("stops"), R.stops);
+					Exec->SetNumberField(TEXT("holds"), R.counts.holds);
+					Exec->SetNumberField(TEXT("deadline_legs"), R.counts.deadline_legs);
+					Exec->SetNumberField(TEXT("braking_ticks"), R.counts.braking_ticks);
+					Exec->SetNumberField(TEXT("max_tilt"), R.max_tilt_deg);
+					Exec->SetNumberField(TEXT("deadline_under_plan"), R.max_deadline_under_plan_cm_s);
+					Exec->SetNumberField(TEXT("final_pitch"), R.final_attitude_deg.x());
+					Exec->SetNumberField(TEXT("final_roll"), R.final_attitude_deg.y());
+					Exec->SetNumberField(TEXT("min_margin"), R.min_margin_cm);
+					Exec->SetBoolField(TEXT("faulted"), R.faulted);
+					Exec->SetStringField(TEXT("fault"), FromLib(R.fault_why));
+					auto Strings = [](const std::vector<std::string>& In) {
 						TArray<TSharedPtr<FJsonValue>> Out;
-						for (const FString& L : In)
+						for (const std::string& L : In)
 						{
-							Out.Add(MakeShared<FJsonValueString>(L));
+							Out.Add(MakeShared<FJsonValueString>(FromLib(L)));
 						}
 						return Out;
 					};
-					Exec->SetArrayField(TEXT("notes"), Strings(R.Notes));
-					Exec->SetArrayField(TEXT("log"), Strings(R.Log));
-					Exec->SetArrayField(TEXT("trace"), Strings(R.Trace));
+					Exec->SetArrayField(TEXT("notes"), Strings(R.notes));
+					Exec->SetArrayField(TEXT("log"), Strings(R.log));
+					Exec->SetArrayField(TEXT("trace"), Strings(R.trace));
 					Row->SetObjectField(TEXT("exec"), Exec);
 				}
 				Rows.Add(MakeShared<FJsonValueObject>(Row));
-				Ar.Logf(TEXT("ramms.Curb.PlanReplay: %s: %s (%.1f ms)"), *FPaths::GetCleanFilename(File), *S.Summary, S.PlanMs);
+				Ar.Logf(TEXT("ramms.Curb.PlanReplay: %s: %s (%.1f ms)"), *FPaths::GetCleanFilename(File), *FromLib(S.summary), S.plan_ms);
 			}
 			FString					  Text;
 			TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Text);
@@ -397,7 +462,7 @@ namespace RammsCurb
 			FConsoleCommandWithArgsAndOutputDeviceDelegate::CreateStatic(&RunPlanReplay));
 	} // namespace
 
-	void DumpPlannerInputIfAsked(const FPlannerInput& In, FString& OutNote)
+	void DumpPlannerInputIfAsked(const rammp::curb::PlannerInput& In, FString& OutNote)
 	{
 		const FString Path = CVarCurbPlanDumpPath.GetValueOnGameThread();
 		if (Path.IsEmpty())
@@ -409,7 +474,7 @@ namespace RammsCurb
 		CVarCurbPlanDumpPath->Set(TEXT(""), ECVF_SetByConsole);
 	}
 #else
-	void DumpPlannerInputIfAsked(const FPlannerInput& In, FString& OutNote)
+	void DumpPlannerInputIfAsked(const rammp::curb::PlannerInput& In, FString& OutNote)
 	{
 	}
 #endif

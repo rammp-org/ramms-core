@@ -10,7 +10,7 @@
 #include "RammsRammpGen1CurbController.h"
 
 #include "Components/SceneComponent.h"
-#include "Curb/RammsCurbRunStats.h"
+#include "Curb/RammsCurbLibrary.h"
 #include "Curb/RammsCurbScope.h"
 #include "Curb/RammsCurbStabilityView.h"
 #include "Curb/RammsRammpGen1Curb.h"
@@ -108,8 +108,8 @@ void URammsRammpGen1CurbController::TickDebugView(float DeltaTime)
 	{
 		S.Graph.Reset();
 		S.Labels.Reset();
-		S.ChassisMotion.Reset();
-		S.RiderMotion.Reset();
+		S.ChassisMotion.reset();
+		S.RiderMotion.reset();
 		S.Preview = RammsRammpGen1Curb::FViewCurb();
 		RammsCurb::UpdateLabelOverlay(S, *this, false);
 		return;
@@ -121,10 +121,10 @@ void URammsRammpGen1CurbController::TickDebugView(float DeltaTime)
 	const FVector	 F = Chassis->GetForwardVector();
 	const FVector2D	 Heading = FVector2D(F.X, F.Y).GetSafeNormal();
 	const FTransform Xf = Chassis->GetComponentTransform();
-	S.ChassisMotion.Add(Now, FVector2D(Xf.GetLocation().X, Xf.GetLocation().Y), Heading);
+	S.ChassisMotion.add(Now, RammsCurb::ToLib(FVector2D(Xf.GetLocation().X, Xf.GetLocation().Y)), RammsCurb::ToLib(Heading));
 	const USceneComponent* Seat = Body(Config.SeatBody);
 	const FVector		   RiderAt = (Seat ? Seat->GetComponentTransform() : Xf).TransformPosition(Config.RiderOffsetCm);
-	S.RiderMotion.Add(Now, FVector2D(RiderAt.X, RiderAt.Y), Heading);
+	S.RiderMotion.add(Now, RammsCurb::ToLib(FVector2D(RiderAt.X, RiderAt.Y)), RammsCurb::ToLib(Heading));
 
 	// While no crossing runs, the curb a crossing asked for now would cross (or why none), every PreviewIntervalSeconds of
 	// game time: a few hundred traces each.
@@ -161,13 +161,13 @@ void URammsRammpGen1CurbController::TickDebugView(float DeltaTime)
 		using RammsCurb::EGraphSeries;
 		RammsCurb::FDebugGraphSample G;
 		G.T = Now;
-		if (S.ChassisMotion.IsFull())
+		if (S.ChassisMotion.is_full())
 		{
-			G.Set(EGraphSeries::Speed, S.ChassisMotion.GetSpeed());
+			G.Set(EGraphSeries::Speed, S.ChassisMotion.get_speed());
 		}
-		if (S.RiderMotion.IsFull())
+		if (S.RiderMotion.is_full())
 		{
-			G.Set(EGraphSeries::RiderSpeed, S.RiderMotion.GetSpeed());
+			G.Set(EGraphSeries::RiderSpeed, S.RiderMotion.get_speed());
 		}
 		const bool bCrossing = IsCrossing();
 		if (bCrossing && bModeActive)
@@ -184,7 +184,7 @@ void URammsRammpGen1CurbController::TickDebugView(float DeltaTime)
 		const float RollDeg = RammpGen1RollDeg(*Chassis);
 		G.Set(EGraphSeries::Pitch, PitchDeg);
 		G.Set(EGraphSeries::Roll, RollDeg);
-		G.Set(EGraphSeries::Tilt, static_cast<float>(RammsCurb::InclinationDeg(PitchDeg, RollDeg)));
+		G.Set(EGraphSeries::Tilt, static_cast<float>(rammp::curb::inclination_deg(PitchDeg, RollDeg)));
 
 		// The margins: the centre of mass inside the wheels on the ground, and ahead of the drive axle (the rear-lift
 		// rule's); the frame over the edge, in a crossing.
@@ -201,7 +201,7 @@ void URammsRammpGen1CurbController::TickDebugView(float DeltaTime)
 			// (A margin only where something bears.)
 			if (S.Physics.bValid)
 			{
-				G.Set(EGraphSeries::MarginPhysics, static_cast<float>(S.Physics.Margin.StaticCm));
+				G.Set(EGraphSeries::MarginPhysics, static_cast<float>(S.Physics.Margin.static_cm));
 			}
 			G.Set(EGraphSeries::ComAheadOfAxlePhysics, ComAheadForView(S.Physics.CentreOfMass, /*bAsModelled=*/false));
 		}
@@ -321,7 +321,7 @@ void URammsRammpGen1CurbController::WriteStabilityTrace(const FString& Path) con
 		return;
 	}
 	const FTransform			   Xf = Chassis->GetComponentTransform();
-	const RammsCurb::FChassisFrame Frame{ Xf.GetLocation(), Xf.GetUnitAxis(EAxis::X), Xf.GetUnitAxis(EAxis::Y), Xf.GetUnitAxis(EAxis::Z) };
+	const rammp::curb::ChassisFrame Frame{ RammsCurb::ToLib(Xf.GetLocation()), RammsCurb::ToLib(Xf.GetUnitAxis(EAxis::X)), RammsCurb::ToLib(Xf.GetUnitAxis(EAxis::Y)), RammsCurb::ToLib(Xf.GetUnitAxis(EAxis::Z)) };
 	const TArray<FVector>		   Contacts = RammsRammpGen1Curb::GroundContacts(WheelsThisTick(), Config.TouchToleranceCm);
 	const TArray<FVector2D>		   Flat = RammpGen1Flat(Contacts);
 	const FVector				   Com = ComNow();
@@ -612,7 +612,7 @@ void URammsRammpGen1CurbController::DrawDebugRobot(const UWorld* World) const
 		if (DebugView.bLabels)
 		{
 			const FVector Off = Xf.InverseTransformVectorNoScale(Com - PCom);
-			const FString Margin = P.bValid ? FString::Printf(TEXT("margin %.1f cm standing over %d bearing"), P.Margin.StaticCm, P.Margin.Support)
+			const FString Margin = P.bValid ? FString::Printf(TEXT("margin %.1f cm standing over %d bearing"), P.Margin.static_cm, P.Margin.support)
 											: FString::Printf(TEXT("margin none, nothing bears %.0f%% of the weight"), 100.0 * RammsCurb::PhysicsBearShare);
 			RammpGen1Label(S, PCom - FVector(0.0, 0.0, 14.0),
 				FString::Printf(TEXT("centre of mass (physics, %.0f kg): %s, %+.1f cm ahead of the drive axle\nthe model's is %+.1f fore, %+.1f right, %+.1f up of it (cm)"),
@@ -657,7 +657,7 @@ void URammsRammpGen1CurbController::DrawDebugRobot(const UWorld* World) const
 		if (bCrossing)
 		{
 			Lines += FString::Printf(TEXT("\n%s, %.1f s in this step"), bBlended ? TEXT("rolling") : TEXT("stop and step"), PhaseSeconds);
-			Lines += FString::Printf(TEXT("\nspeed %.1f / %.1f cm/s, set by %s"), S.ChassisMotion.IsFull() ? S.ChassisMotion.GetSpeed() : 0.0f, CommandedSpeedCmS(),
+			Lines += FString::Printf(TEXT("\nspeed %.1f / %.1f cm/s, set by %s"), S.ChassisMotion.is_full() ? S.ChassisMotion.get_speed() : 0.0f, CommandedSpeedCmS(),
 				*SpeedSetBy());
 		}
 		Lines += FString::Printf(TEXT("\npitch %+.1f  roll %+.1f deg"), FMath::RadiansToDegrees(PitchRad()), RammpGen1RollDeg(*Chassis));

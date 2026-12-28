@@ -21,32 +21,32 @@ class UCanvas;
  *  public call reaches without a whole crossing run in a simulator. Defined only in the plugin's own tests. */
 struct FRammsCurbControllerTestAccess;
 class APlayerController;
+// The curb planner and executor are a library's, rammp-mobility (Private/Curb/RammsCurbLibrary.h).
+namespace rammp::curb
+{
+	struct CurbSchedule;
+	struct DriveState;
+	struct ExecCommand;
+	struct ExecMeasure;
+	struct FarDepthNeed;
+	struct FinishStance;
+	struct FiveBarGridCache;
+	struct LevelState;
+	struct MeasuredSeat;
+	struct PlannerInput;
+	struct RobotModel;
+	struct RunTelemetry;
+	struct TerrainFitInput;
+	struct TerrainWheel;
+	class Executor;
+	class PlanTask;
+} // namespace rammp::curb
 namespace RammsCurb
 {
-	struct FMeasuredSeat;
-	struct FStabilityReading;
-}
-
-namespace RammsCurb
-{
-	struct FRunTelemetry;
-	struct FDriveState;
-	struct FLevelState;
-	struct FTerrainFitInput;
-	struct FTerrainWheel;
-	struct FFarDepthNeed;
-	struct FRobotModel;
-	struct FCurbSchedule;
-	struct FFiveBarGridCache;
-	struct FPlannerInput;
-	struct FFinishStance;
-	class FPlanTask;
-	class FExecutor;
-	class FAssistWatch;
-	struct FExecMeasure;
-	struct FExecCommand;
-	struct FDebugViewState;
 	struct FDebugPainter;
+	struct FDebugViewState;
+	struct FStabilityReading;
+	class FAssistWatch;
 } // namespace RammsCurb
 
 /*
@@ -192,8 +192,8 @@ namespace RammsCurb
  * straight edge between them at any angle to the heading, so neither a slope
  * nor an angle is taken for a step. The crossing begins once the far side is
  * seen to be deep enough for the whole robot, or at least
- * RammsCurb::MinPlanFarDepthCm of it is; the approach then looks again every
- * RammsCurb::RedetectEveryCm of travel until the first lift begins, blending
+ * rammp::curb::kMinPlanFarDepthCm of it is; the approach then looks again every
+ * rammp::curb::kRedetectEveryCm of travel until the first lift begins, blending
  * what it sees into the terrain (a look that moved anything by more than
  * 2 cm or 2 deg is thrown away), and rebuilds the plan when the terrain moved
  * by more than 0.5 cm or 0.5 deg from the one it was built on. The far side
@@ -205,7 +205,7 @@ namespace RammsCurb
  * and refuses if it still has not seen enough. The per-wheel gait crosses an
  * edge up to Tuning.MaxApproachDeg off square; the per-axle gait lifts both
  * wheels of an axle at once, so it crosses one at most
- * RammsCurb::PerAxleMaxApproachDeg off square. It refuses a start with any
+ * rammp::curb::kPerAxleMaxApproachDeg off square. It refuses a start with any
  * wheel over ground more than Tuning.MinStepHeight off the near surface.
  *
  * The rider drives the per-wheel crossing with the stick (Stick, on by
@@ -230,7 +230,7 @@ namespace RammsCurb
  *
  * Finishing in place: once the crossing (up or down) is far enough on that
  * the rear wheels can touch down on the far surface -- nothing left of it
- * needs the robot to travel (RammsCurb::FExecutor::CanFinishInPlace) -- the
+ * needs the robot to travel (rammp::curb::Executor::can_finish_in_place) -- the
  * stick out of forward (let go, sideways or back) for
  * Stick.FinishInPlaceConfirmSeconds no longer pauses the crossing but
  * finishes it where the robot stands: braked to rest as a pause brakes it,
@@ -262,12 +262,12 @@ namespace RammsCurb
  * with the stick reading back the crossing is not handed back at all (the
  * mode would reverse the robot over the curb just crossed) but held, at rest,
  * "Finished -- release the stick to drive", until it leaves back
- * (RammsCurb::HandBackWaits); and handed back with the stick held at all
+ * (rammp::curb::hand_back_waits); and handed back with the stick held at all
  * backward of centre (back and to the side), drive.forward is not passed on
  * -- not carried across by the selector, and a gamepad stick or key the
  * player's input bindings drive (URammsControlInputComponent) must come back
  * to centre before it drives the robot forward or back again
- * (RammsCurb::HandBackNeedsCentre,
+ * (rammp::curb::hand_back_needs_centre,
  * URammsRobotControlSurfaceComponent::RequireCentre); its sideways part
  * drives on. (A source that sets drive.forward itself -- a touch panel, a
  * script -- is not held to that: only the wait on back.) The per-axle gait
@@ -833,7 +833,7 @@ private:
 		bool bOnFar = false;
 		/** How much higher (cm, chassis frame) the terrain puts the wheel than
 		 *  the level-ground plan does, against the commanded reference: for a
-		 *  support leg, its own surface (RammsCurb::TerrainOffsets); for a
+		 *  support leg, its own surface (rammp::curb::terrain_offsets); for a
 		 *  lifted one, the height it is carried clear of the terrain at. */
 		float TerrainOffset = 0.0f;
 		/** The attitude loop's rotation of this leg (cm), while it supports. */
@@ -925,12 +925,12 @@ private:
 	/** The per-wheel gait (Tuning.Gait PerWheel): measure the robot, check it
 	 *  can start here, and plan the crossing on the profile's terrain (or the
 	 *  level ground and square edge a profile without one stands for) with
-	 *  RammsCurb::PlanCrossing. The plan is kept (GetScheduleLines); nothing
+	 *  rammp::curb::plan_crossing. The plan is kept (GetScheduleLines); nothing
 	 *  moves. */
 	bool PlanPerWheel(const FRammsCurbProfile& Profile, FString& OutReason);
 
 	/** PlanPerWheel's checks and the planner's input, without planning. */
-	bool PreparePerWheel(const FRammsCurbProfile& Profile, RammsCurb::FPlannerInput& OutInput, FString& OutReason);
+	bool PreparePerWheel(const FRammsCurbProfile& Profile, rammp::curb::PlannerInput& OutInput, FString& OutReason);
 
 	/** How far (s) behind the frame it is sent in a position command reaches
 	 *  its servo: the robot base's physics-rate follower runs its delay behind
@@ -948,8 +948,8 @@ private:
 	 *  servos' own, and CommandDelaySeconds on top. */
 	float EffectiveServoLagSeconds() const;
 
-	/** A 5-bar's hips at its commanded pose (RammsCurb::FExecLeg::
-	 *  HipTurnPerCmX / HipTurnPerCmZ): how far each turns per cm of fore/aft
+	/** A 5-bar's hips at its commanded pose (rammp::curb::ExecLeg::
+	 *  hip_turn_per_cm_x / hip_turn_per_cm_z): how far each turns per cm of fore/aft
 	 *  and of height. False for any other leg, or where the hips are
 	 *  unbounded, the pose unreachable, or no probe about it reaches. */
 	bool FiveBarHipTurns(const FLegState& State, FVector2D& OutPerCmX, FVector2D& OutPerCmZ) const;
@@ -964,10 +964,10 @@ private:
 	/** This tick's readings of the legs' motors (FLegState::TauMeanNm and
 	 *  on), over the frame just gone (DeltaTime), and the crossing's stats. */
 	void ReadLegEfforts(float DeltaTime);
-	/** The executor's load caps (FExecCommand::LegLoadCapN) as each load
+	/** The executor's load caps (ExecCommand::leg_load_cap_n) as each load
 	 *  motor's press-side torque cap (Ramms.Curb.LoadCap: 1 sent to the
 	 *  motors, 2 worked out and counted only). */
-	void ApplyLoadCaps(const RammsCurb::FExecCommand& Cmd);
+	void ApplyLoadCaps(const rammp::curb::ExecCommand& Cmd);
 	/** Every load cap sent taken off. */
 	void ClearLoadCaps();
 	/** The executor ended, and its load caps taken off with it. */
@@ -1006,7 +1006,7 @@ private:
 	FRammsCurbTuning CrossingTuning() const;
 
 	/** A per-wheel re-plan: the same input, planned off the game thread
-	 *  (RammsCurb::FPlanTask), the schedule swapped in by PollReplan when it is
+	 *  (rammp::curb::PlanTask), the schedule swapped in by PollReplan when it is
 	 *  done. A plan takes longer than a tick; a re-plan must not stall one.
 	 *  Only between crossings: it measures the robot as PlanPerWheel does,
 	 *  which resets what a crossing under way keeps. */
@@ -1021,7 +1021,7 @@ private:
 	void AdoptSchedule();
 
 	/** Each 5-bar leg's knee-limited reach on a grid, from its controller's
-	 *  SolveTarget: built once per set of legs (RammsCurb::FFiveBarGridCache). */
+	 *  SolveTarget: built once per set of legs (rammp::curb::FiveBarGridCache). */
 	void EnsureFiveBarGrids();
 
 	/** Build Steps for a profile from the state measured as the crossing
@@ -1052,7 +1052,7 @@ private:
 	 *  reaching FaceMargin out over a climb's face, EdgeMargin past a
 	 *  descent's lip). Climbing, over the rest of its way to the landing:
 	 *  it is carried at the curb top's height from the lift on. Descending,
-	 *  over its own footprint and RammsCurb::DescentSwingLookCm ahead: it
+	 *  over its own footprint and rammp::curb::kDescentSwingLookCm ahead: it
 	 *  follows the high side it is leaving, and nothing ahead rises sharply.
 	 *  On level ground both are the higher surface plus the radius. */
 	double SwingCentreZ(int32 LegIndex, const FVector2D& At, float ToLandCm) const;
@@ -1102,17 +1102,17 @@ private:
 	 *  or enough of it in view to start; a look again on the approach only
 	 *  measures, and the controller judges the far depth itself. */
 	bool DetectTerrain(bool bBeforeStart, FRammsCurbTerrain& OutTerrain, FString& OutReason,
-		RammsCurb::FTerrainFitInput* OutInput) const;
+		rammp::curb::TerrainFitInput* OutInput) const;
 
 	/** Every wheel as the terrain detection sees it, from the last
 	 *  measurement. */
-	void GatherTerrainWheels(TArray<RammsCurb::FTerrainWheel>& Out) const;
+	void GatherTerrainWheels(TArray<rammp::curb::TerrainWheel>& Out) const;
 
-	/** How deep the far side must be for this robot (RammsCurb::FFarDepthNeed). */
-	void GatherFarDepthNeed(RammsCurb::FFarDepthNeed& Out) const;
+	/** How deep the far side must be for this robot (rammp::curb::FarDepthNeed). */
+	void GatherFarDepthNeed(rammp::curb::FarDepthNeed& Out) const;
 
 	/** On the approach: look at the terrain again once the chassis has gone
-	 *  RammsCurb::RedetectEveryCm since the last look (or now, bForce), blend
+	 *  rammp::curb::kRedetectEveryCm since the last look (or now, bForce), blend
 	 *  it in, confirm the far depth, and re-plan when it moved. */
 	void LookAgain(bool bForce);
 
@@ -1208,7 +1208,7 @@ private:
 		float& OutMargin, FString& OutReason) const;
 
 	/**
-	 * The robot's stability margin (cm, RammsCurb::PoseMargin) in a planned
+	 * The robot's stability margin (cm, rammp::curb::pose_margin) in a planned
 	 * pose: the chassis level at plan height BaseHeight, each leg at its goal
 	 * in Goals over the middle of its terrain offsets -- SampleOffset's (one
 	 * per leg: a corridor sample's, FGoalSpan::SampleOffset) where that has a
@@ -1317,7 +1317,7 @@ private:
 	/** The rider's stick, one tick of a per-wheel crossing (Stick): the share
 	 *  of the plan's speed it asks (OutScale) and whether it pauses the
 	 *  crossing -- or has it finish in place, the executor told so
-	 *  (RammsCurb::FExecutor::FinishInPlace; OutScale 0, not paused). False
+	 *  (rammp::curb::Executor::FINISH_IN_PLACE; OutScale 0, not paused). False
 	 *  when it has cancelled the crossing (handed back). */
 	bool StepStick(float DeltaTime, double& OutScale, bool& bOutPaused);
 	/** The rider has cancelled the crossing with the stick: handed back to
@@ -1426,7 +1426,7 @@ private:
 	 *  bottom. The plan's chassis heights are reckoned from it, plus the
 	 *  terrain reference (TerrainReferenceCmd). */
 	double GroundZ = 0.0;
-	/** The terrain reference (RammsCurb::TerrainOffsets): the mean height of
+	/** The terrain reference (rammp::curb::terrain_offsets): the mean height of
 	 *  the wheels' surfaces over GroundZ, less their levels in the plan; as
 	 *  measured, and as commanded (followed at BaseHeightSpeed). The chassis'
 	 *  world height is GroundZ + BaseHeightCmd + TerrainReferenceCmd. */
@@ -1547,7 +1547,7 @@ private:
 	 *  terms -- which wheels it has off the ground and how high, the centre
 	 *  wheels' fore/aft, the seat's pivot. False (Out not valid) with no such
 	 *  stance. */
-	bool BuildFinishStance(RammsCurb::FFinishStance& Out) const;
+	bool BuildFinishStance(rammp::curb::FinishStance& Out) const;
 	/** The drive mode ModeId on this actor, or null. */
 	IRammsDriveMode* FindDriveMode(FName ModeId) const;
 	/** The mode a crossing that has ended hands the robot back to: the one it
@@ -1623,7 +1623,7 @@ private:
 	 *  sample, and the world layers drawn. */
 	void TickDebugView(float DeltaTime);
 	/** The terrain monitor's probes of this tick, for the sensing layer. */
-	void RecordDebugProbes(const RammsCurb::FExecMeasure& Measure);
+	void RecordDebugProbes(const rammp::curb::ExecMeasure& Measure);
 	/** The layers, in the world. */
 	void DrawDebugSensing(const UWorld* World) const;
 	void DrawDebugTerrain(const UWorld* World) const;
@@ -1650,10 +1650,10 @@ private:
 	bool MeasureDebugAttitude(FVector2D& OutPitchRoll) const;
 
 	/** The measured chassis speed and the run stats (Private/Curb). */
-	TPimplPtr<RammsCurb::FRunTelemetry> Telemetry;
+	TPimplPtr<rammp::curb::RunTelemetry> Telemetry;
 
 	/** The stall watch and each wheel's feed-forward (Private/Curb). */
-	TPimplPtr<RammsCurb::FDriveState> Drive;
+	TPimplPtr<rammp::curb::DriveState> Drive;
 
 	/** Curb assist (Assist): when it looks ahead, and whether it began the
 	 *  crossing under way. */
@@ -1717,11 +1717,11 @@ private:
 
 	/** The level base: the attitude loop, the surfaces' biases and whether
 	 *  the level-in is done (Private/Curb). */
-	TPimplPtr<RammsCurb::FLevelState> Level;
+	TPimplPtr<rammp::curb::LevelState> Level;
 
 	/** The robot model: each 4-bar's table, the centre of mass and the legs'
 	 *  moving masses, the belly (Private/Curb); built with the legs. */
-	TPimplPtr<RammsCurb::FRobotModel> Model;
+	TPimplPtr<rammp::curb::RobotModel> Model;
 
 	/** The seat as resolved (ResolveSeat) and commanded (CommandSeat). */
 	struct FSeatState
@@ -1749,7 +1749,7 @@ private:
 		/** The crossing's own height (FRammsCurbSeat::HeightCm, else the zero
 		 *  pose's) and its reach there. Where HeightCm is the rider's instead
 		 *  (FRammsCurbSeat::bHoldRiderHeight), a plan may fall back to it
-		 *  (bFallback: FPlannerInput::SeatFallback), and once one has, the crossing
+		 *  (bFallback: PlannerInput::seat_fallback), and once one has, the crossing
 		 *  holds it (bLowered; HeightNote says why the rider's did not fit). */
 		double	  CrossingHeightCm = 0.0;
 		FVector2D CrossingXRange = FVector2D(1.0, 0.0);
@@ -1802,7 +1802,7 @@ private:
 	 *  holds it at (Seat.bHoldRiderHeight; CommandSeat: SeatState.bHeightWalk),
 	 *  or will be once taken over -- commanded at another height now: the
 	 *  executor holds the level-in (and so every lift) and the seat's fore/aft
-	 *  until it is there (FExecMeasure::bSeatToHeight). */
+	 *  until it is there (ExecMeasure::seat_to_height). */
 	bool SeatHeightWalking() const;
 	/** Seat.bHoldRiderHeight: SeatState's height and reach the rider's, within
 	 *  the heights where the mechanism shifts MinRiderHeightReachCm or more,
@@ -1815,13 +1815,13 @@ private:
 	 *  where the mechanism cannot be put there within its motors' ranges. */
 	bool RiderSeatTargets(FName ModeId, TArray<FRammsStanceMotorTarget>& OutTargets, FVector2D* OutPivot = nullptr) const;
 	/** A plan's seat height as the input it is to run on has it: one that fell
-	 *  back (FCurbSchedule::bSeatFallback) holds the crossing's own height. */
-	void SeatHeightIntoInput(const RammsCurb::FCurbSchedule& Plan, RammsCurb::FPlannerInput& Input) const;
+	 *  back (CurbSchedule::seat_fallback) holds the crossing's own height. */
+	void SeatHeightIntoInput(const rammp::curb::CurbSchedule& Plan, rammp::curb::PlannerInput& Input) const;
 	/** The seat height of the plan taken into SeatState and the model (and,
 	 *  bForRun, the run's stats -- not a look at a crossing's: CheckFeasibility,
 	 *  StartReplan): a plan that fell back holds the crossing's own height, the
 	 *  seat taken there as the crossing takes it. */
-	void AdoptSeatHeight(const RammsCurb::FCurbSchedule& Plan, bool bForRun = true);
+	void AdoptSeatHeight(const rammp::curb::CurbSchedule& Plan, bool bForRun = true);
 	/** What the status says of the seat's height: that the crossing lowered (or
 	 *  raised) it from the rider's, and why; empty otherwise. */
 	FString SeatHeightWords() const;
@@ -1833,7 +1833,7 @@ private:
 	 *  none of the seat's own controls has commanded the seat since -- keeps
 	 *  the setting: a crossing leaves the tilt making up for the base's pitch
 	 *  at its last tick, and a retry from there would read that back as the
-	 *  rider's own (RammsCurb::SeatOwnPitchAtTakeOver). */
+	 *  rider's own (rammp::curb::seat_own_pitch_at_take_over). */
 	bool   bSeatKept = false;
 	double SeatKeptPitchOwn = 0.0;
 	float  SeatKeptCommands[3] = { 0.0f, 0.0f, 0.0f };
@@ -1843,7 +1843,7 @@ private:
 	 *  robot without one resolves to none. */
 	bool ResolveSeat(FString& OutReason);
 	/** The seat as measured now: its motors read through the kinematics. */
-	void MeasuredSeat(RammsCurb::FMeasuredSeat& Out) const;
+	void MeasuredSeat(rammp::curb::MeasuredSeat& Out) const;
 	/** Hold the seat's pivot at fore/aft X (cm, chassis frame) at its
 	 *  crossing height, the platform pitched against the base's (filtered)
 	 *  pitch to keep the rider level; nothing on a robot without a seat. Taken
@@ -1859,13 +1859,13 @@ private:
 	void StepSeatPitchRef(float DeltaTime);
 
 	/** The last per-wheel plan (Private/Curb). */
-	TPimplPtr<RammsCurb::FCurbSchedule> Schedule;
+	TPimplPtr<rammp::curb::CurbSchedule> Schedule;
 
 	/** The 5-bar legs' reach grids the per-wheel planner uses (Private/Curb). */
-	TPimplPtr<RammsCurb::FFiveBarGridCache> FiveBarGrids;
+	TPimplPtr<rammp::curb::FiveBarGridCache> FiveBarGrids;
 
 	/** A per-wheel re-plan under way off the game thread (Private/Curb). */
-	TPimplPtr<RammsCurb::FPlanTask> ReplanTask;
+	TPimplPtr<rammp::curb::PlanTask> ReplanTask;
 
 	/** Every plan made (either gait) or begun takes the next number; a re-plan
 	 *  is adopted only if no other came after the one it was launched as. */
@@ -1880,11 +1880,11 @@ private:
 
 	/** The per-wheel gait's executor (Private/Curb), and the input its plan was
 	 *  made from. */
-	TPimplPtr<RammsCurb::FExecutor>		Executor;
-	TPimplPtr<RammsCurb::FPlannerInput> CrossingInput;
+	TPimplPtr<rammp::curb::Executor>	 Executor;
+	TPimplPtr<rammp::curb::PlannerInput> CrossingInput;
 	/** The input of a re-plan under way (bReplanning), and the terrain it was
 	 *  launched on. */
-	TPimplPtr<RammsCurb::FPlannerInput> ReplanInput;
+	TPimplPtr<rammp::curb::PlannerInput> ReplanInput;
 	FRammsCurbTerrain					ReplanTerrain;
 
 	/** The crossing under way (or the last) runs the per-wheel gait. */
@@ -1905,13 +1905,13 @@ private:
 	 *  turn, Z strafe; each -1..1); the crossing's seconds it has held the
 	 *  crossing paused (left out of the approach's and the crossing's
 	 *  timeouts), and how long the robot has stood paused with nothing moving
-	 *  (its wheels held from RammsCurb::PauseHoldSeconds on); why it pauses. */
+	 *  (its wheels held from rammp::curb::kPauseHoldSeconds on); why it pauses. */
 	FVector StickInput = FVector::ZeroVector;
 	double	StickPausedSeconds = 0.0;
 	double	PausedStillSeconds = 0.0;
 	FString StickWhy;
 	/** Done, but the hand-back held while the stick reads back
-	 *  (RammsCurb::HandBackWaits; logged once). */
+	 *  (rammp::curb::hand_back_waits; logged once). */
 	bool bHandBackWaiting = false;
 	/** What a stick's X drives while this mode has the robot (the control it
 	 *  pairs drive.forward with): as in the mode the crossing took the robot
@@ -1922,21 +1922,21 @@ private:
 	 *  as a crossing finishes in place, it would otherwise do nothing in the
 	 *  mode handed back to. None: drive.turn. */
 	FName StickSideAxis;
-	/** Seconds the chassis has run away: RunawayCmS faster than its command as
+	/** Seconds the chassis has run away: kRunawayCmS faster than its command as
 	 *  the chassis can follow it (RunawayCommand: the command through
-	 *  RunawayLagSeconds), or rolling back faster than RollBackCmS. */
+	 *  kRunawayLagSeconds), or rolling back faster than kRollBackCmS. */
 	double RunawaySeconds = 0.0;
 	double RunawayCommand = 0.0;
 	/** The per-wheel crossing's speed trim (cm/s): an integral of the chassis
 	 *  speed's shortfall against its command (as the chassis can follow it),
 	 *  added to what the carrying driven wheels are asked -- the wheels' own
 	 *  speed loops hold no load without an error, which on a grade is the
-	 *  robot rolling away (RammsCurb::SpeedTrimStep). */
+	 *  robot rolling away (rammp::curb::speed_trim_step). */
 	double SpeedTrim = 0.0;
 	/** The per-wheel crossing holding the robot still (the executor's command
 	 *  and target at rest: a level-in standing still, a planned stop, a hold):
 	 *  the chassis held where it was when that began (world xy, the measured
-	 *  crank pivots' midpoint), RammsCurb::RestHoldSpeed. */
+	 *  crank pivots' midpoint), rammp::curb::rest_hold_speed. */
 	bool	  bRestHold = false;
 	FVector2D RestHoldAt = FVector2D::ZeroVector;
 	/** The command as the measured speed follows it (two lag stages), started
@@ -1969,7 +1969,7 @@ private:
 	 *  said in the run log when it changes between none and some. */
 	int32 WheelsFollowingLegs = -1;
 	/** The surface under the chassis slopes (any way) more than
-	 *  RammsCurb::SpeedTrimGradeDeg: the fallback wheels drive too whenever they
+	 *  rammp::curb::kSpeedTrimGradeDeg: the fallback wheels drive too whenever they
 	 *  carry. */
 	bool  bSlopedDrive = false;
 	int32 CountedHolds = 0;
@@ -2013,14 +2013,14 @@ private:
 		float PlannedSeconds);
 	/** The per-wheel crossing on *Schedule, made from Input: the executor
 	 *  begins from the robot as it is measured. */
-	bool StartPerWheelRun(const RammsCurb::FPlannerInput& Input, FString& OutReason);
+	bool StartPerWheelRun(const rammp::curb::PlannerInput& Input, FString& OutReason);
 	/** The planner's input from the robot as measured now and ActiveTerrain
 	 *  (PreparePerWheel's last part, without its checks and resets). */
-	void FillPlannerInput(RammsCurb::FPlannerInput& Out);
+	void FillPlannerInput(rammp::curb::PlannerInput& Out);
 	/** One tick of the per-wheel crossing. */
 	void StepPerWheel(float DeltaTime);
 	/** The executor's measurement from the controller's. */
-	void GatherExecMeasure(float DeltaTime, RammsCurb::FExecMeasure& Out) const;
+	void GatherExecMeasure(float DeltaTime, rammp::curb::ExecMeasure& Out) const;
 	/** While the plan of a crossing begun on the move is being made: each
 	 *  wheel's braking cap short of its window (cm/s); and, where asked, the
 	 *  room (cm, along the heading) to the line the level-in must be done by. */

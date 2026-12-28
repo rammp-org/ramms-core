@@ -75,6 +75,10 @@ namespace RammsMotion
 	constexpr double DelayRiseRate = 0.1;
 	constexpr double DelayFallRate = 0.005;
 
+	/** How far behind its commands a profile runs, as set now: Ramms.Motor.FollowDelayIntervals (in the commands' intervals)
+	 *  and Ramms.Motor.FollowJitterMargin (in their jitter). */
+	RAMMSCORE_API void FollowSettings(double& OutDelayIntervals, double& OutJitterMargin);
+
 	/**
 	 * A command stream's interval and jitter (s), both smoothed: the delay a
 	 * follower of the stream needs (Delay) so that a command that comes late
