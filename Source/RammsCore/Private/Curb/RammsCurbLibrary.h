@@ -7,6 +7,7 @@
 #include "RammsMotionProfile.h"
 
 THIRD_PARTY_INCLUDES_START
+#include "rammp_curb/curb_planner.hpp"
 #include "rammp_curb/executor.hpp"
 #include "rammp_curb/level.hpp"
 #include "rammp_curb/load_share.hpp"

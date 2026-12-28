@@ -24,12 +24,12 @@ PlanTask::~PlanTask() {
   task_.drop();
 }
 
-void PlanTask::launch(const PlannerInput &in) {
+void PlanTask::launch(const PlannerInput &in, const CurbPlanner &planner) {
   const double started = clock_seconds();
   // The planner keeps references into its input (the robot model's tables):
   // the task owns the copy for as long as it runs.
   const auto copy = std::make_shared<const PlannerInput>(in);
-  task_ = rammp::Task<CurbSchedule>::start([copy]() { return plan_crossing(*copy); });
+  task_ = rammp::Task<CurbSchedule>::start([copy, &planner]() { return planner.plan(*copy); });
   pending_ = true;
   launched_at_ = started;
   taken_at_ = 0.0;

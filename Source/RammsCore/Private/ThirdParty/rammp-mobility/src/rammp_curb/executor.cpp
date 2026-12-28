@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "rammp_curb/curb_planner.hpp"
 #include "rammp_curb/load_share.hpp"
 #include "rammp_curb/run_stats.hpp"
 #include "rammp_curb/stick.hpp"
@@ -5245,7 +5246,7 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
         in_now.legs[i].measured = meas.legs[i].xz;
         in_now.legs[i].off_ground = e.get_wheels()[i].state == WheelState::HELD;
       }
-      pending_plan = plan_crossing(in_now);
+      pending_plan = (options.planner ? *options.planner : per_wheel_planner()).plan(in_now);
       pending_in = std::move(in_now);
       pending_ask = ask;
       pending_at = time;

@@ -38,6 +38,7 @@ namespace rammp::curb
 	struct RunTelemetry;
 	struct TerrainFitInput;
 	struct TerrainWheel;
+	class CurbPlanner;
 	class Executor;
 	class PlanTask;
 } // namespace rammp::curb
@@ -347,6 +348,20 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb")
 	FRammsCurbTuning Tuning;
+
+	/** Which of the library's planners plans the per-wheel crossings
+	 *  (Tuning.Gait PerWheel), by its name: "per-wheel", the search over the
+	 *  centre wheels' walks, the speed and the tilt; "steady", one speed and one
+	 *  height, level, in a tenth of the time, refusing what needs more; or one
+	 *  added to it (rammp::curb::CurbPlanner). The next crossing's: one under way
+	 *  is planned again by the one that planned it. A name there is not refuses
+	 *  the crossing; none is "per-wheel". */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb", meta = (GetOptions = "GetPlannerNames"))
+	FName Planner = TEXT("per-wheel");
+
+	/** The planners there are, by name. */
+	UFUNCTION(BlueprintPure, Category = "Curb")
+	static TArray<FName> GetPlannerNames();
 
 	/** The seat the crossing moves, where the robot has one (FRammsCurbSeat):
 	 *  its pivot shifted fore and aft for the centre of mass, its platform
@@ -929,8 +944,7 @@ private:
 	/** The per-wheel gait (Tuning.Gait PerWheel): measure the robot, check it
 	 *  can start here, and plan the crossing on the profile's terrain (or the
 	 *  level ground and square edge a profile without one stands for) with
-	 *  rammp::curb::plan_crossing. The plan is kept (GetScheduleLines); nothing
-	 *  moves. */
+	 *  Planner. The plan is kept (GetScheduleLines); nothing moves. */
 	bool PlanPerWheel(const FRammsCurbProfile& Profile, FString& OutReason);
 
 	/** PlanPerWheel's checks and the planner's input, without planning. */
@@ -1870,6 +1884,10 @@ private:
 
 	/** A per-wheel re-plan under way off the game thread (Private/Curb). */
 	TPimplPtr<rammp::curb::PlanTask> ReplanTask;
+
+	/** Who plans the crossing asked for or under way, Planner as it was when
+	 *  it was (PreparePerWheel): one of the library's, there as long as it is. */
+	const rammp::curb::CurbPlanner* CrossingPlanner = nullptr;
 
 	/** Every plan made (either gait) or begun takes the next number; a re-plan
 	 *  is adopted only if no other came after the one it was launched as. */

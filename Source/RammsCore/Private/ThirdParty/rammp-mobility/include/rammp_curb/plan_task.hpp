@@ -1,12 +1,13 @@
 #pragma once
 
+#include "rammp_curb/curb_planner.hpp"
 #include "rammp_curb/planner.hpp"
 #include "rammp_curb/schedule.hpp"
 #include "rammp_math/math.hpp"
 #include "rammp_support/workers.hpp"
 
 /**
- * A per-wheel plan made in the background. A plan takes tens to a few hundred milliseconds (the
+ * A plan made in the background, by any planner. One takes tens to a few hundred milliseconds (the
  * plan lines say how long), too long for a tick, so a re-plan -- the terrain refined on the
  * approach, the robot slowed or nudged -- runs on the program's Workers on a copy of its input; the
  * control loop polls for it and swaps the schedule in when it is done.
@@ -29,9 +30,10 @@ public:
   /**
    * Plan a copy of In on a task: in the background, or, with Curb.PlanInStep 1, waited for here
    * (the caller held until it is done, so is_ready() is true on return). A plan already under way
-   * is left to finish and its result dropped: only the latest counts.
+   * is left to finish and its result dropped: only the latest counts. planner makes it, and is to
+   * live until it is made.
    */
-  void launch(const PlannerInput &in);
+  void launch(const PlannerInput &in, const CurbPlanner &planner = per_wheel_planner());
 
   /** Launched and not yet taken (running or done). */
   bool is_pending() const { return pending_; }

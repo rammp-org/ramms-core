@@ -546,4 +546,33 @@ bool FRammsCurbLibraryDefaultGait::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbLibraryPlanners, "Ramms.Curb.Library.Planners",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbLibraryPlanners::RunTest(const FString& Parameters)
+{
+	const TArray<FName> Names = URammsCurbNegotiationController::GetPlannerNames();
+	TestTrue(TEXT("the per-wheel search is there"), Names.Contains(TEXT("per-wheel")));
+	TestTrue(TEXT("and the steady one"), Names.Contains(TEXT("steady")));
+	for (const FName& Name : Names)
+	{
+		TestNotNull(*FString::Printf(TEXT("'%s' is the library's"), *Name.ToString()), rammp::curb::CurbPlanner::find(RammsCurb::ToLib(Name)));
+	}
+	URammsCurbNegotiationController* const Curb = NewObject<URammsCurbNegotiationController>();
+	TestTrue(TEXT("a controller plans with the per-wheel search"),
+		rammp::curb::CurbPlanner::find(RammsCurb::ToLib(Curb->Planner)) == &rammp::curb::per_wheel_planner());
+	// A name there is not: said, before anything of the robot is looked at. One there is goes on to that.
+	FString Why;
+	Curb->Planner = TEXT("no-such-one");
+	TestFalse(TEXT("nothing is planned by a planner there is not"), Curb->CheckFeasibility(FRammsCurbProfile(), Why));
+	TestTrue(*FString::Printf(TEXT("which it says, and what there is (%s)"), *Why), Why.Contains(TEXT("no-such-one")) && Why.Contains(TEXT("per-wheel, steady")));
+	for (const FName& Name : Names)
+	{
+		Curb->Planner = Name;
+		TestFalse(TEXT("a controller with no robot plans nothing"), Curb->CheckFeasibility(FRammsCurbProfile(), Why));
+		TestFalse(*FString::Printf(TEXT("but not for '%s' (%s)"), *Name.ToString(), *Why), Why.Contains(TEXT("no curb planner")));
+	}
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

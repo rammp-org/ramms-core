@@ -8,7 +8,8 @@
 #include "rammp_math/math.hpp"
 
 /**
- * The per-wheel gait's plan of a crossing (rammp::curb::plan_crossing), as plain data: what each
+ * The per-wheel gait's plan of a crossing, as plain data, whichever planner made it (CurbPlanner;
+ * what it has to be for the executor to follow it, check_plan): what each
  * wheel does and where, and the robot's planned state every sample (1 cm) of chassis travel.
  *
  * Progress is the chassis origin's travel S (cm) along the heading the crossing holds, from where
@@ -112,6 +113,12 @@ struct ScheduleSample {
   double s = 0.0;
   /** Planned drive speed (cm/s). */
   double v = 0.0;
+  /**
+   * The speed the lifts, the landings and every rate were timed at (cm/s): v, or less where the
+   * seat shifts forward and the executor slows the base by the seat's speed
+   * (ModelSeat::fore_slow_down_cm_s).
+   */
+  double v_drive = 0.0;
   /** The chassis origin's world height (cm). */
   double b = 0.0;
   /** The base's planned attitude (deg): pitch nose up, roll +Y side up. */
@@ -249,6 +256,8 @@ struct CurbSchedule {
   std::vector<std::string> lines;
   /** What it planned, or why it refused. */
   std::string summary;
+  /** The planner it is from (CurbPlanner::name). */
+  std::string planner;
   /** How long the plan took (ms, wall time). */
   double plan_ms = 0.0;
   /**

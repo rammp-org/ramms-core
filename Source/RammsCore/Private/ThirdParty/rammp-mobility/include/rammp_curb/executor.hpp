@@ -175,6 +175,8 @@
  */
 namespace rammp::curb {
 
+class CurbPlanner;
+
 /** A hold lasting longer than this (s) faults the crossing. */
 constexpr double kHoldTimeoutSeconds = 5.0;
 /** The lift's permits: the centre wheels within this (cm) of their planned fore/aft. */
@@ -1913,6 +1915,8 @@ struct ExecDryRunOptions {
    * executor goes on by the model it was given. Null: that model.
    */
   const RobotModel *true_model = nullptr;
+  /** Who makes the re-plans the executor asks for on the way; null: per_wheel_planner. */
+  const CurbPlanner *planner = nullptr;
   /**
    * The seat on its way to the plan's height for the run's first this many seconds
    * (ExecMeasure::seat_to_height), and starting this far (cm) fore/aft of where the plan begins it.
