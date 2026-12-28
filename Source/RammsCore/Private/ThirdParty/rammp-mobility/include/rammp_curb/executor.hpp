@@ -1674,6 +1674,12 @@ struct ExecDryRunResult {
   /** The least measured dynamic margin over the run (cm). */
   double min_margin_cm = std::numeric_limits<double>::max();
   /**
+   * The margin after the run's first tick (cm), in the stance the robot is in; and the least once it
+   * has been levelled in: the plan's own. (Under 0 too where no wheel carried it.)
+   */
+  double first_margin_cm = 0.0;
+  double min_margin_level_cm = std::numeric_limits<double>::max();
+  /**
    * When the level-in began (s; -1 never), and the most the seat's fore/aft command moved from its
    * first while the seat was on its way to the plan's height
    * (ExecDryRunOptions::seat_to_height_seconds; cm).
@@ -1744,6 +1750,12 @@ struct ExecDryRunResult {
   int replans = 0;
   std::vector<std::string> replan_why;
   double replan_bias_error_cm = 0.0;
+  /**
+   * What the first re-plan that found no crossing says, empty where every one did. The controller
+   * brakes the robot to rest on one; this run goes on by the plan it has, so what becomes of it
+   * from there is not what the robot does.
+   */
+  std::string replan_refused;
   /**
    * Per wheel, once halted: held where it met the ground on the halt, how far (cm) its leg's last
    * command lies below the leg's measured height when it was held -- how far it pressed into what
@@ -1915,7 +1927,8 @@ struct ExecDryRunOptions {
    * executor goes on by the model it was given. Null: that model.
    */
   const RobotModel *true_model = nullptr;
-  /** Who makes the re-plans the executor asks for on the way; null: per_wheel_planner. */
+  /** Who makes the re-plans the executor asks for on the way; null: who made the plan (its planner,
+   * by name), or per_wheel_planner. */
   const CurbPlanner *planner = nullptr;
   /**
    * The seat on its way to the plan's height for the run's first this many seconds

@@ -350,7 +350,8 @@ namespace
 			}
 			if (Plan.is_valid() && bCheck)
 			{
-				Out.Add("check", check_plan(In, Plan).wrong);
+				const PlanCheck Found = check_plan(In, Plan);
+				Out.Add("check", (Found.is_ok() ? rehearse_plan(In, Plan) : Found).wrong);
 			}
 			if (Plan.is_valid())
 			{
@@ -369,6 +370,10 @@ namespace
 				Exec.Add("tilt", R.max_tilt_deg).Add("stops", R.stops).Add("min_speed", R.min_speed_cm_s).Add("holds", R.counts.holds);
 				Exec.Add("max_hold", R.max_hold_seconds).Add("keep_off", R.keep_off_violations).Add("into_terrain", R.into_terrain);
 				Exec.Add("replans", R.replans).Add("faulted", R.faulted).Add("why", R.fault_why).Add("notes", R.notes);
+				if (!R.replan_refused.empty())
+				{
+					Exec.Add("replan_refused", R.replan_refused);
+				}
 				if (!R.done && !R.log.empty()) // what it was last at
 				{
 					Exec.Add("last", R.log.back());

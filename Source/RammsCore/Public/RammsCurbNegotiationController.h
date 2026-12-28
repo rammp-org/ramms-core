@@ -352,7 +352,7 @@ public:
 	/** Which of the library's planners plans the per-wheel crossings
 	 *  (Tuning.Gait PerWheel), by its name: "per-wheel", the search over the
 	 *  centre wheels' walks, the speed and the tilt; "steady", one speed and one
-	 *  height, level, in a tenth of the time, refusing what needs more; or one
+	 *  height, level, planned in a fraction of the time, refusing what needs more; or one
 	 *  added to it (rammp::curb::CurbPlanner). The next crossing's: one under way
 	 *  is planned again by the one that planned it. A name there is not refuses
 	 *  the crossing; none is "per-wheel". */

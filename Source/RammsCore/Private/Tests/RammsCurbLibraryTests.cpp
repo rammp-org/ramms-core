@@ -565,7 +565,7 @@ bool FRammsCurbLibraryPlanners::RunTest(const FString& Parameters)
 	FString Why;
 	Curb->Planner = TEXT("no-such-one");
 	TestFalse(TEXT("nothing is planned by a planner there is not"), Curb->CheckFeasibility(FRammsCurbProfile(), Why));
-	TestTrue(*FString::Printf(TEXT("which it says, and what there is (%s)"), *Why), Why.Contains(TEXT("no-such-one")) && Why.Contains(TEXT("per-wheel, steady")));
+	TestTrue(*FString::Printf(TEXT("which it says, and what there is (%s)"), *Why), Why.Contains(TEXT("no-such-one")) && Why.Contains(TEXT("per-wheel")) && Why.Contains(TEXT("steady")));
 	for (const FName& Name : Names)
 	{
 		Curb->Planner = Name;

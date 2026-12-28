@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -139,9 +140,14 @@ struct PlanPaths {
   /** b is planned; false: only where the chassis stood as the plan began. */
   bool b_planned = false;
   double sample_cm = 1.0;
+  /** How long the robot rests at it (s; ScheduleSample::dwell_seconds); none given: nowhere. */
+  std::span<const double> rests = {};
 };
 
-/** Leg leg's move over its window (d_up to d_down past the edge) with these paths. */
+/**
+ * Leg leg's move over its window (d_up to d_down past the edge) with these paths, of one sample at
+ * the least.
+ */
 WheelMove wheel_move(const PlannerInput &in, const PlanModel &m, int leg, double d_up,
                      double d_down, const PlanPaths &paths);
 
@@ -153,15 +159,28 @@ WheelMove wheel_move(const PlannerInput &in, const PlanModel &m, int leg, double
 double lift_lead_seconds(const WheelMove &g, double v, double speed, const Tuning &t,
                          double sample_cm);
 
+/** What a wheel's way up comes to (rising). */
+struct Rising {
+  /**
+   * The least height (cm) of its rim over the terrain from where it comes into its window (d_up past
+   * the edge) until it is at the height it is carried at: under 0 it meets the edge.
+   */
+  double over_edge = std::numeric_limits<double>::max();
+  /**
+   * The least (cm) over the ground it leaves, short of the window: 0, or as far under it as the
+   * chassis comes down on the leg faster than the leg rises, and is held up by it.
+   */
+  double over_ground = 0.0;
+};
+
 /**
- * The least height (cm) of the wheel's rim over the terrain on its way up, from where it comes into
- * its window (d_up past the edge) until it is at the height it is carried at: under 0 it meets the
- * edge. Its lift is begun at travel s_lift, its leg rising at speed (cm/s) and lagging as
- * lift_lead_seconds has it, the robot driven at paths' speeds v; the wheel is taken where its leg
- * puts it at each height -- a corner's goes forward or aft as it rises.
+ * Its lift begun at travel s_lift, its leg rising in the chassis at speed (cm/s) and lagging as
+ * lift_lead_seconds has it, the chassis going up and down meanwhile as paths have it, driven at v
+ * (by sample); the wheel is taken where its leg puts it at each height -- a corner's goes forward or
+ * aft as it rises.
  */
-double rising_clearance(const PlanModel &m, int leg, const WheelMove &g, double d_up, double s_lift,
-                        double speed, std::span<const double> v, const PlanPaths &paths);
+Rising rising(const PlanModel &m, int leg, const WheelMove &g, double d_up, double s_lift,
+              double speed, std::span<const double> v, const PlanPaths &paths);
 
 /**
  * How long past its window (s) the wheel is down on the far surface and settled, driven at v
@@ -172,7 +191,9 @@ double landing_seconds(const WheelMove &g, double v, double preload_cm, const Tu
 
 /**
  * The travel seconds before travel s, and seconds after it, with v[k] (cm/s) the speed at sample k,
- * samples sample_cm apart; no further than the first sample, or the last.
+ * samples sample_cm apart; no further than the first sample, or the last. Counted from the sample
+ * nearest s: over a time so short that the robot goes less than half a sample, what comes back may
+ * be that much on the other side of s.
  */
 double travel_before(std::span<const double> v, double sample_cm, double s, double seconds);
 double travel_after(std::span<const double> v, double sample_cm, double s, double seconds);
@@ -238,6 +259,27 @@ InstantQuery planned_instant(const PlanModel &m, const CurbSchedule &plan, int k
  */
 double dwell_seconds(const PlannerInput &in, const PlanModel &m, const CurbSchedule &plan, int k);
 
+/** How fast (cm/s) the seat shifts: x forward; y aft, where the drive may have to make up for it. */
+Vec2d seat_speeds(const ModelSeat &seat);
+
+/**
+ * The wheels (bit per leg) whose touching down is enough for leg's lift, not yet loaded: its side's
+ * centre wheel's for a rear one, with touch_carries; none otherwise.
+ */
+std::uint32_t touch_suffices_for(const PlanModel &m, const CurbSchedule &plan, int leg);
+
+/**
+ * The wheels (bit per leg) that land before leg's lift and have to have, for with both off the
+ * ground the robot would not stand, its seat where the plan has it: what its must_be_down_mask is to
+ * have. (With touch_carries a
+ * centre wheel has landed for its side's rear one once it touches down.)
+ */
+std::uint32_t landings_needed(const PlannerInput &in, const PlanModel &m, const CurbSchedule &plan,
+                              int leg, std::int64_t *evaluated = nullptr);
+
+/** The time (s) from plan's first lift to its last wheel's load at its v_drive, its stops included. */
+double crossing_seconds(const CurbSchedule &plan);
+
 /**
  * The least margin (cm) of a level-in made as one straight move of legs and base together, from the
  * drive stance (at travel from_s) to first, the plan's first level pose, with the chassis at b.
@@ -253,12 +295,14 @@ double level_in_begins(const PlannerInput &in, const LevelIn &level, std::span<c
                        double sample_cm);
 
 /**
- * Fills in what follows from a planner's choices. In plan, the planner's own: sample_cm; of every
+ * Fills in what follows from a planner's choices. In plan, the planner's own: sample_cm,
+ * touch_carries; of every
  * sample s, v, b, the attitude, x and stop; of every wheel s_lift_start, s_clear, s_land, s_down,
  * s_loaded, held_from_start and the times they come from (t_lift, t_plant, t_load, t_ease,
  * lift_speed, t_lift_min). Out of them and start: the rest of the samples and of the wheels (the
- * sets off the ground, the margins, the corridor, the seat at each instant's own choice, which
- * landings a lift waits for), the level-in, the class and the totals, and a line for every lift and
+ * sets off the ground, the margins, the corridor, which landings a lift waits for; the seat, as near
+ * each instant's own choice as it gets no faster than it shifts, or, where it cannot follow them so,
+ * jumping from one to the next), the level-in, the class and the totals, and a line for every lift and
  * landing. in is what the plan was made from, m its model.
  *
  * It checks nothing: check_plan does.

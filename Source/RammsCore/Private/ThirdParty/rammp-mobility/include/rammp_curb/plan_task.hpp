@@ -1,5 +1,9 @@
 #pragma once
 
+#include <atomic>
+#include <memory>
+#include <vector>
+
 #include "rammp_curb/curb_planner.hpp"
 #include "rammp_curb/planner.hpp"
 #include "rammp_curb/schedule.hpp"
@@ -30,8 +34,9 @@ public:
   /**
    * Plan a copy of In on a task: in the background, or, with Curb.PlanInStep 1, waited for here
    * (the caller held until it is done, so is_ready() is true on return). A plan already under way
-   * is left to finish and its result dropped: only the latest counts. planner makes it, and is to
-   * live until it is made.
+   * is left to finish and its result dropped: only the latest counts; one not yet begun is not
+   * made. planner makes it, and is to live as long as this does, or until a wait() after its last
+   * launch.
    */
   void launch(const PlannerInput &in, const CurbPlanner &planner = per_wheel_planner());
 
@@ -44,7 +49,7 @@ public:
   /** The finished schedule (moved out); false while it is still running or nothing is pending. */
   bool take(CurbSchedule &out);
 
-  /** Wait until the pending plan is done (tests; shutdown). */
+  /** Wait until the pending plan is done, and any before it that is still made (tests; shutdown). */
   void wait() const;
 
   /**
@@ -69,7 +74,19 @@ public:
   double held_seconds() const { return last_held_seconds_; }
 
 private:
+  /** A plan asked for, and how far it is. */
+  struct Making {
+    enum State { ASKED, BEGUN, MADE, DROPPED };
+    rammp::Task<CurbSchedule> task;
+    std::shared_ptr<std::atomic<State>> state;
+  };
+  /** No more wanted: not begun, where it can still be kept from it; else left to finish. */
+  void leave_task();
+
   rammp::Task<CurbSchedule> task_;
+  std::shared_ptr<std::atomic<Making::State>> state_;
+  /** Those before it that were begun, and may not be done. */
+  std::vector<Making> left_;
   bool pending_ = false;
   double launched_at_ = 0.0;
   double taken_at_ = 0.0;

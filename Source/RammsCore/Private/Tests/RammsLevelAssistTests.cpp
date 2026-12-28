@@ -3176,6 +3176,19 @@ struct FRammsCurbControllerTestAccess
 		Curb.Phase = ERammsCurbPhase::Approach;
 		Curb.TakeCrossingPlan();
 	}
+	/** Which of the library's planners made the plan there is (Schedule), for the plan made or the refusal. */
+	static FString PlannedBy(const URammsCurbNegotiationController& Curb) { return RammsCurb::FromLib(Curb.Schedule->planner); }
+	/** And who makes a re-plan of it now (LaunchPerWheelReplan). */
+	static FString ReplannedBy(URammsCurbNegotiationController& Curb)
+	{
+		Curb.LaunchPerWheelReplan(TEXT("a test"));
+		Curb.ReplanTask->wait();
+		rammp::curb::CurbSchedule Made;
+		Curb.bReplanning = false;
+		return Curb.ReplanTask->take(Made) ? RammsCurb::FromLib(Made.planner) : FString(TEXT("nobody"));
+	}
+	/** The ground a crossing is on (ActiveTerrain). */
+	static FRammsCurbTerrain Ground(const URammsCurbNegotiationController& Curb) { return Curb.ActiveTerrain; }
 	/** The planner input the crossing runs on (CrossingInput). */
 	static const rammp::curb::PlannerInput& CrossingInput(const URammsCurbNegotiationController& Curb) { return *Curb.CrossingInput; }
 	/** What the executor is told this tick (GatherExecMeasure). */
@@ -6700,6 +6713,51 @@ bool FRammsCurbSeatHeightRestoredAtTheLimit::RunTest(const FString& Parameters)
 		TestTrue(Say(TEXT("... below the top the mechanism reaches there")), After.Y <= Top + 1e-3);
 		TestFalse(Say(TEXT("... not the stance's seat")), SameBits(R.Baseline(SeatA), static_cast<float>(StanceSeat.X)));
 	}
+	return true;
+}
+
+// Catches: a controller that plans, or plans again, with another planner than the one it was asked for.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbControllerPlansWithItsPlanner,
+	"Ramms.Curb.Controller.PlansWithItsPlanner",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsCurbControllerPlansWithItsPlanner::RunTest(const FString& Parameters)
+{
+	using namespace RammsLevelAssistTests;
+	using Access = FRammsCurbControllerTestAccess;
+	FLevelRig R;
+	if (!TestTrue(TEXT("the rig is ready"), R.IsReady()))
+	{
+		return false;
+	}
+	FRammsCurbProfile Curb;
+	Curb.StepHeightCm = 3.0f;
+	Curb.EdgeDistanceCm = 80.0f;
+	FString Why;
+	// (There is no ground under the rig to trace. The level curb a first look put before its wheels is taken as found.)
+	TestFalse(TEXT("nothing under its wheels"), R.Curb->CheckFeasibility(Curb, Why));
+	Curb.Terrain = Access::Ground(*R.Curb);
+	Curb.Terrain.FarDepthCm = 300.0f;
+	Curb.Terrain.bFarDepthObserved = true;
+	if (!TestTrue(TEXT("a curb before it"), Curb.Terrain.bValid))
+	{
+		return false;
+	}
+	// (Whether this robot, made up for the level assist, crosses it is all one: a refusal is a planner's too.)
+	const auto PlannedBy = [&](const TCHAR* Asked) {
+		R.Curb->Planner = Asked;
+		const bool bPlanned = R.Curb->CheckFeasibility(Curb, Why);
+		AddInfo(FString::Printf(TEXT("'%s': %s"), Asked, bPlanned ? *FString::Join(R.Curb->GetPlanDescription(), TEXT(" | ")) : *Why));
+		return Access::PlannedBy(*R.Curb);
+	};
+	TestEqual(TEXT("steady plans when it is asked to"), PlannedBy(TEXT("steady")), FString(TEXT("steady")));
+	R.Curb->Planner = TEXT("per-wheel");
+	TestEqual(TEXT("and plans it again though another is asked for since"), Access::ReplannedBy(*R.Curb), FString(TEXT("steady")));
+	TestEqual(TEXT("the search plans the next"), PlannedBy(TEXT("per-wheel")), FString(TEXT("per-wheel")));
+	R.Curb->Planner = TEXT("no-such-one");
+	TestEqual(TEXT("and plans it again though there is none of the name now"), Access::ReplannedBy(*R.Curb), FString(TEXT("per-wheel")));
+	TestEqual(TEXT("names are Unreal's: in any case of letters"), PlannedBy(TEXT("Steady")), FString(TEXT("steady")));
+	TestEqual(TEXT("none is the search"), PlannedBy(TEXT("None")), FString(TEXT("per-wheel")));
 	return true;
 }
 

@@ -36,6 +36,8 @@ constexpr double kSimDt = 0.01;
 constexpr double kProfileToleranceCm = 0.25;
 /** A swing leg's command looks this far ahead (s) along its profile. */
 constexpr double kSwingLookSeconds = 0.3;
+/** The share of its speed the seat is planned to shift at: it gathers speed and slows down again. */
+constexpr double kSeatSpeedShare = 0.9;
 /** A heading whose cosine to the edge's normal is under this (80 deg off square) is refused. */
 constexpr double kMinApproachCos = 0.17;
 
@@ -125,7 +127,7 @@ bool LevelInPlan::plan(double s_first, std::string &out_why) {
 }
 void LevelInPlan::at_rest_if_slow() {
   // A robot standing still whose level-in on the way would be made under the floor speed -- the
-  // plan holds its speed at the floor there (apply_level_in_cap: a late level-in is a slower start,
+  // plan holds its speed at the floor there (level_in_speeds: a late level-in is a slower start,
   // not a refusal), but its room is too short for the level-in's time at that speed, and the
   // executor's late level-in cap crawls under it -- levels in standing still instead, before it
   // moves, where its stance stands still: the same level-in, then the crossing from rest at the
@@ -520,29 +522,57 @@ double lift_lead_seconds(const WheelMove &g, double v, double speed, const Tunin
   return lead;
 }
 
-double rising_clearance(const PlanModel &m, int leg, const WheelMove &g, double d_up, double s_lift,
-                        double speed, std::span<const double> v, const PlanPaths &paths) {
+Rising rising(const PlanModel &m, int leg, const WheelMove &g, double d_up, double s_lift,
+              double speed, std::span<const double> v, const PlanPaths &paths) {
   const Tuning &t = m.get_tuning();
   const double tau = max(1e-3, static_cast<double>(t.servo_lag_seconds));
   const double accel = max(1.0, static_cast<double>(t.leg_acceleration));
   const double ds = paths.sample_cm, s_land = g.k_down * ds;
   const int last = count(v) - 1;
-  double least = std::numeric_limits<double>::max();
-  double c = g.z_plant, cv = 0.0, h = g.z_plant, s = s_lift;
-  for (double time = 0.0; time < 20.0 && s <= s_land; time += kSimDt) {
+  auto x_at = [&](int k, double leg_z) {
+    return m.is_centre(leg) ? paths.x[m.side(leg)][k] : m.corner_x(leg, leg_z);
+  };
+  Rising out;
+  double s = s_lift;
+  // Its leg, in the chassis: from where the wheel stands. (c its command, h the wheel after it.)
+  double h = 0.0;
+  {
     const int k = clamp(round_to_int(s / ds), 0, last);
-    const double x = m.is_centre(leg) ? paths.x[m.side(leg)][k] : m.corner_x(leg, h - paths.b[k]);
+    h = g.z_plant - paths.b[k];
+    for (int pass = 0; pass < 2; ++pass) {
+      h = m.support_z(leg, m.wheel_xy(leg, s, x_at(k, h)), false) - paths.b[k];
+    }
+  }
+  double c = h, cv = 0.0, rested = 0.0;
+  int rested_at = kNone;
+  for (double time = 0.0; time < 60.0 && s <= s_land; time += kSimDt) {
+    const int k = clamp(round_to_int(s / ds), 0, last);
+    const double b = lerp(paths.b[clamp(floor_to_int(s / ds), 0, last)],
+                          paths.b[clamp(floor_to_int(s / ds) + 1, 0, last)],
+                          clamp(s / ds - floor_to_int(s / ds), 0.0, 1.0));
+    const double x = x_at(k, h);
+    const Vec2d at = m.wheel_xy(leg, s, x);
     if (m.distance_past(leg, s, x) >= d_up) {
-      least = min(least, h - (m.clearance_z(leg, m.wheel_xy(leg, s, x)) - t.swing_clearance));
-      if (h >= g.z_top - kProfileToleranceCm) {
+      out.over_edge = min(out.over_edge, h + b - (m.clearance_z(leg, at) - t.swing_clearance));
+      if (h + b >= g.z_top - kProfileToleranceCm) {
         break; // (it stays there)
       }
+    } else {
+      out.over_ground = min(out.over_ground, h + b - m.support_z(leg, at, false));
     }
-    track_step(c, cv, max(g.z_top, g.z_plant), speed, accel, kSimDt);
+    track_step(c, cv, max(g.z_top, g.z_plant) - b, speed, accel, kSimDt);
     h += (c - h) * min(1.0, kSimDt / tau);
+    // (On, or resting at a planned stop meanwhile.)
+    if (const int here = clamp(floor_to_int(s / ds + 1e-6), 0, last);
+        has(paths.rests, here) && rested_at != here && paths.rests[here] > 0.0) {
+      rested += kSimDt;
+      rested_at = rested >= paths.rests[here] ? here : rested_at;
+      rested = rested_at == here ? 0.0 : rested;
+      continue;
+    }
     s += max(kMinTimingSpeed, v[k]) * kSimDt;
   }
-  return least;
+  return out;
 }
 
 double landing_seconds(const WheelMove &g, double v, double preload_cm, const Tuning &t,
@@ -889,6 +919,91 @@ double level_in_begins(const PlannerInput &in, const LevelIn &level, std::span<c
   return early ? 0.0 : max(0.0, travel_before(v, sample_cm, level.end_s, level.seconds));
 }
 
+Vec2d seat_speeds(const ModelSeat &seat) {
+  return Vec2d(seat.shift_speed_cm_s, seat.aft_speed_up_cm_s > 0.0
+                                          ? min(seat.shift_speed_cm_s, seat.aft_speed_up_cm_s)
+                                          : seat.shift_speed_cm_s);
+}
+
+std::uint32_t touch_suffices_for(const PlanModel &m, const CurbSchedule &plan, int leg) {
+  std::uint32_t centres = 0;
+  for (int i = 0; plan.touch_carries && m.axle(leg) == Axle::REAR && i < m.num_legs(); ++i) {
+    centres |= (m.is_centre(i) && m.side(i) == m.side(leg) ? 1u : 0u) << i;
+  }
+  return centres;
+}
+
+std::uint32_t landings_needed(const PlannerInput &in, const PlanModel &m, const CurbSchedule &plan,
+                              int leg, std::int64_t *evaluated) {
+  const WheelPlan &lifts = plan.wheels[leg];
+  if (lifts.held_from_start) {
+    return 0;
+  }
+  std::uint32_t needed = 0;
+  const int k =
+      clamp(round_to_int(lifts.s_lift_start / plan.sample_cm), 0, count(plan.samples) - 1);
+  for (int i = 0; i < m.num_legs(); ++i) {
+    const WheelPlan &lands = plan.wheels[i];
+    const bool touch = (touch_suffices_for(m, plan, leg) >> i) & 1u;
+    if (i == leg || (touch ? lands.s_down : lands.s_loaded) > lifts.s_lift_start) {
+      continue;
+    }
+    InstantQuery q = planned_instant(m, plan, k);
+    q.seat_x = in.model.seat.shifts() ? plan.samples[k].seat_x : q.seat_x;
+    const std::uint32_t both = (1u << i) | (1u << leg);
+    q.airborne |= both;
+    q.on_far &= ~both;
+    q.carried &= ~both;
+    InstantResult r;
+    if (!find_pose(m, q, plan.samples[k].b, in.tuning.min_stability_margin, r, evaluated)) {
+      needed |= 1u << i;
+    }
+  }
+  return needed;
+}
+
+double crossing_seconds(const CurbSchedule &plan) {
+  const int num = count(plan.samples);
+  double first = std::numeric_limits<double>::max(), last = 0.0;
+  for (const WheelPlan &w : plan.wheels) {
+    first = w.held_from_start ? first : min(first, w.s_lift_start);
+    last = max(last, w.s_loaded);
+  }
+  double seconds = 0.0;
+  for (int k = clamp(round_to_int(min(first, last) / plan.sample_cm), 0, num - 1);
+       k < clamp(round_to_int(last / plan.sample_cm), 0, num - 1); ++k) {
+    seconds += plan.sample_cm / max(kMinTimingSpeed,
+                                    0.5 * (plan.samples[k].v_drive + plan.samples[k + 1].v_drive)) +
+               plan.samples[k].dwell_seconds;
+  }
+  return seconds;
+}
+
+namespace {
+/**
+ * The seat along a plan: as near each instant's own choice (seat_x) as it gets, no faster than it
+ * shifts, inside the fore/aft the robot stands with at each (bands). Empty: it cannot follow.
+ */
+std::vector<double> seat_path(const PlannerInput &in, const CurbSchedule &plan, int k0,
+                              std::span<const Vec2d> bands) {
+  const int num = count(plan.samples);
+  std::vector<double> up(num - k0, 0.0), down(num - k0, 0.0), wish(num - k0), path;
+  const Vec2d speed = kSeatSpeedShare * seat_speeds(in.model.seat);
+  for (int k = k0; k < num; ++k) {
+    wish[k - k0] = plan.samples[k].seat_x;
+    if (k > k0) {
+      const ScheduleSample &was = plan.samples[k - 1];
+      const double seconds =
+          plan.sample_cm / max(kMinTimingSpeed, max(plan.samples[k].v, was.v)) + was.dwell_seconds;
+      up[k - k0] = speed.x() * seconds;
+      down[k - k0] = speed.y() * seconds;
+    }
+  }
+  int stuck = kNone;
+  return rate_path(bands, up, down, kNoValue, wish, path, stuck) ? path : std::vector<double>();
+}
+} // namespace
+
 void complete_plan(const PlannerInput &in, const PlanModel &m, const CrossingStart &start,
                    CurbSchedule &plan) {
   const Tuning &t = in.tuning;
@@ -928,13 +1043,15 @@ void complete_plan(const PlannerInput &in, const PlanModel &m, const CrossingSta
   plan.level_in_margin_cm = level_in_margin(in, m, level, planned_instant(m, plan, k0),
                                             plan.samples[k0].b, plan.level_in_from_s);
 
-  // Each sample.
-  plan.min_margin = plan.narrowest_corridor_cm = std::numeric_limits<double>::max();
+  // Each sample: the pose with the seat where that instant would have it, then the seat's own way
+  // from one to the next, and the margins with it there.
+  const bool shifts = in.model.seat.shifts();
   plan.planned_stops = 0;
   plan.planned_max_tilt_deg = 0.0;
   plan.planned_tilt_deg = Vec2d{};
   plan.tilt_range_cm = Vec2d{};
   bool tilted = false;
+  std::vector<Vec2d> bands(num - k0, Vec2d(-1e9, 1e9));
   for (int k = 0; k < num; ++k) {
     ScheduleSample &s = plan.samples[k];
     const InstantQuery q = planned_instant(m, plan, k);
@@ -944,16 +1061,11 @@ void complete_plan(const PlannerInput &in, const PlanModel &m, const CrossingSta
     s.dwell_seconds = dwell_seconds(in, m, plan, k);
     plan.planned_stops += s.stop ? 1 : 0;
     s.seat_x = in.model.seat.zero_pivot.x();
-    if (k >= k0) {
-      const Vec2d heights = standing_heights(m, q, s.b, t.min_stability_margin, &plan.plan_work);
+    if (k >= k0 && shifts) {
       const InstantResult r = m.evaluate(q, s.b, true);
       ++plan.plan_work;
-      s.b_lo = heights.x();
-      s.b_hi = heights.y();
-      s.margin = r.margin;
       s.seat_x = r.seat_x;
-      plan.min_margin = min(plan.min_margin, r.margin);
-      plan.narrowest_corridor_cm = min(plan.narrowest_corridor_cm, s.b_hi - s.b_lo);
+      bands[k - k0] = r.seat_band.x() <= r.seat_band.y() ? r.seat_band : bands[k - k0];
     }
     for (int axis = 0; axis < 2; ++axis) {
       const double a = axis == 0 ? s.pitch_deg : s.roll_deg;
@@ -967,12 +1079,32 @@ void complete_plan(const PlannerInput &in, const PlanModel &m, const CrossingSta
       tilted = true;
     }
   }
+  plan.seat_planned = false;
+  plan.seat_end_x = plan.samples.back().seat_x;
+  if (shifts) {
+    const std::vector<double> path = seat_path(in, plan, k0, bands);
+    plan.seat_planned = !path.empty();
+    for (int k = k0; k < num && plan.seat_planned; ++k) {
+      plan.samples[k].seat_x = path[k - k0];
+    }
+  }
   // (The approach holds the seat where the crossing begins with it.)
   for (int k = 0; k < k0; ++k) {
     plan.samples[k].seat_x = plan.samples[k0].seat_x;
   }
-  plan.seat_planned = false;
-  plan.seat_end_x = plan.samples.back().seat_x;
+  plan.min_margin = plan.narrowest_corridor_cm = std::numeric_limits<double>::max();
+  for (int k = k0; k < num; ++k) {
+    ScheduleSample &s = plan.samples[k];
+    InstantQuery q = planned_instant(m, plan, k);
+    q.seat_x = shifts ? s.seat_x : q.seat_x;
+    const Vec2d heights = standing_heights(m, q, s.b, t.min_stability_margin, &plan.plan_work);
+    s.margin = m.evaluate(q, s.b, true).margin;
+    ++plan.plan_work;
+    s.b_lo = heights.x();
+    s.b_hi = heights.y();
+    plan.min_margin = min(plan.min_margin, s.margin);
+    plan.narrowest_corridor_cm = min(plan.narrowest_corridor_cm, s.b_hi - s.b_lo);
+  }
 
   // Its class and its totals.
   plan.plan_class = plan.planned_stops > 0 ? PlanClass::PLANNED_STOP
@@ -986,38 +1118,14 @@ void complete_plan(const PlannerInput &in, const PlanModel &m, const CrossingSta
   for (int k = risen_at(v, start.floor); k < num; ++k) {
     plan.v_floor = near_stop[k] ? plan.v_floor : min(plan.v_floor, v[k]);
   }
-  double first = std::numeric_limits<double>::max(), last = 0.0;
-  for (const WheelPlan &w : plan.wheels) {
-    first = w.held_from_start ? first : min(first, w.s_lift_start);
-    last = max(last, w.s_loaded);
-  }
-  plan.planned_crossing_seconds = 0.0;
-  for (int k = clamp(round_to_int(min(first, last) / plan.sample_cm), 0, num - 1);
-       k < clamp(round_to_int(last / plan.sample_cm), 0, num - 1); ++k) {
-    plan.planned_crossing_seconds +=
-        plan.sample_cm / max(kMinTimingSpeed, 0.5 * (v[k] + v[k + 1])) +
-        plan.samples[k].dwell_seconds;
-  }
+  plan.planned_crossing_seconds = crossing_seconds(plan);
 
   // The wheels whose landing a lift waits for: those that land before it and with which, both up,
   // the robot would not stand.
   for (int j = 0; j < n; ++j) {
-    WheelPlan &wj = plan.wheels[j];
-    wj.must_be_down_mask = 0;
-    wj.touch_suffices_mask = 0;
-    const int k = clamp(round_to_int(wj.s_lift_start / plan.sample_cm), 0, num - 1);
-    for (int i = 0; i < n; ++i) {
-      if (i == j || wj.held_from_start || plan.wheels[i].s_loaded > wj.s_lift_start) {
-        continue;
-      }
-      InstantQuery q = planned_instant(m, plan, k);
-      q.airborne |= (1u << i) | (1u << j);
-      q.on_far &= ~((1u << i) | (1u << j));
-      InstantResult r;
-      if (!find_pose(m, q, plan.samples[k].b, t.min_stability_margin, r, &plan.plan_work)) {
-        wj.must_be_down_mask |= 1u << i;
-      }
-    }
+    plan.wheels[j].must_be_down_mask = landings_needed(in, m, plan, j, &plan.plan_work);
+    plan.wheels[j].touch_suffices_mask =
+        plan.wheels[j].must_be_down_mask & touch_suffices_for(m, plan, j);
   }
 
   // A line for the level-in and every lift and landing, in their order.

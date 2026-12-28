@@ -1,7 +1,9 @@
 #include "rammp_curb/plan_task.hpp"
 
+#include <atomic>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "rammp_support/clock.hpp"
 #include "rammp_support/setting.hpp"
@@ -21,7 +23,22 @@ PlanTask::~PlanTask() {
   // The task owns its input; nothing here outlives it, but a plan under way at shutdown is waited
   // for rather than left running against a module that is going away. One that nobody has begun
   // never is.
-  task_.drop();
+  leave_task();
+  wait();
+}
+
+void PlanTask::leave_task() {
+  // (Made, and its thread through with it.)
+  std::erase_if(
+      left_, [](const Making &m) { return m.state->load() == Making::MADE && m.task.is_done(); });
+  Making::State was = Making::ASKED;
+  if (state_ && !state_->compare_exchange_strong(was, Making::DROPPED) && was == Making::BEGUN) {
+    left_.push_back({std::move(task_), std::move(state_)});
+  } else if (task_.is_valid()) {
+    task_.drop();
+  }
+  task_ = {};
+  state_ = {};
 }
 
 void PlanTask::launch(const PlannerInput &in, const CurbPlanner &planner) {
@@ -29,7 +46,18 @@ void PlanTask::launch(const PlannerInput &in, const CurbPlanner &planner) {
   // The planner keeps references into its input (the robot model's tables):
   // the task owns the copy for as long as it runs.
   const auto copy = std::make_shared<const PlannerInput>(in);
-  task_ = rammp::Task<CurbSchedule>::start([copy, &planner]() { return planner.plan(*copy); });
+  leave_task();
+  state_ = std::make_shared<std::atomic<Making::State>>(Making::ASKED);
+  task_ = rammp::Task<CurbSchedule>::start([copy, &planner, state = state_]() {
+    // (Not begun before the next was asked for, or before the end: planner may be gone.)
+    Making::State was = Making::ASKED;
+    if (!state->compare_exchange_strong(was, Making::BEGUN)) {
+      return CurbSchedule();
+    }
+    CurbSchedule made = planner.plan(*copy);
+    state->store(Making::MADE);
+    return made;
+  });
   pending_ = true;
   launched_at_ = started;
   taken_at_ = 0.0;
@@ -48,6 +76,7 @@ void PlanTask::launch(const PlannerInput &in, const CurbPlanner &planner) {
 
 void PlanTask::put_done(CurbSchedule made) {
   wait();
+  state_ = {};
   task_ = rammp::Task<CurbSchedule>::done(std::move(made));
   pending_ = true;
   launched_at_ = clock_seconds();
@@ -64,6 +93,7 @@ bool PlanTask::take(CurbSchedule &out) {
   }
   out = std::move(task_.result());
   task_ = {};
+  state_ = {};
   pending_ = false;
   taken_at_ = clock_seconds();
   return true;
@@ -72,6 +102,9 @@ bool PlanTask::take(CurbSchedule &out) {
 void PlanTask::wait() const {
   if (task_.is_valid()) {
     task_.wait();
+  }
+  for (const Making &m : left_) {
+    m.task.wait();
   }
 }
 

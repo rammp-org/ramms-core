@@ -47,11 +47,11 @@ A case is a line of `key=value`, a value with spaces in quotes. A key it does no
 | `ridge`, `ridge_past`, `kick_at`, `kick_pitch`, `kick_roll`, `seat_sag`, `drive_lag`, `lag_scale`, `stick` | The executor's other disturbances (`ExecDryRunOptions`) |
 | `dt` | The executor's tick (1/60 s) |
 | `exec=0`, `lines=1`, `trace=N` | Plan only; the plan's and the executor's lines too; a trace line every N ticks |
-| `check=1` | What is wrong with the plan by the library's own look at it (`check_plan`), which every planner but `per-wheel` has its plans refused by |
+| `check=1` | What is wrong with the plan by the library's two tests of one (`check_plan`, then `rehearse_plan`), which every planner's plans but `per-wheel`'s are put to anyway |
 
 The result has the plan's class and figures, `dry` (the plan followed open loop: `dry_run`) and `exec` (the executor closed round a kinematic robot: `exec_dry_run`).
 
-**What it does not show.** The robot is kinematic. Nothing has inertia, no wheel slips and no motor is too weak. And a plan takes no time: one made on the move is taken up at once, where in Unreal the robot rolls on for the tenth of a second or so that it takes (`replan_delay_seconds`, for the executor's tests).
+**What it does not show.** The robot is kinematic. Nothing has inertia, no wheel slips and no motor is too weak. And a plan takes no time: one made on the move is taken up at once, where in Unreal the robot rolls on for the tenth of a second or so that it takes (`replan_delay_seconds`, for the executor's tests). A plan asked for on the way that finds no crossing is not taken up, and the run goes on by the one it has, with `replan_refused` saying why; there the curb controller ends the crossing and brakes the robot to rest.
 
 ## A robot's input
 

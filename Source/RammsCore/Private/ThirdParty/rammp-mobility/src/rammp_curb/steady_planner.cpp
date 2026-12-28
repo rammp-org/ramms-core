@@ -36,12 +36,20 @@ constexpr double kRisingOver = 0.8;
 /** The chassis keeps this far (cm) inside the heights it is left, where they are wide enough. */
 constexpr double kInsideCm = 2.0;
 
+/** Steps of wheels' ways up it takes to plan with, all its tries together: a second or so. */
+constexpr double kMostSteps = 2e7;
+constexpr double kStepSeconds = 0.01;
+
 /** One try: a speed (cm/s), and how far the centre wheels walk forward and aft (cm). */
 struct Try {
   double speed = 0.0;
   double forward = 0.0;
   double aft = 0.0;
 };
+
+/** What a try can come to nothing of. */
+enum class Miss : std::uint8_t { NONE, ORDER, WALK, STAND, RISE, LEVEL_IN, CHECK };
+constexpr int kMisses = 7;
 
 class Steady {
 public:
@@ -53,11 +61,17 @@ public:
   CurbSchedule plan();
 
 private:
-  bool attempt(const Try &way, CurbSchedule &out, std::string &out_why);
+  /** A plan of this try (true), or what it comes to nothing of. */
+  bool attempt(const Try &way, CurbSchedule &out);
+  bool miss(Miss what, std::string why) {
+    miss_ = what;
+    why_ = std::move(why);
+    return false;
+  }
   void speeds(double speed);
   void time_wheels(CurbSchedule &plan, bool b_planned);
-  bool walk_centres(const CurbSchedule &plan, const Try &way, std::string &out_why);
-  bool set_heights(const CurbSchedule &plan, std::string &out_why);
+  bool walk_centres(const CurbSchedule &plan, const Try &way);
+  bool set_heights(const CurbSchedule &plan);
   double s_at(int k) const { return k * kSampleCm; }
   int index(double s) const { return clamp(round_to_int(s / kSampleCm), 0, num_ - 1); }
 
@@ -72,6 +86,9 @@ private:
   std::vector<double> x_[2];
   std::vector<double> b_;
   std::int64_t looked_ = 0;
+  double steps_ = 0.0;
+  Miss miss_ = Miss::NONE;
+  std::string why_;
 };
 
 void Steady::speeds(double speed) {
@@ -115,7 +132,9 @@ void Steady::time_wheels(CurbSchedule &plan, bool b_planned) {
     // lift begun sooner, until it is over it.)
     for (int more = 0; more < 20; ++more) {
       w.s_lift_start = travel_before(v_, kSampleCm, w.s_clear, w.t_lift);
-      if (rising_clearance(m_, i, g, window.d_up, w.s_lift_start, g.speed_up, v_, paths) >=
+      steps_ +=
+          (w.t_lift + (g.k_down - g.k_up) * kSampleCm / max(kMinTimingSpeed, v)) / kStepSeconds;
+      if (rising(m_, i, g, window.d_up, w.s_lift_start, g.speed_up, v_, paths).over_edge >=
           kRisingOver * t_.swing_clearance) {
         break;
       }
@@ -135,7 +154,7 @@ void Steady::time_wheels(CurbSchedule &plan, bool b_planned) {
   }
 }
 
-bool Steady::walk_centres(const CurbSchedule &plan, const Try &way, std::string &out_why) {
+bool Steady::walk_centres(const CurbSchedule &plan, const Try &way) {
   // Each forward of where it stands while its side's front corner is off the ground; from its
   // landing on to where it stands aft while the rear one is; and home once that has landed.
   const double shift = max(0.1, static_cast<double>(t_.center_shift_speed));
@@ -156,8 +175,7 @@ bool Steady::walk_centres(const CurbSchedule &plan, const Try &way, std::string 
       }
     }
     if (up[0].y() >= up[1].x() && way.forward + way.aft > 0.0) {
-      out_why = "a front wheel is not down before the rear one behind it lifts";
-      return false;
+      return miss(Miss::ORDER, "a front wheel is not down before the rear one behind it lifts");
     }
     const double home = in_.legs[leg].measured.x();
     std::vector<Vec2d> bands(num_, Vec2d(-1e6, 1e6));
@@ -189,18 +207,23 @@ bool Steady::walk_centres(const CurbSchedule &plan, const Try &way, std::string 
     bands[num_ - 1] = Vec2d(home, home);
     int stuck = kNone;
     if (!rate_path(bands, forward, back, home, wish, x_[side], stuck)) {
-      out_why = text("at %.0f cm the '%s' wheel cannot have walked so far", s_at(stuck),
-                     in_.legs[leg].name);
-      return false;
+      return miss(Miss::WALK, text("at %.0f cm the '%s' wheel cannot have walked so far",
+                                   s_at(stuck), in_.legs[leg].name));
     }
   }
   return true;
 }
 
-bool Steady::set_heights(const CurbSchedule &plan, std::string &out_why) {
-  // The heights the robot stands at, by sample; and through them as near one height as they allow:
-  // the middle of what is left between the highest any needs and the lowest any allows.
+bool Steady::set_heights(const CurbSchedule &plan) {
+  // The heights the robot stands at, by sample; and through them as near one height as they allow
+  // until the last wheel has landed: the middle of what is left between the highest any needs and
+  // the lowest any allows. From there to the middle of what its legs have standing on the far side,
+  // where the crossing is to leave it.
   const int first = index(start_.level_in.end_s);
+  double landed = 0.0;
+  for (const WheelPlan &w : plan.wheels) {
+    landed = max(landed, w.s_loaded);
+  }
   std::vector<Vec2d> bands(num_ - first);
   Vec2d all(-1e9, 1e9);
   for (int k = first; k < num_; ++k) {
@@ -212,14 +235,16 @@ bool Steady::set_heights(const CurbSchedule &plan, std::string &out_why) {
       for (int i = 0; i < m_.num_legs(); ++i) {
         off += (q.airborne >> i) & 1u ? (off.empty() ? "" : ", ") + in_.legs[i].name : "";
       }
-      out_why = text("at %.0f cm it does not stand %s%s", s_at(k),
-                     off.empty() ? "on every wheel" : "with these off the ground: ", off);
-      return false;
+      return miss(Miss::STAND,
+                  text("at %.0f cm it does not stand %s%s", s_at(k),
+                       off.empty() ? "on every wheel" : "with these off the ground: ", off));
     }
     const double inside = min(kInsideCm, 0.25 * (heights.y() - heights.x()));
     bands[k - first] = Vec2d(heights.x() + inside, heights.y() - inside);
     b_[k] = 0.5 * (heights.x() + heights.y());
-    all = Vec2d(max(all.x(), bands[k - first].x()), min(all.y(), bands[k - first].y()));
+    if (s_at(k) <= landed) {
+      all = Vec2d(max(all.x(), bands[k - first].x()), min(all.y(), bands[k - first].y()));
+    }
   }
   const double most = max(0.1, static_cast<double>(t_.base_height_speed));
   std::vector<double> rate(num_ - first, 0.0);
@@ -234,22 +259,24 @@ bool Steady::set_heights(const CurbSchedule &plan, std::string &out_why) {
     }
     rate[k - first] = share * kSampleCm * most / max(v_[k], v_[k - 1]);
   }
-  const std::vector<double> wish(num_ - first, 0.5 * (all.x() + all.y()));
+  std::vector<double> wish(num_ - first, 0.5 * (all.x() + all.y()));
+  for (int k = max(first, floor_to_int(landed / kSampleCm) + 1); k < num_; ++k) {
+    wish[k - first] = b_[num_ - 1];
+  }
   std::vector<double> path;
   int stuck = kNone;
   // (From the height it stands at, as near as the first pose allows: the level-in is timed for it.)
   const double from = clamp(in_.origin_z, bands[0].x(), bands[0].y());
   if (!rate_path(bands, rate, rate, from, wish, path, stuck)) {
-    out_why = text("at %.0f cm the chassis cannot be as high as it has to in time",
-                   s_at(first + max(0, stuck)));
-    return false;
+    return miss(Miss::RISE, text("at %.0f cm the chassis cannot be as high as it has to in time",
+                                 s_at(first + max(0, stuck))));
   }
   std::copy(path.begin(), path.end(), b_.begin() + first);
   std::fill(b_.begin(), b_.begin() + first, b_[first]);
   return true;
 }
 
-bool Steady::attempt(const Try &way, CurbSchedule &out, std::string &out_why) {
+bool Steady::attempt(const Try &way, CurbSchedule &out) {
   speeds(way.speed);
   for (int side = 0; side < 2; ++side) {
     const int leg = start_.centre[side];
@@ -272,18 +299,17 @@ bool Steady::attempt(const Try &way, CurbSchedule &out, std::string &out_why) {
   };
   time_wheels(plan, false);
   for (int round = 0; round < kRounds; ++round) {
-    if (!walk_centres(plan, way, out_why)) {
+    if (!walk_centres(plan, way)) {
       return false;
     }
     time_wheels(plan, round > 0);
     for (const WheelPlan &w : plan.wheels) {
       if (!w.held_from_start && w.s_lift_start < start_.level_in.end_s) {
-        out_why = "a wheel would lift before the level-in is done";
-        return false;
+        return miss(Miss::LEVEL_IN, "a wheel would lift before the level-in is done");
       }
     }
     put();
-    if (!set_heights(plan, out_why)) {
+    if (!set_heights(plan)) {
       return false;
     }
     put();
@@ -291,8 +317,7 @@ bool Steady::attempt(const Try &way, CurbSchedule &out, std::string &out_why) {
   complete_plan(in_, m_, start_, plan);
   const PlanCheck found = check_plan(in_, plan);
   if (!found.is_ok()) {
-    out_why = found.wrong.front();
-    return false;
+    return miss(Miss::CHECK, found.wrong.front());
   }
   out = std::move(plan);
   return true;
@@ -317,23 +342,44 @@ CurbSchedule Steady::plan() {
       }
     }
   }
-  std::vector<std::string> tried;
+  // What the tries came to nothing of: how many of each, and what the first of them says.
+  int misses[kMisses] = {};
+  std::string first_of[kMisses];
+  int num_tried = 0;
+  auto what_of = [](const Try &way) {
+    return text("%.1f cm/s, the centre wheels %.0f cm forward and %.0f aft", way.speed, way.forward,
+                way.aft);
+  };
+  auto most = [&] { return static_cast<int>(std::max_element(misses, misses + kMisses) - misses); };
   for (const Try &way : ways) {
-    const std::string what = text("%.1f cm/s, the centre wheels %.0f cm forward and %.0f aft",
-                                  way.speed, way.forward, way.aft);
-    std::string why;
-    if (attempt(way, out, why)) {
+    if (steps_ > kMostSteps) {
+      break;
+    }
+    ++num_tried;
+    if (attempt(way, out)) {
       out.plan_work += looked_;
-      out.lines.insert(out.lines.begin(), tried.begin(), tried.end());
-      out.lines.push_back(what);
+      std::string made = what_of(way);
+      if (num_tried > 1) {
+        made += text(" (%d tried before it; most often: %s)", num_tried - 1, first_of[most()]);
+      }
+      out.lines.push_back(std::move(made));
       return out;
     }
-    tried.push_back(text("not at %s: %s", what, why));
+    const int kind = static_cast<int>(miss_);
+    if (misses[kind]++ == 0) {
+      first_of[kind] = text("at %s, %s", what_of(way), why_);
+    }
   }
   out = CurbSchedule();
   out.plan_work = looked_;
-  out.summary = text("no steady crossing, level: %s", tried.back());
-  out.lines = std::move(tried);
+  out.summary = text("no steady crossing, level, in %d tries%s; in %d of them for this: %s",
+                     num_tried, num_tried < count(ways) ? " (and no time for more)" : "",
+                     misses[most()], first_of[most()]);
+  for (int i = 0; i < kMisses; ++i) {
+    if (misses[i] > 0) {
+      out.lines.push_back(text("%d tries: %s", misses[i], first_of[i]));
+    }
+  }
   return out;
 }
 
@@ -350,7 +396,8 @@ protected:
 } // namespace
 
 const CurbPlanner &steady_planner() {
-  static const SteadyPlanner planner;
+  // (Never destroyed: a plan may still be made as the program ends.)
+  static const SteadyPlanner &planner = *new SteadyPlanner;
   return planner;
 }
 

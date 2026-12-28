@@ -1,12 +1,17 @@
 #include "rammp_curb/check_plan.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "rammp_curb/executor.hpp"
 #include "rammp_curb/plan_parts.hpp"
 #include "rammp_curb/run_stats.hpp"
+#include "rammp_curb/speed_law.hpp"
 #include "rammp_math/math.hpp"
 #include "rammp_support/text.hpp"
 
@@ -16,17 +21,82 @@ namespace {
 constexpr double kSame = 1e-6;
 /** What a figure the plan gives of itself may be off by (cm). */
 constexpr double kFigureCm = 0.05;
-/** The most samples a plan is looked at for, and the coarsest they may be (cm). */
+/** The most samples a plan is looked at for, and the finest and the coarsest they may be (cm). */
 constexpr int kMostSamples = 20000;
+constexpr double kLeastSampleCm = 0.1;
 constexpr double kMostSampleCm = 2.0;
+/** How far apart planned stops are at the least (cm): next to each other, it never leaves the first. */
+constexpr double kStopsApartCm = 3.0;
 /** A planned stop's re-pose is looked at in this many poses. */
 constexpr int kDwellPoses = 8;
 /** The share of swing_clearance a wheel on its way up is over the edge by, at the least. */
-constexpr double kRisingShare = 0.5;
+constexpr double kRisingShare = 0.4;
+/** The most (cm) a leg on its way up may hold the chassis up as that comes down on it. */
+constexpr double kMostPropCm = 4.5;
+/** The slowest a lift may be eased to (cm/s), and the longest it may begin before it need (s). */
+constexpr double kLeastLiftSpeed = 4.0;
+constexpr double kMostEarlySeconds = 3.0;
+/** How far (cm) past its window a wheel may be set down, or short of it be clear. */
+constexpr double kMostWindowPadCm = 10.0;
 /** The longest (s) one wheel's lift, landing or loading is taken to last. */
 constexpr double kMostSeconds = 60.0;
+/** How far (cm) behind the plan the seat may be, following it as fast as it shifts. */
+constexpr double kSeatBehindCm = 1.0;
+/**
+ * How far under what the seat's shift slows the drive to a plan may be timed at: this share of it,
+ * less so much (cm/s).
+ */
+constexpr double kDriveShare = 0.65;
+constexpr double kDriveOffCmS = 1.0;
+/** The planned crossing's time may be off by this share, and as many seconds. */
+constexpr double kSecondsShare = 0.25;
+constexpr double kSecondsOff = 1.0;
+/**
+ * How near the plan ends to how it leaves the robot: its chassis to the middle of the heights its
+ * legs have there, its centre wheels to where they stood before (cm), its base to level (deg).
+ */
+constexpr double kEndHeightCm = 3.0;
+constexpr double kEndWalkCm = 2.0;
+constexpr double kEndTiltDeg = 0.5;
 /** What a landing's time may be short of what the leg takes (s). */
 constexpr double kLandingSlackSeconds = 0.1;
+/** What a lift's or a landing's own time may be off by from the travel it is planned over (s). */
+constexpr double kTimesSlackSeconds = 0.25;
+/** The longest a wheel takes load for (s). */
+constexpr double kMostLoadSeconds = 1.0;
+/** How long a plan may drive under the floor speed as it sets off, and as long for every stop (s). */
+constexpr double kMostCreepSeconds = 4.0;
+/** While a wheel lands and takes load, the chassis goes up and down no faster than this share. */
+constexpr double kMostLandingHeightShare = 0.4;
+/**
+ * How long a rehearsal may last (s): this and twice the planned crossing, as the crossing's own time
+ * limit is, and no longer than so much.
+ */
+constexpr double kRehearsedSeconds = 30.0;
+constexpr double kMostRehearsedSeconds = 300.0;
+/** How far (cm) a robot being levelled in may stand under the margin its stance has. */
+constexpr double kStanceSlackCm = 1.0;
+/** How far (cm) a plan may go on past where every crossing planned here ends. */
+constexpr double kMostRunOnCm = 100.0;
+
+/** Whether two findings are one, but for the numbers in them. */
+bool same_but_numbers(std::string_view a, std::string_view b) {
+  auto next = [](std::string_view text, std::size_t &at) {
+    while (at < text.size() && std::string_view("0123456789+-.").find(text[at]) != text.npos) {
+      ++at;
+    }
+    return at < text.size() ? text[at++] : '\0';
+  };
+  for (std::size_t i = 0, j = 0;;) {
+    const char p = next(a, i), q = next(b, j);
+    if (p != q) {
+      return false;
+    }
+    if (p == '\0') {
+      return true;
+    }
+  }
+}
 
 class Check {
 public:
@@ -41,14 +111,23 @@ public:
   /** Whether it is a plan at all: nothing else can be asked of one that is not. */
   bool form();
   void poses(const PlanModel &m);
+  /** How it leaves the robot: what is left to do then is done at once, standing or driven off. */
+  void end(const PlanModel &m);
   void rates(const PlanModel &m);
+  /** The seat's way, and the speed the plan is timed at under it. */
+  void seat();
   void timing(const PlanModel &m);
   /** The level-in, against what the stance the robot stands in asks for. */
   void level_in(const PlanModel &m);
+  /** What it says of itself, against its samples. */
+  void totals();
 
 private:
   void wrong(std::string what) {
-    if (out_.num_wrong++ < PlanCheck::kMostSaid) {
+    ++out_.num_wrong;
+    if (count(out_.wrong) < PlanCheck::kMostSaid &&
+        !any_of(out_.wrong,
+                [&](const std::string &said) { return same_but_numbers(said, what); })) {
       out_.wrong.push_back(std::move(what));
     }
   }
@@ -63,9 +142,14 @@ private:
     }
     return q;
   }
-  /** A pose of the plan's: what is wrong with it said as what's; margin, the plan's own of it. */
-  void pose(const PlanModel &m, const InstantQuery &q, double b, const std::string &what,
-            const double *margin = nullptr);
+  /**
+   * A pose of the plan's, to stand least (cm) inside its wheels: what is wrong with it said as
+   * what's; margin, the plan's own of it.
+   */
+  void pose(const PlanModel &m, const InstantQuery &q, double b, double least,
+            const std::string &what, const double *margin = nullptr);
+  /** The robot at rest at sample k, a planned stop, on its way to the next sample's pose. */
+  void re_pose(const PlanModel &m, int k, const InstantQuery &q);
   void wheel_form(int i);
 
   const PlannerInput &in_;
@@ -90,12 +174,16 @@ bool Check::form() {
     return false;
   }
   if (!numbers(ds_, plan_.origin, plan_.heading, plan_.seat_end_x, plan_.level_from_s,
-               plan_.level_in_seconds, plan_.level_in_from_s, plan_.level_in_latest_s)) {
+               plan_.level_in_seconds, plan_.level_in_from_s, plan_.level_in_latest_s) ||
+      !numbers(plan_.v_floor, plan_.planned_max_tilt_deg, plan_.planned_tilt_deg,
+               plan_.tilt_range_cm, plan_.min_margin, plan_.narrowest_corridor_cm,
+               plan_.planned_crossing_seconds, plan_.approach_margin_cm,
+               plan_.level_in_margin_cm)) {
     wrong("it has a number that is none");
     return false;
   }
-  if (!(ds_ > 0.0) || ds_ > kMostSampleCm) {
-    wrong(text("its samples are %.3f cm apart (%.0f at most)", ds_, kMostSampleCm));
+  if (!(ds_ >= kLeastSampleCm) || ds_ > kMostSampleCm) {
+    wrong(text("its samples are %.3g cm apart (%.1f to %.0f)", ds_, kLeastSampleCm, kMostSampleCm));
     return false;
   }
   for (int k = 0; k < num_; ++k) {
@@ -150,20 +238,25 @@ void Check::wheel_form(int i) {
     wrong(text("its wheel %d is leg %d's", i, w.leg));
   }
   const double end = plan_.samples.back().s;
+  // (Down and loaded within half a sample of each other: see travel_after.)
   if (!(0.0 <= w.s_lift_start && w.s_lift_start <= w.s_clear && w.s_clear <= w.s_land &&
-        w.s_land <= w.s_down && w.s_down <= w.s_loaded && w.s_loaded <= end)) {
+        w.s_land <= w.s_down && w.s_down <= w.s_loaded + 0.5 * ds_ && w.s_down <= end &&
+        w.s_loaded <= end)) {
     wrong(text("the '%s' wheel's lift, window, landing and load are out of order: %.1f, %.1f, "
                "%.1f, %.1f, %.1f cm of %.1f",
                name(i), w.s_lift_start, w.s_clear, w.s_land, w.s_down, w.s_loaded, end));
   }
   if (!(w.t_lift >= 0.0 && w.t_ease >= 0.0 && w.t_ease <= w.t_lift && w.t_lift_min >= 0.0 &&
         w.t_lift_min <= w.t_lift + kSame && w.t_plant >= 0.0 && w.t_load >= 0.0 &&
-        max(w.t_lift, max(w.t_plant, w.t_load)) <= kMostSeconds) ||
-      w.lift_speed < 0.0) {
+        max(w.t_lift, max(w.t_plant, w.t_load)) <= kMostSeconds)) {
     wrong(
         text("the '%s' wheel's times are none it can have: %.2f s to lift (%.2f of it eased, %.2f "
              "at the least), %.2f to come down, %.2f to take load",
              name(i), w.t_lift, w.t_ease, w.t_lift_min, w.t_plant, w.t_load));
+  }
+  if (w.lift_speed != 0.0 && !(w.lift_speed >= kLeastLiftSpeed)) {
+    wrong(text("the '%s' wheel's lift is eased to %.2f cm/s (%.0f at the least)", name(i),
+               w.lift_speed, kLeastLiftSpeed));
   }
   if (w.held_from_start && (!in_.legs[i].off_ground || w.s_lift_start != 0.0)) {
     wrong(text("the '%s' wheel is held up from the start, and %s", name(i),
@@ -186,18 +279,17 @@ void Check::wheel_form(int i) {
   }
 }
 
-void Check::pose(const PlanModel &m, const InstantQuery &q, double b, const std::string &what,
-                 const double *margin) {
+void Check::pose(const PlanModel &m, const InstantQuery &q, double b, double least,
+                 const std::string &what, const double *margin) {
   const InstantResult r = m.evaluate(q, b, true);
-  const double least = t_.min_stability_margin;
   if (margin && abs(*margin - r.margin) > kFigureCm) {
     wrong(text("%s: the margin is %.2f cm, and it says %.2f", what, r.margin, *margin));
   }
   if (!r.reach) {
     wrong(text("%s: a leg cannot reach", what));
-  } else if (r.margin < least - kSame) {
+  } else if (!(r.margin >= least - kSame)) {
     wrong(text("%s: the margin is %.2f cm (%.1f at least)", what, r.margin, least));
-  } else if (b < r.lo - kSame || b > r.hi + kSame) {
+  } else if (!(b >= r.lo - kSame && b <= r.hi + kSame)) {
     wrong(text("%s: the chassis at %.2f cm is out of its heights, %.2f to %.2f", what, b, r.lo,
                r.hi));
   }
@@ -247,6 +339,17 @@ void Check::poses(const PlanModel &m) {
                  s.approach ? "not done" : "done", plan_.level_from_s));
     }
     if (k < k0) {
+      // (The level-in goes from the stance towards the pose the plan has here, more and more of it:
+      // held to what the stance is.)
+      if (s.s >= plan_.level_in_from_s) {
+        pose(m, q, s.b, min(t_.min_stability_margin, t_.min_live_stability_margin_cm),
+             text("at %.0f cm, levelling in", s.s));
+      }
+      if (abs(s.seat_x - plan_.samples[k0].seat_x) > kSame) {
+        wrong(text("at %.0f cm: the seat is at %+.1f cm before the level-in is done, and at %+.1f "
+                   "once it is",
+                   s.s, s.seat_x, plan_.samples[k0].seat_x));
+      }
       continue;
     }
     if (s.airborne_mask != (q.airborne | q.carried)) {
@@ -258,8 +361,8 @@ void Check::poses(const PlanModel &m) {
       wrong(text("at %.0f cm: a set that is never lifted together is off the ground (%x)", s.s,
                  q.airborne));
     }
-    if (s.b < s.b_lo - kSame || s.b > s.b_hi + kSame ||
-        s.b_hi - s.b_lo < t_.min_corridor_cm - kSame) {
+    if (!(s.b >= s.b_lo - kSame && s.b <= s.b_hi + kSame &&
+          s.b_hi - s.b_lo >= t_.min_corridor_cm - kSame)) {
       wrong(text("at %.0f cm: the chassis at %.2f cm has the heights %.2f to %.2f (%.2f cm of them "
                  "at least)",
                  s.s, s.b, s.b_lo, s.b_hi, t_.min_corridor_cm));
@@ -268,22 +371,75 @@ void Check::poses(const PlanModel &m) {
       wrong(text("at %.0f cm: the seat is at %+.1f cm, out of its reach %+.1f to %+.1f", s.s,
                  s.seat_x, reach.x(), reach.y()));
     }
-    pose(m, q, s.b, text("at %.0f cm", s.s), &s.margin);
-    if (s.stop && k + 1 < num_) {
-      // At rest here while the centre wheels and the chassis move to the next sample's.
-      const ScheduleSample &to = plan_.samples[k + 1];
-      for (int p = 1; p <= kDwellPoses; ++p) {
-        const double a = static_cast<double>(p) / kDwellPoses;
-        InstantQuery qd = q;
-        for (int i = 0; i < n; ++i) {
-          if (m.is_centre(i)) {
-            qd.x[i] = lerp(s.x[m.side(i)], to.x[m.side(i)], a);
-          }
-        }
-        // (The seat goes where such a pose needs it.)
-        qd.seat_x = kFreeSeatX;
-        pose(m, qd, lerp(s.b, to.b, a), text("at the planned stop at %.0f cm, re-posing", s.s));
+    pose(m, q, s.b, t_.min_stability_margin, text("at %.0f cm", s.s), &s.margin);
+    // Its heights are the robot's, as far as it says (the seat where each wants it).
+    for (const double b : {s.b_lo, s.b_hi}) {
+      InstantQuery at = q;
+      at.seat_x = kFreeSeatX;
+      InstantResult r = m.evaluate(at, s.b, true);
+      m.pose_at(at, b, r);
+      if (!(r.reach && r.margin >= t_.min_stability_margin - kFigureCm)) {
+        wrong(text("at %.0f cm: it says the robot stands at %.2f cm, where %s", s.s, b,
+                   r.reach ? text("its margin is %.2f", r.margin) : "a leg cannot reach"));
       }
+    }
+    if (s.stop && k + 1 < num_) {
+      re_pose(m, k, q);
+    }
+  }
+}
+
+void Check::re_pose(const PlanModel &m, int k, const InstantQuery &q) {
+  // The centre wheels, the chassis and the seat all set off at once, each as fast as it goes; the
+  // robot drives on once the first two are there.
+  const ScheduleSample &s = plan_.samples[k], &to = plan_.samples[k + 1];
+  const double lift = max(0.1, static_cast<double>(t_.base_height_speed));
+  const double shift = max(0.1, static_cast<double>(t_.center_shift_speed));
+  const Vec2d seat = seat_speeds(in_.model.seat);
+  double seconds = abs(to.b - s.b) / lift;
+  for (int i = 0; i < m.num_legs(); ++i) {
+    if (m.is_centre(i)) {
+      seconds = max(seconds, abs(to.x[m.side(i)] - s.x[m.side(i)]) / shift);
+    }
+  }
+  if (in_.model.seat.shifts()) {
+    seconds = max(seconds, abs(to.seat_x - s.seat_x) / max(0.1, min(seat.x(), seat.y())));
+  }
+  auto toward = [](double from, double end, double by) {
+    return from + clamp(end - from, -by, by);
+  };
+  for (int p = 1; p <= kDwellPoses; ++p) {
+    const double time = min(seconds, kMostSeconds) * p / kDwellPoses;
+    InstantQuery at = q;
+    for (int i = 0; i < m.num_legs(); ++i) {
+      if (m.is_centre(i)) {
+        at.x[i] = toward(s.x[m.side(i)], to.x[m.side(i)], shift * time);
+      }
+    }
+    if (in_.model.seat.shifts()) {
+      at.seat_x = toward(s.seat_x, to.seat_x, (to.seat_x < s.seat_x ? seat.y() : seat.x()) * time);
+    }
+    pose(m, at, toward(s.b, to.b, lift * time), t_.min_stability_margin,
+         text("at the planned stop at %.0f cm, re-posing", s.s));
+  }
+}
+
+void Check::end(const PlanModel &m) {
+  const ScheduleSample &s = plan_.samples.back();
+  const Vec2d heights = standing_heights(m, instant(m, num_ - 1), s.b, t_.min_stability_margin);
+  if (const double off = s.b - 0.5 * (heights.x() + heights.y()); abs(off) > kEndHeightCm) {
+    wrong(text("it ends with the chassis %+.1f cm from the middle of the heights its legs have "
+               "there (%.0f at most)",
+               off, kEndHeightCm));
+  }
+  if (const double tilt = inclination_deg(s.pitch_deg, s.roll_deg); tilt > kEndTiltDeg) {
+    wrong(text("it ends with the base inclined %.2f deg (%.1f at most)", tilt, kEndTiltDeg));
+  }
+  for (int i = 0; i < m.num_legs(); ++i) {
+    const double off = m.is_centre(i) ? s.x[m.side(i)] - in_.legs[i].measured.x() : 0.0;
+    if (abs(off) > kEndWalkCm) {
+      wrong(text("it ends with the '%s' wheel %+.1f cm from where it stood (%.0f at most)", name(i),
+                 off, kEndWalkCm));
     }
   }
 }
@@ -312,9 +468,18 @@ void Check::rates(const PlanModel &m) {
                  s.s, s.v, s.v_drive, cruise));
     }
   }
+  double stopped_at = -std::numeric_limits<double>::max();
   for (int k = 0; k < num_; ++k) {
     const ScheduleSample &s = plan_.samples[k];
     const double dwell = curb::dwell_seconds(in_, m, plan_, k);
+    if (s.stop && (k < k0 || k + 1 == num_ || s.s - stopped_at < kStopsApartCm - kSame)) {
+      wrong(text("at %.0f cm: a planned stop %s", s.s,
+                 k < k0          ? "before the level-in is done"
+                 : k + 1 == num_ ? "at the end, with nothing to go on to"
+                                 : text("%.0f cm past another (%.0f at the least)",
+                                        s.s - stopped_at, kStopsApartCm)));
+    }
+    stopped_at = s.stop ? s.s : stopped_at;
     if (s.stop && s.v > kStopSpeedCmS) {
       wrong(text("at %.0f cm: it is to stop, and drives at %.1f cm/s", s.s, s.v));
     }
@@ -325,8 +490,26 @@ void Check::rates(const PlanModel &m) {
   if (plan_.samples[0].v > entry + 0.01) {
     wrong(text("it begins at %.1f cm/s, and the robot moves at %.1f", plan_.samples[0].v, entry));
   }
-  const int risen = risen_at(v, floor);
+  // (Smoothed over speed_smoothing_cm, its rise from rest is steeper than the drive's -- the
+  // robot is there later than planned, and nothing is begun sooner for it -- and its slowing down by
+  // a little.)
+  const bool smoothed = t_.speed_smoothing_cm > 0.0f;
+  const double rise = (smoothed ? 2.0 : 1.0) * accel, fall = (smoothed ? 1.1 : 1.0) * decel;
   const std::vector<std::uint8_t> near_stop = about_stops(v, stop, floor);
+  // Under the floor only as it sets off and about a planned stop, and not for long.
+  const int risen = risen_at(v, floor);
+  double creeps = 0.0;
+  int num_stops = 0;
+  for (int k = 1; k < num_; ++k) {
+    creeps += v[k] < floor - 0.01 ? ds_ / max(kMinTimingSpeed, 0.5 * (v[k] + v[k - 1])) : 0.0;
+    num_stops += stop[k];
+  }
+  if (const double most = kMostCreepSeconds * (1 + num_stops);
+      !t_.allow_slow_crossing && creeps > most) {
+    wrong(text("it creeps, under the floor of %.1f cm/s, for %.0f s (%.0f at most, with %d planned "
+               "stops)",
+               floor, creeps, most, num_stops));
+  }
   Vec2d last_turn{};
   double last_dt = 0.0;
   for (int k = 0; k < num_; ++k) {
@@ -336,19 +519,19 @@ void Check::rates(const PlanModel &m) {
       wrong(text("at %.0f cm: the robot cannot have braked to %.1f cm/s from the %.1f it moves at",
                  s.s, s.v_drive, entry));
     }
-    if (k >= max(k0, risen) && !near_stop[k]) {
-      if (v[k] <= kStopSpeedCmS + kSame) {
-        wrong(text("at %.0f cm: it comes to rest (%.1f cm/s) with no stop planned", s.s, v[k]));
-      } else if (!t_.allow_slow_crossing && v[k] < floor - kSame) {
-        wrong(text("at %.0f cm: the speed is %.1f cm/s, under the floor %.1f", s.s, v[k], floor));
-      }
+    if (!t_.allow_slow_crossing && k >= max(k0, risen) && !near_stop[k] && v[k] < floor - 0.01) {
+      wrong(text("at %.0f cm: the speed is %.1f cm/s, under the floor %.1f", s.s, v[k], floor));
     }
     if (k == 0) {
       continue;
     }
+    if (!s.stop && !(min(s.v, s.v_drive) >= kMinTimingSpeed - kSame)) {
+      wrong(text("at %.0f cm: it stands (%.2f cm/s) with no stop planned there, for ever", s.s,
+                 min(s.v, s.v_drive)));
+    }
     const ScheduleSample &was = plan_.samples[k - 1];
     const double gained = s.v * s.v - was.v * was.v;
-    if (gained > 2.0 * accel * ds_ + 0.01 || -gained > 2.0 * decel * ds_ + 0.01) {
+    if (gained > 2.0 * rise * ds_ + 0.01 || -gained > 2.0 * fall * ds_ + 0.01) {
       wrong(text("at %.0f cm: the speed goes from %.1f to %.1f cm/s in a sample, faster than the "
                  "drive's",
                  s.s, was.v, s.v));
@@ -371,14 +554,22 @@ void Check::rates(const PlanModel &m) {
     }
     last_turn = turn;
     last_dt = dt;
-    if (k <= k0 || is_dwell(k)) {
+    if (is_dwell(k)) {
       continue;
     }
     // What moves on the chassis, in the time from sample to sample at the faster of their speeds.
     const double least_dt = ds_ / max(kMinTimingSpeed, max(v[k], v[k - 1]));
-    if (abs(s.b - was.b) > lift * least_dt + kSame) {
+    if (k > k0 && abs(s.b - was.b) > lift * least_dt + kSame) {
       wrong(text("at %.0f cm: the chassis' height changes %.1f cm/s (%.1f at most)", s.s,
                  abs(s.b - was.b) / least_dt, lift));
+    }
+    const bool landing = any_of(plan_.wheels, [&](const WheelPlan &w) {
+      return was.s >= w.s_down && s.s <= w.s_loaded + 0.5 * kLandingSettleSeconds * v[k];
+    });
+    if (k > k0 && landing && abs(s.b - was.b) > kMostLandingHeightShare * lift * least_dt + kSame) {
+      wrong(text("at %.0f cm: the chassis goes up or down at %.1f cm/s as a wheel takes load (%.1f "
+                 "at most)",
+                 s.s, abs(s.b - was.b) / least_dt, kMostLandingHeightShare * lift));
     }
     for (int i = 0; i < m.num_legs(); ++i) {
       if (!m.is_centre(i)) {
@@ -397,6 +588,98 @@ void Check::rates(const PlanModel &m) {
   }
 }
 
+void Check::seat() {
+  const ModelSeat &seat = in_.model.seat;
+  if (!seat.shifts()) {
+    for (int k = 0; k < num_; ++k) {
+      if (const ScheduleSample &s = plan_.samples[k]; abs(s.v_drive - s.v) > kSame) {
+        wrong(text("at %.0f cm: it is timed at %.1f cm/s and driven at %.1f", s.s, s.v_drive, s.v));
+      }
+    }
+    return;
+  }
+  // Its way, followed as fast as it shifts at the speed the plan is driven at, a stop's rest
+  // included.
+  const Vec2d speed = seat_speeds(seat);
+  const int k0 = clamp(round_to_int(plan_.level_from_s / ds_), 0, num_ - 1);
+  double at = plan_.samples[k0].seat_x, behind = 0.0, where = 0.0;
+  bool moves = false;
+  for (int k = k0 + 1; k < num_; ++k) {
+    const ScheduleSample &s = plan_.samples[k], &was = plan_.samples[k - 1];
+    const double dt = ds_ / max(kMinTimingSpeed, max(s.v_drive, was.v_drive)) + was.dwell_seconds;
+    at += clamp(s.seat_x - at, -speed.y() * dt, speed.x() * dt);
+    where = abs(s.seat_x - at) > behind ? s.s : where;
+    behind = max(behind, abs(s.seat_x - at));
+    moves = moves || abs(s.seat_x - was.seat_x) > kFigureCm;
+  }
+  if (behind > kSeatBehindCm) {
+    wrong(
+        text("at %.0f cm: the seat, shifting at %.0f cm/s forward and %.0f aft, is %.1f cm behind "
+             "where it is planned (%.0f at most)",
+             where, speed.x(), speed.y(), behind, kSeatBehindCm));
+  }
+  if (moves && !plan_.seat_planned) {
+    wrong("its seat shifts, and not as it is planned to (seat_planned)");
+  }
+  // Timed slower than it is driven only where the seat's forward shift slows the drive, and on the
+  // way down to that speed and up from it.
+  const double cruise = max(1.0, static_cast<double>(t_.drive_speed));
+  const double floor = clamp(static_cast<double>(t_.min_speed_fraction), 0.0, 1.0) * cruise;
+  const double accel = max(1.0, static_cast<double>(t_.acceleration));
+  const double decel = max(1.0, static_cast<double>(t_.deceleration));
+  std::vector<double> least(num_);
+  const double slowed = max(floor, cruise - min(speed.x(), max(0.0, seat.fore_slow_down_cm_s)));
+  for (int k = 0; k < num_; ++k) {
+    bool forward = false;
+    for (int j = max(1, k - 2); j <= min(num_ - 1, k + 3); ++j) {
+      forward = forward || plan_.samples[j].seat_x - plan_.samples[j - 1].seat_x > kSame;
+    }
+    least[k] = min(plan_.samples[k].v,
+                   forward && seat.fore_slow_down_cm_s > 0.0 ? slowed : plan_.samples[k].v);
+  }
+  for (int k = 1; k < num_; ++k) {
+    least[k] = min(least[k], sqrt(least[k - 1] * least[k - 1] + 2.0 * accel * ds_));
+  }
+  for (int k = num_ - 2; k >= 0; --k) {
+    least[k] = min(least[k], sqrt(least[k + 1] * least[k + 1] + 2.0 * decel * ds_));
+  }
+  for (int k = 0; k < num_; ++k) {
+    if (const ScheduleSample &s = plan_.samples[k];
+        s.v_drive < kDriveShare * least[k] - kDriveOffCmS) {
+      wrong(text("at %.0f cm: it is timed at %.1f cm/s and driven at %.1f (the seat's shift slows "
+                 "it to %.1f)",
+                 s.s, s.v_drive, s.v, least[k]));
+    }
+  }
+}
+
+void Check::totals() {
+  int stops = 0;
+  double tilt = 0.0, margin = std::numeric_limits<double>::max(), corridor = margin;
+  for (const ScheduleSample &s : plan_.samples) {
+    stops += s.stop ? 1 : 0;
+    tilt = max(tilt, inclination_deg(s.pitch_deg, s.roll_deg));
+    margin = s.approach ? margin : min(margin, s.margin);
+    corridor = s.approach ? corridor : min(corridor, s.b_hi - s.b_lo);
+  }
+  if (plan_.planned_stops != stops || abs(plan_.planned_max_tilt_deg - tilt) > kFigureCm ||
+      abs(plan_.min_margin - margin) > kFigureCm ||
+      abs(plan_.narrowest_corridor_cm - corridor) > kFigureCm) {
+    wrong(
+        text("it says %d stops, %.2f deg, a margin of %.2f cm and a corridor of %.2f, and has %d, "
+             "%.2f, %.2f and %.2f",
+             plan_.planned_stops, plan_.planned_max_tilt_deg, plan_.min_margin,
+             plan_.narrowest_corridor_cm, stops, tilt, margin, corridor));
+  }
+  // (What is watched for a crossing that does not end is watched by this.)
+  const double seconds = crossing_seconds(plan_);
+  if (const double off = abs(plan_.planned_crossing_seconds - seconds);
+      off > kSecondsShare * seconds + kSecondsOff) {
+    wrong(text("it says the crossing takes %.1f s, and it takes %.1f",
+               plan_.planned_crossing_seconds, seconds));
+  }
+}
+
 void Check::level_in(const PlanModel &m) {
   CrossingStart start;
   std::string why;
@@ -404,15 +687,41 @@ void Check::level_in(const PlanModel &m) {
     wrong(why);
     return;
   }
-  const LevelIn &level = start.level_in;
-  if (plan_.level_in_seconds < level.seconds - kSame ||
-      plan_.level_in_seconds > 2.0 * level.seconds + 1.0) {
-    wrong(text("its level-in takes %.2f s, and the legs %.2f", plan_.level_in_seconds,
-               level.seconds));
+  if (const double most = (start.num_samples - 1) * ds_ + kMostRunOnCm;
+      plan_.samples.back().s > most) {
+    wrong(text("it goes on for %.0f cm, and the crossing is over by %.0f", plan_.samples.back().s,
+               most));
   }
-  if (abs(plan_.level_in_latest_s - level.latest_s) > ds_) {
-    wrong(text("its level-in must be done by %.1f cm, not by %.1f", level.latest_s,
-               plan_.level_in_latest_s));
+  // The robot's own: how it stands says when it has to be level, and how it gets there.
+  const LevelIn &level = start.level_in;
+  std::vector<double> v(num_);
+  for (int k = 0; k < num_; ++k) {
+    v[k] = plan_.samples[k].v_drive;
+  }
+  const double begins = level_in_begins(in_, level, v, ds_);
+  if (abs(plan_.level_in_seconds - level.seconds) > kSame ||
+      abs(plan_.level_from_s - level.end_s) > kSame ||
+      abs(plan_.level_in_latest_s - level.latest_s) > kSame ||
+      abs(plan_.level_in_from_s - begins) > ds_) {
+    wrong(
+        text("its level-in is from %.1f to %.1f cm in %.2f s (by %.1f), and the robot's from %.1f "
+             "to %.1f in %.2f (by %.1f)",
+             plan_.level_in_from_s, plan_.level_from_s, plan_.level_in_seconds,
+             plan_.level_in_latest_s, begins, level.end_s, level.seconds, level.latest_s));
+  }
+  if (plan_.level_in_at_rest != level.at_rest || plan_.level_in_at_once != level.at_once ||
+      plan_.hold_speed_through_level_in != level.hold_speed) {
+    auto how = [](bool at_rest, bool at_once, bool hold_speed) {
+      return at_rest      ? "standing still"
+             : hold_speed ? "at its speed"
+             : at_once    ? "at once"
+                          : "on the way";
+    };
+    wrong(text(
+        "the stance it begins in stands %.2f cm inside its wheels: it is levelled in %s, not "
+        "%s",
+        level.stance_margin, how(level.at_rest, level.at_once, level.hold_speed),
+        how(plan_.level_in_at_rest, plan_.level_in_at_once, plan_.hold_speed_through_level_in)));
   }
   // The legs from where they stand to the first pose, in its time.
   const int k0 = clamp(round_to_int(plan_.level_from_s / ds_), 0, num_ - 1);
@@ -426,19 +735,6 @@ void Check::level_in(const PlanModel &m) {
                  name(i), move, takes, plan_.level_in_seconds));
     }
   }
-  // A stance with little to spare: levelled in standing still, at once, or at the speed it has.
-  const bool begins_at_once = plan_.level_in_at_rest || plan_.level_in_at_once ||
-                              plan_.hold_speed_through_level_in || plan_.level_in_from_s <= 0.0;
-  if (level.stance_margin < static_cast<double>(t_.min_stability_margin) - kSame &&
-      !begins_at_once) {
-    wrong(text("the stance it begins in stands %.2f cm inside its wheels, and it drives on in it",
-               level.stance_margin));
-  }
-  if (level.hold_speed && !plan_.hold_speed_through_level_in) {
-    wrong(text("the stance it begins in stands %.2f cm inside its wheels braking, and it does not "
-               "hold its speed",
-               level.stance_margin));
-  }
   for (int k = 0; plan_.hold_speed_through_level_in && k * ds_ <= plan_.level_from_s; ++k) {
     if (abs(plan_.samples[k].v - in_.entry_speed_cm_s) > 0.01) {
       wrong(text("at %.0f cm: it holds its speed through the level-in, and has %.1f cm/s of %.1f",
@@ -450,7 +746,11 @@ void Check::level_in(const PlanModel &m) {
 
 void Check::timing(const PlanModel &m) {
   const int n = m.num_legs();
-  std::vector<double> x[2], b(num_), v(num_);
+  if (plan_.touch_carries && !rear_lift_at_centre_touchdown_on(m.is_climb(), in_.model)) {
+    wrong("it takes a centre wheel to carry as it touches down, and here one does once it has "
+          "taken load (Curb.RearLiftAtCentreTouchdown)");
+  }
+  std::vector<double> x[2], b(num_), v(num_), rests(num_);
   for (int side = 0; side < 2; ++side) {
     x[side].resize(num_);
   }
@@ -459,8 +759,9 @@ void Check::timing(const PlanModel &m) {
     x[0][k] = plan_.samples[k].x[0];
     x[1][k] = plan_.samples[k].x[1];
     v[k] = plan_.samples[k].v_drive;
+    rests[k] = plan_.samples[k].dwell_seconds;
   }
-  const PlanPaths paths{{x[0], x[1]}, b, true, ds_};
+  const PlanPaths paths{{x[0], x[1]}, b, true, ds_, rests};
   // The time the plan has from travel a to travel z (s), its planned stops' included.
   auto seconds = [&](double a, double z) {
     double sum = 0.0;
@@ -475,7 +776,9 @@ void Check::timing(const PlanModel &m) {
     const WheelPlan &w = plan_.wheels[i];
     const WheelMove g = wheel_move(in_, m, i, w.d_up, w.d_down, paths);
     // (Its window by the plan's own paths, a sample or two either side for how they were found.)
-    if (abs(w.s_clear - g.k_up * ds_) > 2.0 * ds_ || abs(w.s_land - g.k_down * ds_) > 2.0 * ds_) {
+    const double early = g.k_up * ds_ - w.s_clear, late = w.s_land - g.k_down * ds_;
+    if (early < -2.0 * ds_ || early > kMostWindowPadCm || late < -2.0 * ds_ ||
+        late > kMostWindowPadCm) {
       wrong(text("the '%s' wheel is in its window from %.1f to %.1f cm, not from %.1f to %.1f",
                  name(i), g.k_up * ds_, g.k_down * ds_, w.s_clear, w.s_land));
       continue;
@@ -486,17 +789,53 @@ void Check::timing(const PlanModel &m) {
       landing = max(landing, v[k]);
     }
     if (!w.held_from_start) {
+      if (const std::uint32_t missing = landings_needed(in_, m, plan_, i) & ~w.must_be_down_mask) {
+        wrong(text("the '%s' wheel's lift does not wait for landings it needs (%x)", name(i),
+                   missing));
+      }
+      if (const std::uint32_t over = w.touch_suffices_mask & ~touch_suffices_for(m, plan_, i)) {
+        wrong(
+            text("the '%s' wheel's lift waits only for a touch where it is to wait for a load (%x)",
+                 name(i), over));
+      }
       if (w.s_lift_start < plan_.level_from_s - ds_) {
         wrong(text("the '%s' wheel lifts at %.1f cm, before the level-in is done at %.1f", name(i),
                    w.s_lift_start, plan_.level_from_s));
       }
-      const double over =
-          rising_clearance(m, i, g, w.d_up, w.s_lift_start,
-                           w.lift_speed > 0.0 ? w.lift_speed : g.speed_up, v, paths);
-      if (const double least = kRisingShare * t_.swing_clearance; over < least - kSame) {
+      const double speed = w.lift_speed > 0.0 ? min(w.lift_speed, g.speed_up) : g.speed_up;
+      const Rising up = rising(m, i, g, w.d_up, w.s_lift_start, speed, v, paths);
+      if (const double least = kRisingShare * t_.swing_clearance;
+          !(up.over_edge >= least - kSame)) {
         wrong(text("the '%s' wheel, lifted at %.1f cm, comes over the edge with %.2f cm to spare "
                    "(%.2f at least)",
-                   name(i), w.s_lift_start, over, least));
+                   name(i), w.s_lift_start, up.over_edge, least));
+      }
+      if (!(up.over_ground >= -kMostPropCm)) {
+        wrong(text("the '%s' wheel, lifted at %.1f cm, holds the chassis %.1f cm up as that comes "
+                   "down (%.0f at most)",
+                   name(i), w.s_lift_start, -up.over_ground, kMostPropCm));
+      }
+      // The time it is planned over, by which the executor begins it too, and by which it is late.
+      const double fastest = *std::max_element(v.begin() + g.k_up, v.begin() + g.k_down + 1);
+      const double lead = lift_lead_seconds(g, fastest, speed, t_, ds_);
+      const double shortest = lift_lead_seconds(g, fastest, g.speed_up, t_, ds_);
+      const double ahead = seconds(w.s_lift_start, w.s_clear);
+      if (w.t_lift < lead - kTimesSlackSeconds || w.t_lift_min < shortest - kTimesSlackSeconds ||
+          abs(w.t_lift - w.t_ease - w.t_lift_min) > kTimesSlackSeconds) {
+        wrong(text("the '%s' wheel's lift is given %.2f s (%.2f at the least, and %.2f eased), and "
+                   "takes %.2f (%.2f at its fastest)",
+                   name(i), w.t_lift, w.t_lift_min, w.t_ease, lead, shortest));
+      }
+      if (w.t_lift >
+          max(lead, brake_lead_seconds(fastest, kDriveLagSeconds, t_)) + kMostEarlySeconds) {
+        wrong(text("the '%s' wheel's lift is begun %.1f s ahead, and takes %.1f", name(i), w.t_lift,
+                   lead));
+      }
+      // (One that would begin before the robot is level begins once it is.)
+      if (w.t_lift > ahead + kTimesSlackSeconds && w.s_lift_start > plan_.level_from_s + ds_) {
+        wrong(text("the '%s' wheel's lift is begun at %.1f cm, %.2f s ahead, and by its own time "
+                   "%.2f",
+                   name(i), w.s_lift_start, ahead, w.t_lift));
       }
     }
     const double needs = landing_seconds(g, landing, m.preload(i), t_, ds_);
@@ -505,16 +844,42 @@ void Check::timing(const PlanModel &m) {
       wrong(text("the '%s' wheel is down %.2f s after its window, and takes %.2f", name(i), has,
                  needs));
     }
+    const double loads = seconds(w.s_down, w.s_loaded);
+    if (w.t_plant < needs - kTimesSlackSeconds || w.t_plant > has + kTimesSlackSeconds ||
+        w.t_load > kMostLoadSeconds || loads > w.t_load + kTimesSlackSeconds) {
+      wrong(text("the '%s' wheel's landing is given %.2f s and its load %.2f, and they are planned "
+                 "over %.2f and %.2f",
+                 name(i), w.t_plant, w.t_load, has, loads));
+    }
   }
 }
 } // namespace
 
 PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan) {
   PlanCheck out;
-  if (const std::string bad = problem(in); !bad.empty() || !in.terrain.valid) {
+  auto none = [&out](const std::string &why) {
     out.num_wrong = 1;
-    out.wrong.push_back(bad.empty() ? "there is no terrain it crosses" : bad);
+    out.wrong.push_back(why);
     return out;
+  };
+  if (const std::string bad = problem(in); !bad.empty()) {
+    return none(bad);
+  }
+  if (!in.terrain.valid) {
+    return none("there is no terrain it crosses");
+  }
+  if (count(in.legs) > kMaxPlanLegs) {
+    return none(text("the robot has %d legs (%d at most)", count(in.legs), kMaxPlanLegs));
+  }
+  const Tuning &t = in.tuning;
+  if (!numbers(t.min_stability_margin, t.min_corridor_cm, t.max_planned_tilt_deg, t.drive_speed,
+               t.min_speed_fraction, t.acceleration, t.deceleration, t.base_height_speed,
+               t.center_shift_speed, t.tilt_rate_deg_per_sec, t.tilt_accel_deg_per_sec2) ||
+      !numbers(t.leg_speed, t.leg_acceleration, t.servo_lag_seconds, t.touchdown_speed,
+               t.braking_deceleration, t.swing_clearance, t.edge_margin, t.drop_clearance,
+               t.leg_range_margin, t.min_live_stability_margin_cm, t.face_margin, t.landing_overlap,
+               t.attitude_fault_deg, t.finish_clearance)) {
+    return none("a limit of the tuning it is held to is no number");
   }
   // As the plan has it: from its origin, the seat at the height it was planned at.
   PlannerInput asked = in;
@@ -530,10 +895,55 @@ PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan) {
   at_plan_origin(asked, plan);
   const PlanModel m(asked);
   Check rest(asked, plan, out);
-  rest.poses(m);
-  rest.rates(m);
   rest.level_in(m);
+  rest.poses(m);
+  rest.end(m);
+  rest.rates(m);
+  rest.seat();
+  rest.totals();
   rest.timing(m);
+  return out;
+}
+
+PlanCheck rehearse_plan(const PlannerInput &in, const CurbSchedule &plan) {
+  PlanCheck out;
+  auto wrong = [&out](std::string what) {
+    ++out.num_wrong;
+    out.wrong.push_back(std::move(what));
+  };
+  ExecDryRunOptions options;
+  options.dt = 1.0 / 60.0;
+  options.replan = false; // (nothing it meets is off what was planned on)
+  options.max_seconds =
+      min(kRehearsedSeconds + 2.0 * plan.planned_crossing_seconds, kMostRehearsedSeconds);
+  const ExecDryRunResult run = exec_dry_run(in, plan, options);
+  if (run.faulted) {
+    wrong(text("driven in the model, it faults: %s", run.fault_why));
+  } else if (!run.done) {
+    wrong(text("driven in the model, it is not done after %.0f s", run.seconds));
+  }
+  // (Until it is level it stands as its stance does, which no plan mends; nor makes worse.)
+  const double stance = min(0.0, run.first_margin_cm - kStanceSlackCm);
+  const double least = max(0.0, min(static_cast<double>(in.tuning.min_stability_margin),
+                                    static_cast<double>(in.tuning.min_live_stability_margin_cm)));
+  if (!(run.min_margin_level_cm >= least)) {
+    wrong(
+        text("driven in the model, the robot stands %.2f cm inside its wheels (%.1f at the least)",
+             run.min_margin_level_cm, least));
+  } else if (!(run.min_margin_cm >= stance)) {
+    wrong(text("driven in the model, the robot stands %.2f cm inside its wheels before it is level "
+               "(%.2f as it begins)",
+               run.min_margin_cm, run.first_margin_cm));
+  }
+  if (run.max_hold_seconds > kHoldTimeoutSeconds) {
+    wrong(text("driven in the model, it is held for %.1f s (%.0f at most)", run.max_hold_seconds,
+               kHoldTimeoutSeconds));
+  }
+  if (run.into_terrain > 0 || run.keep_off_violations > 0) {
+    wrong(text("driven in the model, a wheel %s", run.into_terrain > 0
+                                                      ? "meets the terrain on its way over it"
+                                                      : "stands in its keep-off window"));
+  }
   return out;
 }
 

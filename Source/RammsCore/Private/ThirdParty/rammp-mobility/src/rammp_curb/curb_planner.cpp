@@ -18,9 +18,10 @@ struct List {
   std::mutex mutex;
   const CurbPlanner *first = nullptr;
 };
-// (A function's own, so that it is there before the first planner of any file is made.)
+// (A function's own, so that it is there before the first planner of any file is made; and never
+// destroyed, for one that outlives it.)
 List &list() {
-  static List all;
+  static List &all = *new List;
   return all;
 }
 char lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
@@ -73,7 +74,7 @@ const CurbPlanner *CurbPlanner::find(std::string_view name) {
 }
 
 CurbSchedule CurbPlanner::plan(const PlannerInput &in) const {
-  if (is_whole()) {
+  if (whole_) {
     return make(in);
   }
   const double started = clock_seconds();
@@ -100,9 +101,12 @@ CurbSchedule CurbPlanner::plan(const PlannerInput &in) const {
       ways.push_back({fallback, true});
     }
   }
-  std::string first_why;
   std::vector<std::string> refusals;
+  double first_ms = 0.0; // what the plans at the rider's height took
   for (const SeatWay &way : ways) {
+    if (way.fallback && first_ms <= 0.0) {
+      first_ms = 1000.0 * (clock_seconds() - started);
+    }
     PlannerInput asked = in;
     asked.seat_fallback = PlannerInput::SeatFallback();
     asked.seat_reach_share = 1.0;
@@ -116,12 +120,14 @@ CurbSchedule CurbPlanner::plan(const PlannerInput &in) const {
     }
     out = make(asked);
     if (out.is_valid()) {
-      const PlanCheck found = check_plan(asked, out);
+      PlanCheck found = check_plan(asked, out);
+      found = found.is_ok() ? rehearse_plan(asked, out) : found;
       if (!found.is_ok()) {
         const std::string what = found.wrong.empty() ? std::string("?") : found.wrong.front();
         CurbSchedule refused;
         refused.summary = text("its plan does not pass the check: %s (%d thing%s in all)", what,
                                found.num_wrong, found.num_wrong == 1 ? "" : "s");
+        refused.plan_work = out.plan_work;
         refused.lines = std::move(out.lines);
         for (const std::string &line : found.wrong) {
           refused.lines.push_back("wrong: " + line);
@@ -136,6 +142,7 @@ CurbSchedule CurbPlanner::plan(const PlannerInput &in) const {
       out.seat_fallback = way.fallback;
       if (way.fallback) {
         out.seat_fallback_why = text("no crossing plans with the seat at %.1f cm", seat.height_cm);
+        out.seat_first_plan_ms = first_ms;
       }
       break;
     }
@@ -170,15 +177,16 @@ public:
   PerWheelPlanner()
       : CurbPlanner("per-wheel", "Every wheel crosses on its own: a search over the centre wheels' "
                                  "walks, the speed, and the base's tilt where level does not do.") {
+    whole_ = true;
   }
 
 private:
   CurbSchedule make(const PlannerInput &in) const override { return plan_crossing(in); }
-  bool is_whole() const override { return true; }
 };
 
 const CurbPlanner &per_wheel_planner() {
-  static const PerWheelPlanner planner;
+  // (Never destroyed: a plan may still be made as the program ends.)
+  static const PerWheelPlanner &planner = *new PerWheelPlanner;
   return planner;
 }
 

@@ -464,6 +464,7 @@ namespace RammsCurb
 					Start->SetArrayField(TEXT("legs"), Legs);
 					Row->SetObjectField(TEXT("start"), Start);
 				}
+				Row->SetStringField(TEXT("planner"), FromLib(std::string(Planner->name())));
 				Row->SetStringField(TEXT("class"), FromLib(rammp::curb::plan_class_name(S.plan_class)));
 				Row->SetStringField(TEXT("summary"), FromLib(S.summary));
 				Row->SetNumberField(TEXT("floor"), S.v_floor);

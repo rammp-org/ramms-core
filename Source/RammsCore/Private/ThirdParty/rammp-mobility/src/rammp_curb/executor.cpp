@@ -4879,6 +4879,7 @@ double seat_rest_at(double x, double rate, double accel, double dt) {
  * higher than that holds nothing up.
  */
 static constexpr double kCarryWithinCm = 0.6;
+static constexpr double kFineTickSeconds = 0.034;
 
 ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
                               const ExecDryRunOptions &options) {
@@ -4887,6 +4888,18 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
     out.notes.push_back("no plan to run");
     return out;
   }
+  // Who plans again on the way: as asked for, or whoever made the plan.
+  const CurbPlanner *replanner = options.planner;
+  if (!replanner && options.replan) {
+    replanner = CurbPlanner::find(plan.planner);
+  }
+  replanner = replanner ? replanner : &per_wheel_planner();
+  // (On a tick coarser than kFineTickSeconds the chassis comes down further than that in one, and
+  // its wheels are down all the same.)
+  const double carry_within =
+      options.dt > kFineTickSeconds
+          ? kCarryWithinCm + options.dt * static_cast<double>(in.tuning.base_height_speed)
+          : kCarryWithinCm;
   // The world as it is: the plan's terrain, each surface offset as asked, and a ridge on it. The
   // robot stands and rolls on this one (MT); the executor plans and acts on the plan's.
   PlannerInput in_true = in;
@@ -5060,6 +5073,7 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
     return out;
   }
   bool moved = speed >= 5.0, risen = speed >= floor, rising = !risen;
+  bool first_margin = true;
   double peak = speed, stop_for = 0.0;
   out.min_speed_cm_s = std::numeric_limits<double>::max();
   std::vector<double> stall_from;
@@ -5246,7 +5260,7 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
         in_now.legs[i].measured = meas.legs[i].xz;
         in_now.legs[i].off_ground = e.get_wheels()[i].state == WheelState::HELD;
       }
-      pending_plan = (options.planner ? *options.planner : per_wheel_planner()).plan(in_now);
+      pending_plan = replanner->plan(in_now);
       pending_in = std::move(in_now);
       pending_ask = ask;
       pending_at = time;
@@ -5262,6 +5276,9 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
         watch_refit = pending_ask.refit_cm;
         watch_bias_until = time + 0.5;
       } else {
+        if (!pending_plan.is_valid() && out.replan_refused.empty()) {
+          out.replan_refused = pending_plan.summary;
+        }
         note(text("%.2f s: a re-plan (%s) not adopted: %s", time, pending_ask.why,
                   pending_plan.is_valid() ? refused : pending_plan.summary));
       }
@@ -5359,7 +5376,7 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
         // (A wheel the executor has for down carries where it is down, within what a leg gives as
         // it takes up its load: one taken for down in the air holds nothing up.)
         carry |=
-            (w.z() <= need_at(i, w, attitude) + (e.is_support(i) ? kCarryWithinCm : 1e-3) ? 1u : 0u)
+            (w.z() <= need_at(i, w, attitude) + (e.is_support(i) ? carry_within : 1e-3) ? 1u : 0u)
             << i;
       }
       double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, sr = 0, sxr = 0, syr = 0;
@@ -5501,6 +5518,14 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
       } else if (r.support > 0) // on two it has for down, or one: as far outside them as it is
       {
         out.min_margin_cm = min(out.min_margin_cm, min(0.0, r.dynamic_cm));
+      }
+      const double margin = r.support >= 3  ? r.dynamic_cm
+                            : r.support > 0 ? min(0.0, r.dynamic_cm)
+                                            : -1.0;
+      out.first_margin_cm = first_margin ? margin : out.first_margin_cm;
+      first_margin = false;
+      if (level.levelled) {
+        out.min_margin_level_cm = min(out.min_margin_level_cm, margin);
       }
     }
     moved = moved || speed >= 5.0;
