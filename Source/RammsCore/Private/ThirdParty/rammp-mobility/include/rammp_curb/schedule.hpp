@@ -171,7 +171,7 @@ struct CurbSchedule {
   /** The least planned speed once the robot has risen from rest (cm/s), planned stops left out. */
   double v_floor = 0.0;
   /**
-   * Its centre wheels held on the ground while the rear corners cross (Curb.centre_ground_hold_cm):
+   * Its centre wheels held on the ground while the rear corners cross (Curb.CentreGroundHoldCm):
    * of two plans otherwise alike, the held one is kept where its floor is near the other's.
    */
   bool centres_held = false;

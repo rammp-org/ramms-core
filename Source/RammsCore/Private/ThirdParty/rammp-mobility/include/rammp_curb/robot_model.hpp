@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <span>
 #include <string>
@@ -63,6 +64,10 @@ public:
 
   bool is_valid() const { return count(z_cm_) >= 2; }
 
+  /** Its lists are of one length, of numbers, and its heights rise: false for one read from a file
+   *  that is damaged. */
+  bool is_whole() const;
+
   /** The least and most wheel heights (cm). */
   Vec2d height_range() const;
 
@@ -108,6 +113,16 @@ public:
              double z_step = kFiveBarGridZStepCm);
 
   bool is_valid() const { return num_x_ > 0 && num_z_ > 0; }
+
+  /** It has the cells its size says, on steps that are some: false for one read from a file that is
+   *  damaged. */
+  bool is_whole() const {
+    return num_x_ >= 0 && num_z_ >= 0 &&
+           cells_.size() ==
+               static_cast<std::uint64_t>(num_x_) * static_cast<std::uint64_t>(num_z_) &&
+           is_finite(origin_) && is_finite(x_step_) && is_finite(z_step_) && x_step_ > 0.0 &&
+           z_step_ > 0.0;
+  }
 
   /** The cell nearest (x, z) is reachable; outside the grid, no. */
   bool contains(double x, double z) const;

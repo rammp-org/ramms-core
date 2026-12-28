@@ -10,6 +10,8 @@
  * Work done side by side, by whatever the program has for it: a game engine's task graph, threads,
  * or nothing at all. An algorithm says what may run at the same time; who runs it is the program's
  * to choose, and never changes an answer.
+ *
+ * What is handed over does not throw: there is nobody to catch it, and it ends the program.
  */
 namespace rammp {
 
@@ -24,6 +26,9 @@ public:
     virtual bool is_done() = 0;
     /// @brief Return when it has been done.
     virtual void wait() = 0;
+    /// @brief It is not wanted any more: not begun, where it can still be kept from it; else return
+    ///        when it has been done. It is not asked for again.
+    virtual void drop() { wait(); }
   };
 
   virtual ~Workers() = default;
@@ -72,6 +77,12 @@ public:
   void wait() const {
     if (job_) {
       job_->wait();
+    }
+  }
+  /// @brief What it makes is not wanted any more (Workers::Job::drop).
+  void drop() const {
+    if (job_) {
+      job_->drop();
     }
   }
   /// @brief What it made, once it has.

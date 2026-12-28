@@ -9,8 +9,11 @@
 
 namespace CurbBench
 {
-	/** False, with why, when it cannot be read. */
+	/** False, with why, when it cannot be read, or what it holds cannot be planned from (a damaged file). */
 	bool LoadInput(const std::string& Path, rammp::curb::PlannerInput& Out, std::string& OutWhy);
+
+	/** The library's name of the tuning's field Name, by either name it has; empty where there is none. */
+	std::string TuningField(const std::string& Name);
 
 	/** Set the tuning's field Name, RammsCore's name for it (StepClearance) or the library's (step_clearance), from Value ("16", "true",
 	 *  "1.5,0,30" for a vector). False when there is none. */

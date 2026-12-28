@@ -10,12 +10,17 @@
  * plan lines say how long), too long for a tick, so a re-plan -- the terrain refined on the
  * approach, the robot slowed or nudged -- runs on the program's Workers on a copy of its input; the
  * control loop polls for it and swaps the schedule in when it is done.
+ *
+ * In the background only where the program has given Workers that have one (rammp::Workers::use, as
+ * with rammp::Threads). In a program that has given none, the plan is made on the control loop's
+ * own thread by the first is_ready(), which it holds up for as long as the plan takes.
  */
 namespace rammp::curb {
 
 class PlanTask {
 public:
   PlanTask() = default;
+  /** A plan under way is waited for; one that nobody has begun is dropped. */
   ~PlanTask();
 
   PlanTask(const PlanTask &) = delete;
@@ -31,7 +36,7 @@ public:
   /** Launched and not yet taken (running or done). */
   bool is_pending() const { return pending_; }
 
-  /** Done and not yet taken. */
+  /** Done and not yet taken. (Without Workers of the program's: made here.) */
   bool is_ready() const;
 
   /** The finished schedule (moved out); false while it is still running or nothing is pending. */

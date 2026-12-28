@@ -9,6 +9,9 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 
+#include <limits>
+#include <type_traits>
+
 #if WITH_DEV_AUTOMATION_TESTS
 
 namespace RammsCurbPlanReplayTests
@@ -190,6 +193,48 @@ bool FRammsCurbPlanReplayFile::RunTest(const FString& Parameters)
 	Bytes.SetNum(Bytes.Num() - 20);
 	FFileHelper::SaveArrayToFile(Bytes, *Path);
 	TestFalse(TEXT("cut short: not read"), RammsCurb::LoadPlannerInput(Path, Back, Why));
+
+	// With a list said to be less than nothing long, or longer than the file, it is none either (the first leg's table: its heights'
+	// count stands after the mark, the version, the legs' count, two bytes and eight numbers).
+	RammsCurb::SavePlannerInput(In, Path, Why);
+	for (const int32 Said : { -1, MIN_int32, MAX_int32, 100000 })
+	{
+		FFileHelper::LoadFileToArray(Bytes, *Path);
+		const TArray<uint8> Sound = Bytes;
+		FMemory::Memcpy(Bytes.GetData() + 14 + 8 * sizeof(double), &Said, sizeof(Said));
+		FFileHelper::SaveArrayToFile(Bytes, *Path);
+		TestFalse(FString::Printf(TEXT("a list said to be %d long: not read"), Said), RammsCurb::LoadPlannerInput(Path, Back, Why));
+		FFileHelper::SaveArrayToFile(Sound, *Path);
+	}
+	TestTrue(TEXT("(and as it was: read)"), RammsCurb::LoadPlannerInput(Path, Back, Why));
+
+	// Damaged in the middle -- a grid that says it is wider than it is, a table with one list shorter -- it is refused with why, not
+	// planned from past the ends of its lists.
+	const auto Damaged = [&](const TCHAR* What, const TCHAR* Word, auto&& Damage) {
+		rammp::curb::PlannerInput Bad = MadeUp();
+		Damage(Bad);
+		TestTrue(TEXT("written"), RammsCurb::SavePlannerInput(Bad, Path, Why));
+		TestTrue(FString::Printf(TEXT("%s: refused (%s)"), What, *Why), !RammsCurb::LoadPlannerInput(Path, Back, Why) && Why.Contains(Word));
+	};
+	Damaged(TEXT("a wider grid"), TEXT("grid"), [](rammp::curb::PlannerInput& Bad) {
+		int32 Field = 0;
+		Bad.legs[1].grid.fields([&Field](auto& Value) {
+			if constexpr (std::is_same_v<std::decay_t<decltype(Value)>, int>)
+			{
+				Value += Field == 4 ? 3 : 0;
+			}
+			++Field;
+		});
+	});
+	Damaged(TEXT("a table that lacks a height"), TEXT("table"), [](rammp::curb::PlannerInput& Bad) {
+		bool bFirst = true;
+		Bad.model.legs[0].four_bar.fields([&bFirst](std::vector<double>& Values) {
+			Values.resize(Values.size() - (bFirst ? 1 : 0));
+			bFirst = false;
+		});
+	});
+	Damaged(TEXT("a tuning with a speed that is none"), TEXT("tuning"), [](rammp::curb::PlannerInput& Bad) { Bad.tuning.leg_speed = std::numeric_limits<float>::infinity(); });
+	Damaged(TEXT("a height that is none"), TEXT("number"), [](rammp::curb::PlannerInput& Bad) { Bad.origin_z = std::numeric_limits<double>::infinity(); });
 	IFileManager::Get().Delete(*Path, false, true, true);
 	return true;
 }

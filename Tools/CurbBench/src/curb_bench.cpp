@@ -23,6 +23,7 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -205,11 +206,6 @@ namespace
 		std::map<std::string, std::string> Values;
 	};
 
-	double Rad(double Deg)
-	{
-		return rammp::deg_to_rad(Deg);
-	}
-
 	/** The curb of the case, with the robot standing before it. */
 	void Place(FCase& C, PlannerInput& In)
 	{
@@ -239,8 +235,13 @@ namespace
 			In.entry_speed_cm_s = C.Number("entry");
 			In.on_the_move = In.entry_speed_cm_s > 0.0;
 		}
+		std::set<std::string> Given;
 		for (const auto& [Name, Value] : C.Prefixed("T."))
 		{
+			if (!Given.insert(CurbBench::TuningField(Name)).second)
+			{
+				throw std::runtime_error("T." + Name + " is given twice, under either of its names");
+			}
 			if (Value.find("inf") != std::string::npos || !CurbBench::SetTuning(In.tuning, Name, Value))
 			{
 				throw std::runtime_error("no tuning T." + Name + "=" + Value);
@@ -355,7 +356,7 @@ namespace
 		return Out.Str();
 	}
 
-	/** The library's setting of a console variable's name: Ramms.Curb.X is Curb.X there. */
+	/** The library's setting of a console variable's name: Ramms.Curb.X is Curb.X there, and here either will do. */
 	rammp::AnySetting* FindSetting(const std::string& Name)
 	{
 		constexpr std::string_view Ramms = "ramms.";
@@ -364,7 +365,7 @@ namespace
 		{
 			bRamms = std::tolower(static_cast<unsigned char>(Name[i])) == Ramms[i];
 		}
-		return bRamms ? rammp::AnySetting::find(std::string_view(Name).substr(Ramms.size())) : nullptr;
+		return rammp::AnySetting::find(std::string_view(Name).substr(bRamms ? Ramms.size() : 0));
 	}
 
 	int Usage()
@@ -402,7 +403,7 @@ int main(int argc, char** argv)
 		rammp::AnySetting* Setting = FindSetting(Value.substr(0, At));
 		char*			   End = nullptr;
 		const double	   Number = At == std::string::npos ? 0.0 : std::strtod(Value.c_str() + At + 1, &End);
-		if (!Setting || !End || End == Value.c_str() + At + 1 || *End)
+		if (!Setting || !End || End == Value.c_str() + At + 1 || *End || !std::isfinite(Number))
 		{
 			std::fprintf(stderr, Setting ? "%s is no value for it\n" : "no console variable %s\n", Value.c_str());
 			return 2;

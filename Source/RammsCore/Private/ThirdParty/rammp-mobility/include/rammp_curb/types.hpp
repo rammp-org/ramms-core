@@ -63,11 +63,11 @@ enum class LegKind : std::uint8_t {
  *
  * The roll direction is the heading the wheel drives the contact point along, which is
  * perpendicular to its spin axis in the ground plane. For a spin axis (ax, ay, 0) that is (ay, -ax)
- * -- worth stating because reading the MJCF gives the axis, not the direction.
+ * -- worth stating because a robot's model file gives the axis, not the direction.
  *
- * Positions are chassis-relative and must be authored: in the MJCF each wheel body nests inside a
- * swing arm, so its pos attribute is relative to that parent (centimetres from a linkage, not from
- * the chassis) and cannot be used here.
+ * Positions are chassis-relative and must be authored: in such a file a wheel's body often nests
+ * inside a swing arm, so its pos attribute is relative to that parent (centimetres from a linkage,
+ * not from the chassis) and cannot be used here.
  */
 struct WheelSpec {
 
@@ -247,7 +247,7 @@ struct SeatSpec {
    * drive mode's stance puts it: the stance's own seat targets taken to the rider's (and the seat's
    * motors added to a stance that names none), no further forward than the seat's limit in that
    * mode (there as high as the seat goes, up to the rider's height), and the crossing finished with
-   * the seat at the rider's fore/aft (Curb.FinishInStance). Whoever hands the robot back does it;
+   * the seat at the rider's fore/aft (PlannerInput::finish). Whoever hands the robot back does it;
    * the planner and executor do not read this. Not after a stop: that hands nothing back of the
    * rider's. False, the default: the stance's seat.
    */
@@ -610,8 +610,7 @@ struct Tuning {
    * Which gait crosses: PER_WHEEL, the default, or PER_AXLE (the earlier gait, kept as an option).
    * A per-wheel plan is level where it can be, else tilted by the least within max_planned_tilt_deg
    * at the floor speed or more, else level with a planned stop (allow_planned_stop), else refused;
-   * it never hands a crossing to the other gait. Until the per-wheel gait became the default,
-   * PER_AXLE was; a robot saved with this field at that default crosses per wheel now.
+   * it never hands a crossing to the other gait.
    */
   Gait gait = Gait::PER_WHEEL;
 
@@ -768,7 +767,7 @@ struct Tuning {
    * the robot (cm).
    *
    * Every support leg is held at a commanded height, and with six legs that stiff the chassis'
-   * weight goes wherever a millimetre of geometry puts it. On the holonomic chassis that was onto
+   * weight goes wherever a millimetre of geometry puts it. On one robot that was onto
    * the corner cranks: with every wheel down the treaded centre wheels spun in place, carrying
    * almost nothing, and the robot stalled on the curb top. Pressing the drive wheels lower than the
    * rest makes them the ones that carry it.
@@ -822,7 +821,7 @@ struct Tuning {
    *
    * A robot left with its rear wheels just over the edge is one the next stance change can roll
    * back off it: the drive mode handed back to re-applies its stance, which shifts planted wheels,
-   * and with every wheel then free-rolling the linkage chassis rolled its rear omni wheels back
+   * and with every wheel then free-rolling one robot rolled its rear omni wheels back
    * down the curb it had just climbed.
    */
   float finish_clearance = 20.0f;
@@ -888,7 +887,7 @@ struct Tuning {
    * the ground with the robot standing still, when no pose gives min_stability_margin both with
    * that axle still down and with it lifted.
    *
-   * The linkage chassis met this lifting its rear axle onto a 6 in curb: with the rear wheels still
+   * One robot met this lifting its rear axle onto a 6 in curb: with the rear wheels still
    * on the road the chassis cannot rise far enough for the centre wheels to reach well behind the
    * centre of mass. So the axle lifts with the robot stopped and a small margin, then the chassis
    * rises and the centre wheels move further aft (Shift) before it drives on two axles.
@@ -912,15 +911,13 @@ struct Tuning {
    * pitch and roll together, whichever way it turns -- not each axis (as max_planned_tilt_deg
    * bounds the inclination). An easing between two tilts runs along the straight way between them.
    * The drive-mode selector's hand-back from a crossing to a drive mode's stance turns the base no
-   * faster than this either. Until 2026-10-17 this bounded pitch
-   * and roll each, at 2 deg/s (2.83 deg/s of total turn on a diagonal).
+   * faster than this either.
    */
   float tilt_rate_deg_per_sec = 3.0f;
 
   /**
    * How fast that turn rate may change (deg/s^2, pitch and roll together): the tilt eases in and
-   * out rather than starting and stopping at once. Until 2026-10-17 each axis's (so up to 5.66
-   * deg/s^2 of the turn's on a diagonal).
+   * out rather than starting and stopping at once.
    */
   float tilt_accel_deg_per_sec2 = 4.0f;
 

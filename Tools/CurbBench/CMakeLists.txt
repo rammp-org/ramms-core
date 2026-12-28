@@ -14,6 +14,13 @@ if(MSVC)
 else()
   add_compile_options(-ffp-contract=off) # no fused multiply-adds: the same numbers on every processor
 endif()
+# An index past the end of a std::vector ends the program in every build, as Unreal's arrays do in the editor, rather than plan from
+# whatever is there. (Visual Studio 17.14 has another name for it than those before, and refuses the old one.)
+if(MSVC AND MSVC_VERSION LESS 1944)
+  add_compile_definitions(_CONTAINER_DEBUG_LEVEL=1)
+else()
+  add_compile_definitions(_MSVC_STL_HARDENING=1 _GLIBCXX_ASSERTIONS _LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST)
+endif()
 
 set(CORE ${CMAKE_CURRENT_SOURCE_DIR}/../../Source/RammsCore)
 set(MOBILITY ${CORE}/Private/ThirdParty/rammp-mobility)

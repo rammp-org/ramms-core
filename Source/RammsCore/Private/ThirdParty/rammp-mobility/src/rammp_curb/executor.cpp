@@ -1,5 +1,6 @@
 #include "rammp_curb/executor.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -75,7 +76,8 @@ rammp::Setting<float> setting_attitude_integral_gap_cm(
 
 rammp::Setting<int> setting_load_cap_legs(
     "Curb.LoadCapLegs", 0,
-    "The load caps (Curb.LoadCap): 0 (the default) on the landing legs only (a wheel being set "
+    "The load caps (where they are on: Executor::set_load_caps): 0 (the default) on the landing "
+    "legs only (a wheel being set "
     "down, or loading); 1 on every leg carrying the robot as well. A planted leg's share, from the "
     "robot model's centre of mass with every leg as stiff as the others, can be well under what it "
     "carries (the centre of mass near an axle, the robot braking): capped at it, the leg cannot "
@@ -457,7 +459,7 @@ rammp::Setting<float> setting_centre_log_cm(
 
 rammp::Setting<int> setting_finish_centre_lead(
     "Curb.FinishCentreLead", 0,
-    "1: finishing in the drive stance (Curb.FinishInStance), the centre wheels are led forward of "
+    "1: finishing in the drive stance (PlannerInput::finish), the centre wheels are led forward of "
     "the stance's fore/aft while the seat is still forward -- as far as lets the stance's lifted "
     "wheels (the front corners) go up with the robot standing inside the centre wheels and the "
     "rear corners -- and come back to it as the seat comes back aft. 0 (the default): they walk "
@@ -526,6 +528,62 @@ void Executor::log(const std::string &line) {
   pending_.push_back(text("s %6.1f cm  v %5.1f  %s", s_, v_cmd_, line));
 }
 
+/// Which parts of a measurement are none: not numbers, or numbers that are no robot's.
+namespace {
+struct Lost {
+  bool dt, origin_xy, origin_z, frame_origin, attitude, speed, seat;
+
+  /// None of a leg's parts, nor of a probe's, is in it: those are asked one by one. from: the
+  /// plan's origin, near which the robot is; seat_due: it has a seat, which was measured before.
+  Lost(const ExecMeasure &m, const Vec3d &from, bool seat_due)
+      : dt(!is_finite(m.dt) || m.dt < 0.0)
+      , origin_xy(is_nowhere(Vec3d(m.origin_xy.x(), m.origin_xy.y(), from.z()), from))
+      , origin_z(is_nowhere(Vec3d(from.x(), from.y(), m.origin_z), from))
+      , frame_origin(is_nowhere(m.frame.origin, from))
+      , attitude(!is_finite(m.attitude_deg) || !is_finite(m.forward) || !is_finite(m.frame.x) ||
+                 !is_finite(m.frame.y) || !is_finite(m.frame.z))
+      , speed(m.speed_valid && (!is_finite(m.speed_cm_s) || abs(m.speed_cm_s) > kMostSpeedCmS))
+      , seat(m.seat.valid ? !is_finite(m.seat.pivot) || !is_finite(m.seat.pitch_rad) : seat_due) {}
+
+  static bool is_nowhere(const Vec3d &at, const Vec3d &from) {
+    return !is_finite(at) || !(distance(at, from) < 2.0 * kMostTravelCm);
+  }
+};
+bool is_leg_lost(const ExecLeg &l, const Vec3d &from) {
+  return Lost::is_nowhere(l.wheel_world, from) || !(length(l.xz) < kMostRobotCm) ||
+         !is_finite(l.xz) || !is_finite(l.lag_z) || !is_finite(l.lag_x);
+}
+bool are_hips_lost(const ExecLeg &l) {
+  return !is_finite(l.hip_turn_per_cm_x) || !is_finite(l.hip_turn_per_cm_z) ||
+         !is_finite(l.hip_max_rate) || !is_finite(l.hip_max_accel);
+}
+bool is_load_lost(const ExecLeg &l) {
+  return (l.load && !is_finite(l.load_n)) || !is_finite(l.cap_bound_share) ||
+         !is_finite(l.tau_mean_nm);
+}
+bool is_probe_lost(const TerrainProbe &p) {
+  return !is_finite(p.xy) || (p.hit && !is_finite(p.z)) || !is_finite(p.ahead_cm) ||
+         !is_finite(p.above_z) || !is_finite(p.below_z);
+}
+/// What of a measurement is none, in words, for one taken near from; nothing, a null pointer.
+const char *what_is_lost(const ExecMeasure &m, const Vec3d &from, bool seat_due) {
+  const Lost lost(m, from, seat_due);
+  const auto leg_lost = [&from](const ExecLeg &l) { return is_leg_lost(l, from); };
+  const auto any = [&m](const auto &is) { return std::any_of(m.legs.begin(), m.legs.end(), is); };
+  return lost.dt                                                ? "how long the tick was"
+         : lost.origin_xy || lost.origin_z || lost.frame_origin ? "where the chassis is"
+         : lost.attitude                                        ? "the chassis' attitude"
+         : lost.speed                                           ? "the speed"
+         : any(leg_lost)                                        ? "where a leg is"
+         : any(are_hips_lost)                                   ? "how a leg's hips turn"
+         : any(is_load_lost)                                    ? "what a leg carries"
+         : lost.seat                                            ? "where the seat is"
+         : std::any_of(m.probes.begin(), m.probes.end(), is_probe_lost)
+             ? "what a probe of the terrain met"
+             : nullptr;
+}
+} // namespace
+
 bool Executor::begin(const PlannerInput &in_input, const CurbSchedule &in_plan,
                      const ExecMeasure &measure, std::string &out_why) {
   running_ = false;
@@ -537,6 +595,12 @@ bool Executor::begin(const PlannerInput &in_input, const CurbSchedule &in_plan,
     return false;
   }
   if (!planned_attitude_within_limit(in_plan, in_input.tuning, out_why)) {
+    return false;
+  }
+  if (const char *what =
+          what_is_lost(measure, Vec3d(in_plan.origin.x(), in_plan.origin.y(), in_input.origin_z),
+                       in_input.model.seat.shifts())) {
+    out_why = text("not measured: %s", what);
     return false;
   }
   m_.reset();
@@ -577,8 +641,12 @@ bool Executor::begin(const PlannerInput &in_input, const CurbSchedule &in_plan,
   phase_ = ExecPhase::APPROACH;
   status_ = "Approach";
   elapsed_ = 0.0;
+  unmeasured_seconds_ = 0.0;
+  unmeasured_said_ = false;
   tick_dt_ = 0.0;
   tick_cadence_ = rammp::motion::CommandInterval();
+  tick_cadence_.delay_intervals = measure.follow_delay_intervals;
+  tick_cadence_.jitter_margin = measure.follow_jitter_margin;
   // The follower's delay as the controller has it (In.command_delay_seconds, slewed as the follower
   // slews its own), to slew on from: a first tick that came with a hitch does not leave the lag
   // model long.
@@ -672,6 +740,7 @@ bool Executor::begin(const PlannerInput &in_input, const CurbSchedule &in_plan,
   // the whole stop at twice Deceleration.
   diag_.braking = std::numeric_limits<double>::max();
   prepare();
+  seen_ = measure;
   running_ = true;
   log(text("per-wheel crossing begins: %s; the level-in from %.1f cm to %.1f (by %.1f at the "
            "latest), done at %.1f cm",
@@ -1216,7 +1285,7 @@ Executor::PlanAt Executor::between(double s_at) const {
   PlanAt out;
   const int last = count(plan_.samples) - 1;
   const double u = clamp(s_at / plan_.sample_cm, 0.0, static_cast<double>(last));
-  const int k = min(last - 1, floor_to_int(u));
+  const int k = clamp(floor_to_int(u), 0, last - 1);
   const ScheduleSample &p0 = plan_.samples[k];
   const ScheduleSample &p1 = plan_.samples[k + 1];
   const double a = p0.stop ? 1.0 : u - k;
@@ -1378,6 +1447,9 @@ double Executor::eased_lift_speed(int leg, double target_z) const {
 }
 
 double Executor::seconds_to(double s_at) const {
+  if (s_at - s_ > kMostTravelCm) { // (a wheel measured nowhere near the curb: not step by step)
+    return (s_at - s_) / max(0.5, max(v_hat_, v_cmd_));
+  }
   const double ds = plan_.sample_cm;
   double seconds = 0.0;
   for (double at = s_; at < s_at - 1e-6; at += ds) {
@@ -2387,14 +2459,114 @@ double Executor::braking_cap(const ExecMeasure &measure, int &out_leg) const {
   return cap;
 }
 
-void Executor::tick(const ExecMeasure &measure, LevelState &level, ExecCommand &out) {
+const ExecMeasure &Executor::stand_in(const ExecMeasure &measure) {
+  const Vec3d from(plan_.origin.x(), plan_.origin.y(), in_.origin_z);
+  const Lost lost(measure, from, is_seat_due());
+  ExecMeasure now = measure;
+  if (lost.dt) {
+    now.dt = tick_dt_ > 0.0 ? tick_dt_ : 1.0 / 60.0;
+  }
+  if (lost.speed) { // (it follows its command with the drive's lag)
+    const double share = min(1.0, max(0.0, now.dt) / static_cast<double>(kDriveLagSeconds));
+    now.speed_cm_s = seen_.speed_cm_s + (v_cmd_ - seen_.speed_cm_s) * share;
+  }
+  if (lost.attitude) {
+    now.attitude_deg = seen_.attitude_deg;
+    now.forward = seen_.forward;
+    now.frame.x = seen_.frame.x;
+    now.frame.y = seen_.frame.y;
+    now.frame.z = seen_.frame.z;
+  }
+  const Vec2d moved =
+      now.forward * ((now.speed_valid ? now.speed_cm_s : v_cmd_) * max(0.0, now.dt));
+  if (lost.origin_xy) {
+    now.origin_xy = seen_.origin_xy + moved;
+  }
+  if (lost.origin_z) {
+    now.origin_z = seen_.origin_z;
+  }
+  if (lost.frame_origin || lost.origin_xy) {
+    now.frame.origin = seen_.frame.origin + Vec3d(moved.x(), moved.y(), 0.0);
+  }
+  const double share_of_lag =
+      1.0 - exp(-max(0.0, now.dt) / max(1e-3, static_cast<double>(in_.tuning.servo_lag_seconds)));
+  for (int i = 0; i < count(now.legs) && has(seen_.legs, i); ++i) {
+    ExecLeg &l = now.legs[i];
+    const ExecLeg &was = seen_.legs[i];
+    if (is_leg_lost(l, from)) {
+      // It goes where it was sent, its servos' lag behind.
+      const Vec2d to(wheels_[i].cmd_x, wheels_[i].cmd_z);
+      l.xz = was.xz + (to - was.xz) * share_of_lag;
+      l.lag_z = was.lag_z + (to.y() - was.lag_z) * share_of_lag;
+      l.lag_x = was.lag_x + (to.x() - was.lag_x) * share_of_lag;
+      const Vec2d sent = l.xz - was.xz;
+      l.wheel_world = was.wheel_world + Vec3d(moved.x(), moved.y(), 0.0) + now.frame.x * sent.x() +
+                      now.frame.z * sent.y();
+    }
+    if (are_hips_lost(l)) {
+      l.hip_turn_per_cm_x = was.hip_turn_per_cm_x;
+      l.hip_turn_per_cm_z = was.hip_turn_per_cm_z;
+      l.hip_max_rate = was.hip_max_rate;
+      l.hip_max_accel = was.hip_max_accel;
+    }
+    if (is_load_lost(l)) {
+      l.load = false;
+      l.load_n = l.cap_bound_share = 0.0;
+      l.tau_mean_nm = Vec2d{};
+    }
+  }
+  if (lost.seat) {
+    now.seat = seen_.seat;
+    now.seat.pivot = Vec2d(seat_cmd_ ? seat_cmd_x_ : seen_.seat.pivot.x(), seen_.seat.pivot.y());
+  }
+  std::erase_if(now.probes, is_probe_lost);
+  seen_ = std::move(now);
+  return seen_;
+}
+
+void Executor::watch_measuring(const char *lost, double dt) {
+  if (!lost) {
+    // (Forgotten slowly: a sensor that loses every few readings is not one to cross by either.)
+    unmeasured_seconds_ = max(0.0, unmeasured_seconds_ - kUnmeasuredRecovery * max(0.0, dt));
+    unmeasured_said_ = unmeasured_said_ && unmeasured_seconds_ > 0.0;
+    return;
+  }
+  if (!unmeasured_said_) {
+    unmeasured_said_ = true;
+    log(text("not measured: %s: gone on from what was, and from what was commanded since", lost));
+  }
+  // (However long the tick: three such are not ridden out, two are.)
+  unmeasured_seconds_ += clamp(dt, 1e-6, kUnmeasuredSeconds / 2.5);
+  if (unmeasured_seconds_ < kUnmeasuredSeconds || fault_) {
+    return;
+  }
+  const std::string why = text("not measured, too often or for too long: %s", lost);
+  fault(why, /*safety=*/true);
+  if (!fault_) { // (halted already, for something else: that ends in this fault)
+    fault_ = safety_fault_ = true;
+    fault_why_ = why;
+    log(text("fault: %s", why));
+  }
+}
+
+void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand &out) {
   const int n = count(wheels_);
   out.leg_z.resize(n);
   out.leg_x.resize(n);
   // Last tick's load caps stay in force through any early return.
   hold_load_caps(out);
-  if (!seat_cmd_ && running_ && count(measure.legs) == n &&
-      (measure.seat.valid || !in_.model.seat.has)) {
+  // What is measured, and in place of what is not, what it will be about (while it lasts: a fault
+  // comes of it soon, below, and the robot is halted by that).
+  const bool ticks = running_ && count(measured.legs) == n;
+  const char *const lost =
+      ticks ? what_is_lost(measured, Vec3d(plan_.origin.x(), plan_.origin.y(), in_.origin_z),
+                           is_seat_due())
+            : nullptr;
+  if (ticks && !lost) {
+    seen_ = measured;
+  }
+  const ExecMeasure &measure = lost ? stand_in(measured) : measured;
+  if (!seat_cmd_ && ticks && (measure.seat.valid || !in_.model.seat.has)) {
     // The seat from where it stands, stepped toward the plan's from here
     // -- taken from the first measure of the run (a tick before the run
     // is on, or without the seat measured, would start it from the
@@ -2402,10 +2574,11 @@ void Executor::tick(const ExecMeasure &measure, LevelState &level, ExecCommand &
     seat_cmd_x_ = measure.seat.valid ? measure.seat.pivot.x() : in_.model.seat.zero_pivot.x();
     seat_cmd_ = true;
   }
-  out.seat_x = seat_cmd_
-                   ? seat_cmd_x_
-                   : (measure.seat.valid ? measure.seat.pivot.x() : in_.model.seat.zero_pivot.x());
-  if (!running_ || count(measure.legs) != n) {
+  out.seat_x = seat_cmd_ ? seat_cmd_x_
+                         : (measure.seat.valid && is_finite(measure.seat.pivot)
+                                ? measure.seat.pivot.x()
+                                : in_.model.seat.zero_pivot.x());
+  if (!ticks) {
     for (int i = 0; i < n; ++i) {
       out.leg_z[i] = wheels_[i].cmd_z;
       out.leg_x[i] = wheels_[i].cmd_x;
@@ -2413,6 +2586,7 @@ void Executor::tick(const ExecMeasure &measure, LevelState &level, ExecCommand &
     out.drive_speed = 0.0;
     return;
   }
+  watch_measuring(lost, measure.dt);
   const Tuning &t = in_.tuning;
   const Terrain &terrain = m_->get_terrain();
   const double dt = max(0.0, measure.dt);
@@ -2422,6 +2596,8 @@ void Executor::tick(const ExecMeasure &measure, LevelState &level, ExecCommand &
   const double bh = max(0.1, static_cast<double>(t.base_height_speed));
   const double cos = max(0.1, m_->normal_share());
   elapsed_ += dt;
+  tick_cadence_.delay_intervals = measure.follow_delay_intervals;
+  tick_cadence_.jitter_margin = measure.follow_jitter_margin;
   if (dt > 1e-6) {
     // (A frame's hitch counted as no more than kMaxInterpolationGapSeconds.)
     const double d = min(dt, rammp::motion::kMaxInterpolationGapSeconds);
@@ -3130,7 +3306,7 @@ void Executor::tick(const ExecMeasure &measure, LevelState &level, ExecCommand &
       // not -- the leg lifting the robot instead (PressWatch).
       const bool pressing = w.press.tick(l.wheel_world.z(), l.xz.y(), dt);
       const bool press = near_side && pressing;
-      // Or its leg carrying the robot (Curb.load_touch_n, its motors'
+      // Or its leg carrying the robot (Curb.LoadTouchN, its motors'
       // efforts), for longer than a jolt of it lasts (kLoadTouchSeconds).
       const double load_touch_n = static_cast<double>(setting_load_touch_n.get());
       const bool load_touch = w.load_touch.tick(load_touch_n > 0.0 && begun && near_side &&
@@ -4977,7 +5153,13 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
     if (e.is_halted() && e.is_stopped()) {
       cmd.drive_speed = 0.0;
     } else {
-      e.tick(meas, level, cmd);
+      if (options.mismeasure) {
+        ExecMeasure off = meas;
+        options.mismeasure(off, e, time);
+        e.tick(off, level, cmd);
+      } else {
+        e.tick(meas, level, cmd);
+      }
       // How hard the centre walks' commands changed their rates, and how far
       // they stood off the plan's own walk (crossing; not the walk home).
       if (e.get_phase() == ExecPhase::CROSS && count(cmd.leg_x) == n) {

@@ -12,6 +12,7 @@
 #include "Templates/PimplPtr.h"
 
 #include "RammsRobotStop.h"
+#include <vector>
 #include "RammsCurbNegotiationController.generated.h"
 
 class URammsRobotBaseComponent;
@@ -1106,7 +1107,7 @@ private:
 
 	/** Every wheel as the terrain detection sees it, from the last
 	 *  measurement. */
-	void GatherTerrainWheels(TArray<rammp::curb::TerrainWheel>& Out) const;
+	void GatherTerrainWheels(std::vector<rammp::curb::TerrainWheel>& Out) const;
 
 	/** How deep the far side must be for this robot (rammp::curb::FarDepthNeed). */
 	void GatherFarDepthNeed(rammp::curb::FarDepthNeed& Out) const;

@@ -70,7 +70,7 @@
  *    first that does); where neither verifies at the plan's speeds, the
  *    stretches it failed about made larger; every try by the inclination its
  *    plan comes to, least first, every candidate's least and at most
- *    Curb.max_tilt_plans larger ones (search_tilts)
+ *    Curb.MaxTiltPlans larger ones (search_tilts)
  *    -- held over the stretch that needs it and eased in, between stretches
  *    and out on S-curves along the straight way between two tilts, the
  *    base's turn (pitch and roll together) within tilt_rate_deg_per_sec and
@@ -107,7 +107,7 @@ constexpr double kLoadSeconds = 0.1;
 constexpr double kLegSettleSeconds = 0.05;
 /**
  * A planted centre wheel walks aft at most this much per cm of travel: its ground speed stays at
- * least 0.3 of the chassis'. The planner uses max_aft_walk_per_cm_now() (Curb.kMaxAftWalkPerCm,
+ * least 0.3 of the chassis'. The planner uses max_aft_walk_per_cm_now() (Curb.MaxAftWalkPerCm,
  * this by default; 1 with the centre hand-off: it may stand still on the ground).
  */
 constexpr double kMaxAftWalkPerCm = 0.7;
@@ -115,9 +115,9 @@ double max_aft_walk_per_cm_now(bool climb, const RobotModel &model);
 /**
  * The centre hand-off on for a crossing up (climb) or down a curb by a robot whose seat shifts
  * (Curb.ClimbCentreHandOff, Curb.DescentCentreHandOff, both on by default); and the centre wheels'
- * walk speed (cm/s) it takes at the least (Curb.climb_centre_walk_speed_cm_s), and how far ahead in
+ * walk speed (cm/s) it takes at the least (Curb.ClimbCentreWalkSpeedCmS), and how far ahead in
  * time (s) it sends a planned seat moving forward once a wheel stands across
- * (Curb.climb_seat_lead_seconds).
+ * (Curb.ClimbSeatLeadSeconds).
  */
 bool centre_hand_off_on(bool climb, const RobotModel &model);
 /**
@@ -166,7 +166,7 @@ constexpr double kMinTouchdownLagSeconds = 0.02;
 
 /**
  * The band (cm) over the ground a wheel being set down comes through at touchdown_speed itself
- * (Curb.touchdown_band_cm; 1 by default): the leg's measured height is a frame old by the time its
+ * (Curb.TouchdownBandCm; 1 by default): the leg's measured height is a frame old by the time its
  * command goes out and the command runs a servo lag ahead of the wheel, so a command still closing
  * on the ground at speed when the wheel meets it presses it in by that much at once -- one leg then
  * carries the robot until the touchdown is seen.
@@ -258,8 +258,7 @@ struct FiveBarGridCache {
   std::vector<const void *> keys;
   std::vector<FiveBarGrid> grids;
   /**
-   * The hip range they were built with (Curb.DevHipMinRad, Curb.DevHipMaxRad;
-   * min >= max: the motors' own).
+   * The hip range they were built with (min >= max: the motors' own).
    */
   Vec2d hip_range = Vec2d(1.0, 0.0);
   /** How long building them took (ms). */
@@ -334,7 +333,7 @@ struct PlannerInput {
    * kStopSpeedCmS is taken as moving too.
    */
   bool on_the_move = false;
-  /** The drive stance the crossing finishes in (Curb.FinishInStance). */
+  /** The drive stance the crossing finishes in; not valid: none. */
   FinishStance finish;
   Tuning tuning;
   /**
@@ -370,6 +369,19 @@ struct PlannerInput {
   bool try_knots = true;
   bool try_search = true;
 };
+
+/** The furthest (cm) from its chassis a robot's wheel is taken to be, and the longest crossing that
+ *  is planned: more is a number that is wrong. */
+constexpr double kMostRobotCm = 1000.0;
+constexpr double kMostTravelCm = 5000.0;
+
+/**
+ * What makes an input none that a plan can be made from -- lists that do not go together, a number
+ * that is none, a wheel that is none: one put together wrong, or read from a file that is damaged.
+ * Empty: nothing.
+ * (plan_crossing asks it first, and refuses what it finds.)
+ */
+std::string problem(const PlannerInput &in);
 
 /**
  * Seconds to move distance_cm at up to speed_cm_s with accel_cm_s2 at either
@@ -902,7 +914,7 @@ void carry_touching_centres(const PlanModel &m, InstantQuery &q, std::uint32_t c
  *
  * With In.seat_fallback set, the crossing is planned with the seat held at Model.seat's height
  * first and, where no crossing plans there, at the fallback's height and reach: that plan is put
- * out with seat_fallback and why (with Curb.plan_forks over 1 the fallback is planned beside the
+ * out with seat_fallback and why (with Curb.PlanForks over 1 the fallback is planned beside the
  * first from the start and given up once the first is made). A plan made at the first height is
  * kept: the planner makes none whose margin is under Tuning.min_stability_margin or whose base
  * inclines past max_planned_tilt_deg. Where neither plans, the fallback's refusal is put out, the

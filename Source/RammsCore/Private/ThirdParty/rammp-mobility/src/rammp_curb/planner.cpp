@@ -146,13 +146,13 @@ rammp::Setting<float> setting_choreography_front(
     "Curb.ChoreographyFrontCm", 12.0f,
     "Where the centre wheels stand (cm ahead of the chassis origin) while a front corner is off "
     "the ground: the support's front edge under the mass. Bounded by how far forward the centre "
-    "legs reach with the chassis still inside its corner legs' corridor; tune per robot with "
-    "ramms.Curb.PlanReplay.");
+    "legs reach with the chassis still inside its corner legs' corridor; tune per robot, on "
+    "inputs recorded from it.");
 rammp::Setting<float> setting_choreography_rear(
     "Curb.ChoreographyRearCm", -4.0f,
     "Where the centre wheels stand (cm ahead of the chassis origin, so negative is aft) while a "
     "rear corner is off the ground. Bounded by how far aft the centres can land with the rear legs "
-    "still leaving the chassis a corridor; tune per robot with ramms.Curb.PlanReplay.");
+    "still leaving the chassis a corridor; tune per robot, on inputs recorded from it.");
 rammp::Setting<float> setting_choreography_lift(
     "Curb.ChoreographyLiftCm", 6.0f,
     "Where a centre wheel comes to lift (cm ahead of the chassis origin): best where its 5-bar "
@@ -185,7 +185,7 @@ rammp::Setting<float> setting_choreography_down_lift(
     "Curb.ChoreographyDownLiftCm", -8.0f,
     "Down a curb (Curb.ChoreographyDown), where a centre wheel comes to lift: cm ahead of where it "
     "stood at the start, so negative is aft. Bounded by its 5-bar's reach and by the margin the "
-    "robot keeps on it while its front sets down; tune per robot with ramms.Curb.PlanReplay.");
+    "robot keeps on it while its front sets down; tune per robot, on inputs recorded from it.");
 rammp::Setting<int> setting_choreography_up(
     "Curb.ChoreographyUp", 1,
     "1 (the default): up a curb the choreography also tries the descent's walk -- each centre "
@@ -200,7 +200,7 @@ rammp::Setting<float> setting_choreography_up_lift(
     "Curb.ChoreographyUpLiftCm", -6.0f,
     "Up a curb (Curb.ChoreographyUp), where a centre wheel comes to lift: cm ahead of where it "
     "stood at the start, so negative is aft. Bounded by its 5-bar's reach and by the margin the "
-    "robot keeps on it while its front sets down; tune per robot with ramms.Curb.PlanReplay.");
+    "robot keeps on it while its front sets down; tune per robot, on inputs recorded from it.");
 
 bool choreography_on() { return setting_choreography.get() != 0; }
 bool choreography_down_on() { return setting_choreography_down.get() != 0; }
@@ -2425,7 +2425,7 @@ private:
                           bool per_side = false, bool drop_walk = false,
                           bool from_start = false) const;
   /**
-   * With the hand-off and Curb.centre_ground_hold_cm: the centre wheel on side, its path just
+   * With the hand-off and Curb.CentreGroundHoldCm: the centre wheel on side, its path just
    * planned in p (from at_floor's timing, within bands, up and down, toward wish, smoothed over
    * smooth, held still hold either side of its landing), walked again standing still over the
    * ground from where Curb.CentreGroundHoldFrom has its stand begin (ground_hold_start_k: by
@@ -2688,7 +2688,7 @@ private:
   double early_level_from() const;
   /**
    * Standing still, a level-in on the way that would leave the robot under
-   * Curb.level_in_at_rest_share of the floor speed is made standing still instead
+   * Curb.LevelInAtRestShare of the floor speed is made standing still instead
    * (level_in_at_rest), where the stance stands still.
    */
   void level_in_at_rest_if_slow();
@@ -2823,7 +2823,7 @@ private:
    * one's work), or, on the move, this one's work is over its budget against it. Either way the
    * plan this grid would make is not the one kept, so stopping changes nothing but the time. Or the
    * plan is no longer wanted (give_up), or this grid's work is over the planning budget
-   * (Curb.plan_work_budget) with no fallback plan in hand. Sticky, but for a budget stop a found
+   * (Curb.PlanWorkBudget) with no fallback plan in hand. Sticky, but for a budget stop a found
    * plan takes back (keep_in_hand).
    */
   bool stopped() const;
@@ -2882,7 +2882,7 @@ private:
   const Planner *parent_ = nullptr;
   std::int64_t work_at_fork_ = 0;
   /**
-   * A copy of this planner to make a candidate plan on beside others (Curb.plan_forks): everything
+   * A copy of this planner to make a candidate plan on beside others (Curb.PlanForks): everything
    * but the memos, which it reads here and keeps its own of, and the plan lines, its own. A fork
    * does not fork.
    */
@@ -3012,6 +3012,11 @@ bool Planner::setup(std::string &out_why) {
   // Past the last window: the longest landing tail at the cruise speed,
   // the centre wheels' walk home, and room.
   const double tail = cruise_ * 1.5 + 40.0 + t_.finish_clearance;
+  if (!(s_last + tail < kMostTravelCm)) {
+    out_why = text("the crossing would be %.0f m long, more than the %.0f m one is planned for",
+                   0.01 * (s_last + tail), 0.01 * kMostTravelCm);
+    return false;
+  }
   num_s_ = max(2, ceil_to_int((s_last + tail) / ds_) + 1);
 
   // The level-in: from the drive stance to every leg on the near surface
@@ -5040,7 +5045,7 @@ void Planner::ground_hold_path(Plan &p, const Plan &at_floor, int side,
   }
   const int ka = ground_hold_start_k(timed, side, smooth, hold);
   const int kb = min(index(last_rear), num_s_ - 1);
-  // (Why a hold was not planned, with Curb.plan_debug 3.)
+  // (Why a hold was not planned, with Curb.PlanDebug 3.)
   auto why = [&](const std::string &reason) {
     if (plan_debug_offers()) {
       tried_.push_back(text("dbghold side %d: no hold from %.0f to %.0f cm: %s", side, s_at(ka),
@@ -5951,7 +5956,7 @@ bool Planner::height_path(Plan &p) const {
     std::vector<double> path;
     int stuck = kNone;
     path_found = rate_path(bands, up, down, kNoValue, wish, path, stuck);
-    // Nothing given back at once (Curb.height_steady_seconds): the wishes above follow each
+    // Nothing given back at once (Curb.HeightSteadySeconds): the wishes above follow each
     // sample's own corridor, which widens for the moment a pair of wheels is in the air and narrows
     // again as they come down, and the path rose into it and fell back -- a few cm up and down
     // under the rider within a fraction of a second. Up a curb a rise is kept (it has the lifting
@@ -6952,7 +6957,7 @@ bool Planner::try_tilt(std::span<const Plan *const> bases, Plan &out, std::strin
     }
     pl.tried_.push_back(text("tilt for %s: %s", b->name, line));
   };
-  // (Curb.plan_forks: forks_now() of them at once, each on a fork,
+  // (Curb.PlanForks: forks_now() of them at once, each on a fork,
   // joined in the candidates' order.)
   const int forks = forks_now();
   for (int b0 = 0; b0 < count(bases) && !cached; b0 += forks) {
@@ -7024,7 +7029,7 @@ bool Planner::try_tilt(std::span<const Plan *const> bases, Plan &out, std::strin
                : (pick == TiltPick::SQUARE ? "its direction, per axis" : "its direction");
   };
   // One tilted plan, by the planner Pl (this one, or a fork); and those made ahead on forks
-  // (Curb.plan_forks), each taken as the search comes to it -- its work and lines then -- or, never
+  // (Curb.PlanForks), each taken as the search comes to it -- its work and lines then -- or, never
   // come to, only its memos.
   auto plan_on = [&](const Planner &pl, const TiltTry &Try, Plan &out_plan,
                      std::string &out_plan_why, std::vector<int> &out_failing) {
@@ -8013,7 +8018,7 @@ CurbSchedule Planner::run() {
     out_kept = walked[smooth_kept ? 1 : 0];
     return true;
   };
-  // The search plans without the ground hold (Curb.centre_ground_hold_cm):
+  // The search plans without the ground hold (Curb.CentreGroundHoldCm):
   // the plan it keeps is planned again with it at the end (hold_kept).
   auto plan_knots = [&](const Knot &failed_at, const std::string &label, Plan &out_kept,
                         bool per_side = false, bool drop_walk = false,
@@ -8034,7 +8039,7 @@ CurbSchedule Planner::run() {
     }
     return ok;
   };
-  // With the hand-off and Curb.centre_ground_hold_cm (up or down a curb): the level plan kept, if
+  // With the hand-off and Curb.CentreGroundHoldCm (up or down a curb): the level plan kept, if
   // its centre wheels walk knots, and the choreography, if it planned level, planned again with the
   // centre wheels standing still on the ground while the rear corners are up; the faster of those
   // kept where its floor is at least Curb.CentreGroundHoldFloorShare of the plan's -- the walk
@@ -8139,7 +8144,7 @@ CurbSchedule Planner::run() {
     // (The share a held plan's floor keeps of the plan's, below.)
     const double share_now =
         clamp(static_cast<double>(setting_centre_ground_hold_floor_share.get()), 0.0, 1.0);
-    // Each by the planner Pl (this one, or a fork: Curb.plan_forks, all
+    // Each by the planner Pl (this one, or a fork: Curb.PlanForks, all
     // at once, joined in their order), its level held plans to out_ok.
     auto hold_one = [&](const Planner &pl, const HoldTry &ht, std::vector<Plan> &out_ok) {
       const Plan *f = ht.f;
@@ -8439,7 +8444,7 @@ CurbSchedule Planner::run() {
   const Knot chor_up{x0, x0 + choreography_cm(setting_choreography_up_lift), x0, x0};
   const bool try_chor = walk && in_.try_knots && choreography_on();
   const bool try_chor_up = try_chor && m_.is_climb() && choreography_up_on() && !hand_off();
-  // (Curb.plan_forks: the no-walk plan and the choreographies planned at once, on forks, each taken
+  // (Curb.PlanForks: the no-walk plan and the choreographies planned at once, on forks, each taken
   // below where one at a time plans it -- its work and lines then.)
   struct FirstAhead {
     bool run = false;
@@ -8583,7 +8588,7 @@ CurbSchedule Planner::run() {
     // The walks walked in the air are tried even once a plan is good enough, for
     // planted_walk_floor_share to choose; of the rest, no more then.
     std::vector<int> level;
-    // (Curb.plan_forks: every knot set planned at once, on forks, and each taken here as one at a
+    // (Curb.PlanForks: every knot set planned at once, on forks, and each taken here as one at a
     // time would plan it -- its work and lines then; one this loop passes by leaves only its
     // memos.)
     struct KnotAhead {
@@ -9168,7 +9173,7 @@ static CurbSchedule plan_crossing_at_seat_height(const PlannerInput &in,
   }
   PlannerInput Short = in;
   Short.model.seat.x_range[1] = seat.x_range.x() + share * (seat.x_range.y() - seat.x_range.x());
-  // (Curb.plan_forks over 1: the whole reach planned beside the share from the start -- the share's
+  // (Curb.PlanForks over 1: the whole reach planned beside the share from the start -- the share's
   // plan, where it is one, kept as before and the other given up; where it is none, the other is
   // already under way.)
   std::atomic<bool> drop_whole{false};
@@ -9204,6 +9209,62 @@ static CurbSchedule plan_crossing_at_seat_height(const PlannerInput &in,
   return out;
 }
 
+std::string problem(const PlannerInput &in) {
+  const auto numbers = [](auto... values) { return (is_finite(values) && ...); };
+  const RobotModel &model = in.model;
+  if (count(in.legs) != count(model.legs)) {
+    return text("%d legs, and %d in the robot's model", count(in.legs), count(model.legs));
+  }
+  for (int i = 0; i < count(in.legs); ++i) {
+    const ModelLeg &m = model.legs[i];
+    const PlannerLeg &p = in.legs[i];
+    if (m.kind > LegKind::FIVE_BAR || m.axle > Axle::REAR) {
+      return text("leg %s is of no kind, or on no axle, there is", p.name);
+    }
+    if (!m.four_bar.is_whole()) {
+      return text("leg %s's table has lists of different lengths, or heights that do not rise",
+                  p.name);
+    }
+    if (!p.grid.is_whole()) {
+      return text("leg %s's grid does not have the cells its size says", p.name);
+    }
+    if (!numbers(m.y, m.radius_cm, m.contact_width_cm, m.moving_mass_kg, m.zero_pose,
+                 m.roll_direction, p.tyre_width_cm, p.preload_cm, p.measured,
+                 p.max_crank_rate_rad_s)) {
+      return text("leg %s has a number that is none", p.name);
+    }
+    const double reach = max(max(abs(m.y), length(m.zero_pose)), length(p.measured));
+    if (!(m.radius_cm > 0.0) || p.tyre_width_cm < 0.0 || m.contact_width_cm < 0.0 ||
+        max(max(m.radius_cm, reach), max(p.tyre_width_cm, m.contact_width_cm)) > kMostRobotCm) {
+      return text("leg %s has a wheel that is none, or one %.0f cm away", p.name, reach);
+    }
+  }
+  const ModelSeat &seat = model.seat;
+  if (!numbers(model.center_of_mass, model.mass_kg, model.belly_half_extent,
+               model.belly_underside_cm) ||
+      !numbers(seat.zero_pivot, seat.mechanism_mass_kg, seat.payload_mass_kg, seat.payload_offset,
+               seat.height_cm, seat.x_range, seat.max_pitch_rad, seat.shift_speed_cm_s,
+               seat.aft_speed_up_cm_s, seat.fore_slow_down_cm_s, seat.shift_accel_cm_s2)) {
+    return "the robot's model has a number that is none";
+  }
+  const Terrain &t = in.terrain;
+  if (!numbers(t.near_side.origin, t.near_side.gradient, t.far_side.origin, t.far_side.gradient,
+               t.edge_point, t.edge_direction, t.edge_normal, t.approach_angle_deg,
+               t.step_height_cm, t.step_height_range_cm, t.far_depth_cm)) {
+    return "the terrain has a number that is none";
+  }
+  if (const double off = distance(in.origin, xy(t.edge_point)); t.valid && off > kMostTravelCm) {
+    return text("the curb is %.0f m away", 0.01 * off);
+  }
+  if (!numbers(in.origin, in.origin_z, in.heading, in.attitude_deg, in.entry_speed_cm_s,
+               in.command_delay_seconds, in.margin_acceleration, in.margin_deceleration,
+               in.seat_reach_share, in.seat_fallback.height_cm, in.seat_fallback.x_range,
+               in.finish.centre_x, in.finish.seat_x)) {
+    return "where the robot stands, or how it moves, has a number that is none";
+  }
+  return {};
+}
+
 CurbSchedule plan_crossing(const PlannerInput &in) {
   const ModelSeat &seat = in.model.seat;
   const PlannerInput::SeatFallback &fallback = in.seat_fallback;
@@ -9212,12 +9273,17 @@ CurbSchedule plan_crossing(const PlannerInput &in) {
     s.seat_x_range = at.x_range;
     return std::move(s);
   };
+  if (const std::string wrong = problem(in); !wrong.empty()) {
+    CurbSchedule none;
+    none.summary = text("not an input to plan from: %s", wrong);
+    return said(none, seat);
+  }
   if (!fallback.set || !seat.has) {
     CurbSchedule out = plan_crossing_at_seat_height(in, nullptr);
     return said(out, seat);
   }
   // The seat at Model.seat's height (the rider's) first, the fallback's (the crossing's own) after
-  // it where no crossing plans at the first (Curb.plan_forks over 1: planned beside it from the
+  // it where no crossing plans at the first (Curb.PlanForks over 1: planned beside it from the
   // start, and given up once the first is made). A plan made is one the crossing may be held to:
   // the planner refuses every plan whose margin from the level-in on is under min_stability_margin,
   // or whose base inclines past max_planned_tilt_deg (Verify), so a refusal is all the fallback is

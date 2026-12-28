@@ -995,7 +995,9 @@ bool URammsCurbNegotiationController::ResolveSeat(FString& OutReason)
 	const rammp::curb::SeatPose Zero = rammp::curb::seat_forward(RammsCurb::GeometryToLib(Seat), rammp::Vec2d{});
 	if (!Zero.valid)
 	{
-		OutReason = TEXT("the seat's 5-bar does not close with both motors at 0, its zero pose");
+		const std::string Problem = rammp::linkage::problem(RammsCurb::GeometryToLib(Seat.Linkage));
+		OutReason = Problem.empty() ? FString(TEXT("the seat's 5-bar does not close with both motors at 0, its zero pose"))
+									: TEXT("the seat's 5-bar is not one: ") + RammsCurb::FromLib(Problem);
 		return false;
 	}
 	SeatState.ZeroPivot = RammsCurb::FromLib(Zero.pivot);
@@ -1515,6 +1517,12 @@ bool URammsCurbNegotiationController::Measure(FString& OutReason)
 	const double	Roll = PivotAttitude.RollRad;
 	const FVector	Forward = PivotAttitude.Forward;
 	const FVector	Side = PivotAttitude.Side;
+	// (One pose that is no number would be in everything below, and stay in what is smoothed: the wheels' commands, the seat's.)
+	if (!rammp::is_finite(RammsCurb::ToLib(AllW)) || !rammp::is_finite(RammsCurb::ToLib(Forward)) || !rammp::is_finite(Pitch) || !rammp::is_finite(Roll))
+	{
+		OutReason = TEXT("the robot's wheels and pivots are nowhere (their poses are no numbers)");
+		return false;
+	}
 	MeasuredPitchDeg = static_cast<float>(FMath::RadiansToDegrees(Pitch));
 	MeasuredRollDeg = static_cast<float>(FMath::RadiansToDegrees(Roll));
 	// The whole chassis frame, for where its centre of mass is: the pivots'
@@ -1614,15 +1622,34 @@ bool URammsCurbNegotiationController::Measure(FString& OutReason)
 			OutReason = FString::Printf(TEXT("the '%s' wheel cannot be located"), *Leg.Name.ToString());
 			return false;
 		}
-		State.bHasWorld = true;
 		const FVector W = Wheel.GetLocation();
+		const FQuat	  Turn = Wheel.GetRotation();
+		const float	  Angle = Base->GetMotorValue(Leg.Wheel.MotorId), Rate = Base->GetMotorVelocity(Leg.Wheel.MotorId);
+		if (!rammp::is_finite(RammsCurb::ToLib(W)) || !rammp::is_finite(Turn.X + Turn.Y + Turn.Z + Turn.W) || !rammp::is_finite(Angle) || !rammp::is_finite(Rate))
+		{
+			OutReason = FString::Printf(TEXT("the '%s' wheel is nowhere (its pose, or its motor's reading, is no number)"), *Leg.Name.ToString());
+			return false;
+		}
+		State.bHasWorld = true;
 		State.WheelWorld = W;
-		State.WheelRotation = Wheel.GetRotation();
-		State.WheelAngle = Base->GetMotorValue(Leg.Wheel.MotorId);
-		State.WheelRate = Base->GetMotorVelocity(Leg.Wheel.MotorId);
+		State.WheelRotation = Turn;
+		State.WheelAngle = Angle;
+		State.WheelRate = Rate;
 		State.Progress = static_cast<float>(FVector::DotProduct(Horizontal(W - EdgePoint), Heading));
 		// The wheel's bottom over the surface it follows: UpdateWheelSurfaces,
 		// which needs the step's goals.
+	}
+	// The seat, where the crossing has it: one that reads as nothing would be taken for a robot's that has none.
+	if (SeatState.bResolved)
+	{
+		for (const FName& Motor : { Seat.Linkage.ProximalMotorA, Seat.Linkage.ProximalMotorB, Seat.TiltMotor })
+		{
+			if (!Motor.IsNone() && !rammp::is_finite(Base->GetMotorValue(Motor)))
+			{
+				OutReason = FString::Printf(TEXT("the seat's motor '%s' cannot be read (what it reads is no number)"), *Motor.ToString());
+				return false;
+			}
+		}
 	}
 	return true;
 }
@@ -2247,9 +2274,9 @@ bool URammsCurbNegotiationController::BuildPlan(const FRammsCurbProfile& Profile
 	// traced under each wheel must be that surface, within MinStepHeight.
 	if (bTerrain)
 	{
-		TArray<rammp::curb::TerrainWheel> Wheels;
+		std::vector<rammp::curb::TerrainWheel> Wheels;
 		GatherTerrainWheels(Wheels);
-		if (!rammp::curb::check_wheels_on_near(RammsCurb::ToLib(Profile.Terrain), RammsCurb::ToLib(Wheels), rammp::Vec2d(Heading.X, Heading.Y), RammsCurb::LibOut(OutReason)))
+		if (!rammp::curb::check_wheels_on_near(RammsCurb::ToLib(Profile.Terrain), Wheels, rammp::Vec2d(Heading.X, Heading.Y), RammsCurb::LibOut(OutReason)))
 		{
 			return false;
 		}
@@ -2685,9 +2712,9 @@ bool URammsCurbNegotiationController::PreparePerWheel(const FRammsCurbProfile& P
 							 : RammsCurb::FromLib(rammp::curb::level_terrain(GroundZ, StepHeight, rammp::Vec2d(EdgePoint.X, EdgePoint.Y), rammp::Vec2d(Heading.X, Heading.Y)));
 	if (bTerrain)
 	{
-		TArray<rammp::curb::TerrainWheel> Wheels;
+		std::vector<rammp::curb::TerrainWheel> Wheels;
 		GatherTerrainWheels(Wheels);
-		if (!rammp::curb::check_wheels_on_near(RammsCurb::ToLib(Profile.Terrain), RammsCurb::ToLib(Wheels), rammp::Vec2d(Heading.X, Heading.Y), RammsCurb::LibOut(OutReason)))
+		if (!rammp::curb::check_wheels_on_near(RammsCurb::ToLib(Profile.Terrain), Wheels, rammp::Vec2d(Heading.X, Heading.Y), RammsCurb::LibOut(OutReason)))
 		{
 			return false;
 		}
@@ -4420,9 +4447,9 @@ bool URammsCurbNegotiationController::BeginNegotiationOnTerrain(FRammsCurbTerrai
 	FVector2D Centre, Forward;
 	if (ResolveLegs(Unused) && Measure(Unused) && LocateChassis(Centre, Forward))
 	{
-		TArray<rammp::curb::TerrainWheel> Wheels;
+		std::vector<rammp::curb::TerrainWheel> Wheels;
 		GatherTerrainWheels(Wheels);
-		rammp::curb::fill_legacy_profile(RammsCurb::ToLib(Terrain), RammsCurb::ToLib(Wheels), RammsCurb::ToLib(Centre), RammsCurb::ToLib(Forward), RammsCurb::LibOut(Profile));
+		rammp::curb::fill_legacy_profile(RammsCurb::ToLib(Terrain), Wheels, RammsCurb::ToLib(Centre), RammsCurb::ToLib(Forward), RammsCurb::LibOut(Profile));
 	}
 	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': beginning on a terrain given rather than detected (development: fault injection)"),
 		*GetNameSafe(GetOwner()));
@@ -5752,7 +5779,7 @@ void URammsCurbNegotiationController::PredictLegRates(float DeltaTime)
 				RammsCurb::ToLib(FVector2D(FMath::UnwindRadians(To.X - From.X), FMath::UnwindRadians(To.Y - From.Y)) / DeltaTime), bLinks);
 			// ...and the leg's own motion over the tick, by its hips' profiles
 			// run on the commands just sent (ramms.Curb.KinematicWheelFeed 2).
-			FVector2D  LegRate, LinkRate;
+			FVector2D  LegRate = FVector2D::ZeroVector, LinkRate = FVector2D::ZeroVector;
 			const bool bMotion = ProfileBase && FiveBarProfiledMotion(*ProfileBase, State.FiveBar, Drive->feeds[i], DeltaTime, RammsCurb::ToLib(CommandCadence), LegRate, LinkRate);
 			Drive->feeds[i].predict_motion(RammsCurb::ToLib(LegRate), RammsCurb::ToLib(LinkRate), bMotion);
 		}
@@ -7076,6 +7103,7 @@ void URammsCurbNegotiationController::GatherExecMeasure(float DeltaTime, rammp::
 	Out.legs.resize(Legs.Num());
 	MeasuredSeat(Out.seat);
 	Out.seat_to_height = SeatHeightWalking();
+	RammsMotion::FollowSettings(Out.follow_delay_intervals, Out.follow_jitter_margin);
 	Out.probes.clear();
 	const FVector2D Forward = RammsCurb::FromLib(Out.forward);
 	for (int32 i = 0; i < Legs.Num() && i < LegState.Num(); ++i)
@@ -8809,9 +8837,9 @@ bool URammsCurbNegotiationController::DetectTerrainAhead(FRammsCurbTerrain& OutT
 	return bFound;
 }
 
-void URammsCurbNegotiationController::GatherTerrainWheels(TArray<rammp::curb::TerrainWheel>& Out) const
+void URammsCurbNegotiationController::GatherTerrainWheels(std::vector<rammp::curb::TerrainWheel>& Out) const
 {
-	Out.Reset();
+	Out.clear();
 	for (int32 i = 0; i < Legs.Num() && i < LegState.Num(); ++i)
 	{
 		if (!LegState[i].bHasWorld)
@@ -8819,7 +8847,7 @@ void URammsCurbNegotiationController::GatherTerrainWheels(TArray<rammp::curb::Te
 			continue;
 		}
 		const FRammsCurbLeg&	  Leg = Legs[i];
-		rammp::curb::TerrainWheel& W = Out.AddDefaulted_GetRef();
+		rammp::curb::TerrainWheel& W = Out.emplace_back();
 		W.name = RammsCurb::ToLib(Leg.Name);
 		W.centre = RammsCurb::ToLib(LegState[i].WheelWorld);
 		W.radius_cm = Leg.WheelRadiusCm;
@@ -9157,10 +9185,10 @@ bool URammsCurbNegotiationController::Replan(FString& OutReason)
 		OutReason = TEXT("the chassis cannot be located");
 		return false;
 	}
-	TArray<rammp::curb::TerrainWheel> Wheels;
+	std::vector<rammp::curb::TerrainWheel> Wheels;
 	GatherTerrainWheels(Wheels);
 	FRammsCurbProfile Profile = ActiveProfile;
-	rammp::curb::fill_legacy_profile(RammsCurb::ToLib(ActiveTerrain), RammsCurb::ToLib(Wheels), RammsCurb::ToLib(Centre), rammp::Vec2d(Heading.X, Heading.Y), RammsCurb::LibOut(Profile));
+	rammp::curb::fill_legacy_profile(RammsCurb::ToLib(ActiveTerrain), Wheels, RammsCurb::ToLib(Centre), rammp::Vec2d(Heading.X, Heading.Y), RammsCurb::LibOut(Profile));
 	if (FMath::Abs(Profile.StepHeightCm) < Tuning.MinStepHeight || FMath::Abs(Profile.StepHeightCm) > Tuning.MaxStepHeight)
 	{
 		OutReason = FString::Printf(TEXT("the step is now %.1f cm"), Profile.StepHeightCm);

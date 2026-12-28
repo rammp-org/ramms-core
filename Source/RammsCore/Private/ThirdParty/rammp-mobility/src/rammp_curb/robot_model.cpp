@@ -56,6 +56,19 @@ bool FourBarTable::build(const linkage::FourBarSpec &spec, int samples) {
   return true;
 }
 
+bool FourBarTable::is_whole() const {
+  if (count(x_cm_) != count(z_cm_) || count(crank_) != count(z_cm_)) {
+    return false;
+  }
+  for (int s = 0; s < count(z_cm_); ++s) {
+    if (!is_finite(z_cm_[s]) || !is_finite(x_cm_[s]) || !is_finite(crank_[s]) ||
+        (s > 0 && z_cm_[s] - z_cm_[s - 1] < -1e-6)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 Vec2d FourBarTable::height_range() const {
   return is_valid() ? Vec2d(z_cm_[0], z_cm_.back()) : Vec2d(1.0, 0.0);
 }

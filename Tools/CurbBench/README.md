@@ -25,11 +25,11 @@ ctest --test-dir build/curb -C Release           # the bench's own tests, and th
 ```bash
 echo "id=1 step=15.24 approach=10" | build/curb/curb_bench
 curb_bench -j 24 < cases.txt > results.jsonl
-curb_bench --cvars                                # every console variable the curb code has, and what it is
-curb_bench --cvar Ramms.Curb.RiseEarly=0 < cases.txt
+curb_bench --cvars                                # every console variable that counts here, and what it is
+curb_bench --cvar Ramms.Curb.RiseEarly=0 < cases.txt    # Curb.RiseEarly, the library's own name for it, does too
 ```
 
-A case is a line of `key=value`, a value with spaces in quotes. A key it does not know, one given twice and a number that is none are errors: the case's result says which, and the program ends with 3.
+A case is a line of `key=value`, a value with spaces in quotes. A key it does not know, one given twice (a field of the tuning under both its names too) and a number that is none are errors: the case's result says which, and the program ends with 3.
 
 | Key | What |
 |---|---|
@@ -52,7 +52,7 @@ The result has the plan's class and figures, `dry` (the plan followed open loop:
 
 ## A robot's input
 
-In RAMMS, `Ramms.Curb.PlanDumpPath <file>.planin` writes the next plan's input there. Ask for a crossing, and it is written. The file holds the robot's geometry and masses, so one of a private robot is private too.
+In RAMMS, `Ramms.Curb.PlanDumpPath <file>.planin` writes the next plan's input there. Ask for a crossing, and it is written. The file holds the robot's geometry and masses, so one of a private robot is private too. One that is damaged is refused with what is wrong with it.
 
 ## The same plans as in Unreal
 
@@ -67,4 +67,4 @@ Two things in the library are there for that, and for the same plans on every co
 
 `shim/` has nothing to do with the planner any more. RammsCore's components (the bases, the drive modes, the seat, the level assist, the curb controller) are written against Unreal, and ramms-sim's `mujoco/robot_host` builds them on it: numbers, vectors, arrays, strings, console variables, tasks, objects with their properties, actors, a world with its ticks, timers and traces, and data tables. A new engine function in one of them may need a line there.
 
-What Unreal would stop the editor on (a `check`, an index out of an array, an option or a map without the value) is an exception there in every build. `shim_tests` holds it against what Unreal does: the order of equals, turns and transforms, timers, and what it stops on.
+What Unreal would stop the editor on (a `check`, an index out of an array, an option or a map without the value) is an exception there in every build. (In the library an index past the end of a `std::vector` ends the program, here and in the bench. Its flags, `std::vector<bool>`, and its own small lists are not checked in a release build.) `shim_tests` holds it against what Unreal does: the order of equals, turns and transforms, timers, and what it stops on.

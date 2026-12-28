@@ -22,7 +22,9 @@ inline std::uint64_t hash64(const void *bytes, std::size_t size, std::uint64_t s
     h = mix(h ^ word) + 0x9E3779B97F4A7C15ull;
   }
   std::uint64_t word = 0;
-  std::memcpy(&word, at, size);
+  if (size > 0) { // (none: at may be a null pointer)
+    std::memcpy(&word, at, size);
+  }
   return mix(h ^ word ^ (static_cast<std::uint64_t>(size) << 56));
 }
 

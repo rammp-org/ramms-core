@@ -419,6 +419,9 @@ bool WheelFeed::follow_motors(double now, double dt, const Vec2d &commands, cons
         follower.seed_cadence(*cadence);
       }
     } else {
+      if (cadence) {
+        follower.set_delay(cadence->delay_intervals, cadence->jitter_margin);
+      }
       run(follower, motor_replica_time_, now, rammp::component(max_rate, m),
           rammp::component(max_accel, m));
     }

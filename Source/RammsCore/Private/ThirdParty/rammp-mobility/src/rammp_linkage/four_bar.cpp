@@ -91,7 +91,7 @@ float solve_crank_for_height(const FourBarSpec &spec, float z, bool &reachable,
   bool hi_valid = false;
   double z_lo = compute_wheel_center(spec, static_cast<float>(lo), lo_valid).y();
   double z_hi = compute_wheel_center(spec, static_cast<float>(hi), hi_valid).y();
-  if (!lo_valid || !hi_valid) {
+  if (!lo_valid || !hi_valid || !is_finite(z)) {
     return static_cast<float>(lo);
   }
 

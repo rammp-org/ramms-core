@@ -13,12 +13,15 @@ struct Threads::Piece : public Workers::Job {
   explicit Piece(std::function<void()> what)
       : work(std::move(what)) {}
 
-  /// Do it, if nobody has begun it.
-  bool take() {
+  /// Do it, if nobody has begun it. (noexcept: what throws ends the program here, rather than
+  /// leave whoever waits for it waiting, or others at work on what is gone.)
+  bool take(bool wanted = true) noexcept {
     if (begun.exchange(true)) {
       return false;
     }
-    work();
+    if (wanted) {
+      work();
+    }
     work = nullptr;
     {
       std::lock_guard lock(mutex);
@@ -35,6 +38,11 @@ struct Threads::Piece : public Workers::Job {
     if (!take()) {
       std::unique_lock lock(mutex);
       finished.wait(lock, [this] { return done; });
+    }
+  }
+  void drop() override {
+    if (!take(/*wanted=*/false)) {
+      wait();
     }
   }
 
@@ -106,7 +114,7 @@ void Threads::for_each(int count, const std::function<void(int)> &body) {
   }
   // Each helper, and the caller, takes the next index there is until there are none.
   std::atomic<int> next{0};
-  const auto share = [&next, &body, count] {
+  const auto share = [&next, &body, count]() noexcept {
     for (int index = next.fetch_add(1); index < count; index = next.fetch_add(1)) {
       body(index);
     }

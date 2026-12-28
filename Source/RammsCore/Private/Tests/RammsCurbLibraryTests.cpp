@@ -111,7 +111,7 @@ namespace RammsCurbLibraryTests
 		void  Set(ERammsCurbGait& V) { V = V == ERammsCurbGait::PerWheel ? ERammsCurbGait::PerAxle : ERammsCurbGait::PerWheel; }
 		void  Set(ERammsCurbAxle& V) { V = ERammsCurbAxle::Rear; }
 		void  Set(ERammsCurbLegKind& V) { V = V == ERammsCurbLegKind::FourBar ? ERammsCurbLegKind::FiveBar : ERammsCurbLegKind::FourBar; }
-		void  Set(ERammsCurbWheelDrive& V) { V = ERammsCurbWheelDrive::Fallback; }
+		void  Set(ERammsCurbWheelDrive& V) { V = ERammsCurbWheelDrive::Assist; }
 		void  Set(FRammsCurbTuning& V)
 		{
 	#define RAMMS_CURB_SET(Here, There) Set(V.Here);
@@ -381,8 +381,7 @@ namespace RammsCurbLibraryTests
 		return bAll;
 	}
 
-	/** One struct: no field of it that is not in the list, or named as one the library has no use for; every field carried over; and its
-	 *  defaults the library's, but where a robot's own are to be given. */
+	/** One struct: no field of it that is not in the list, or named as one the library has no use for; every field carried over. */
 	template <typename THere>
 	void Compare(FAutomationTestBase& Test, const TSet<FString>& Listed, const TSet<FString>& Left)
 	{
@@ -427,6 +426,14 @@ bool FRammsCurbLibraryFields::RunTest(const FString& Parameters)
 	Compare<FRamms5BarLinkageSpec>(*this, { RAMMS_CURB_FIVE_BAR(RAMMS_CURB_NAME) }, {});
 	Compare<FRammsOmniWheelSpec>(*this, { RAMMS_CURB_WHEEL(RAMMS_CURB_NAME) }, { FString(TEXT("MotorId")), FString(TEXT("bInvert")) });
 	#undef RAMMS_CURB_NAME
+
+	// What one is that nobody has set: the same here and there. (Legs and seats are a robot's own to give.)
+	Same(FRammsCurbPlane(), rammp::curb::Plane(), this);
+	Same(FRammsCurbTerrain(), rammp::curb::Terrain(), this);
+	Same(FRammsCurbStick(), rammp::curb::StickSpec(), this);
+	Same(FRammsCurbProfile(), rammp::curb::ProfileSpec(), this);
+	Same(FRammsCurbTuning(), rammp::curb::Tuning(), this);
+	Same(FRammsCurbRunStats(), rammp::curb::RunStats(), this);
 
 	// And back, those that come back.
 	{
@@ -480,7 +487,9 @@ bool FRammsCurbLibrarySettings::RunTest(const FString& Parameters)
 		}
 		++Found;
 		TestEqual(Name + TEXT(": as the setting is"), Variable->GetFloat(), static_cast<float>(Setting->number()));
-		TestFalse(Name + TEXT(" says what it is"), FString(Variable->GetHelp()).IsEmpty());
+		const FString Help = Variable->GetHelp();
+		TestFalse(Name + TEXT(" says what it is"), Help.IsEmpty());
+		TestFalse(Name + TEXT(" names the others as they are here: ") + Help, Help.Replace(TEXT("Ramms.Curb."), TEXT(""), ESearchCase::CaseSensitive).Contains(TEXT("Curb."), ESearchCase::CaseSensitive));
 		TestEqual(Name + TEXT(": a whole number where the setting is one"), Variable->IsVariableInt(), Setting->is_whole());
 		// Set, with the standing whoever set it last has, and put back.
 		const EConsoleVariableFlags By = static_cast<EConsoleVariableFlags>(Variable->GetFlags() & ECVF_SetByMask);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cassert>
 #include <cstddef>
 #include <initializer_list>
 #include <memory>
@@ -21,7 +22,7 @@ public:
   SmallVector(std::initializer_list<T> values) { append({values.begin(), values.size()}); }
   explicit SmallVector(std::span<const T> values) { append(values); }
   SmallVector(const SmallVector &other) { append(other); }
-  SmallVector(SmallVector &&other) { take(other); }
+  SmallVector(SmallVector &&other) noexcept { take(other); }
   SmallVector &operator=(const SmallVector &other) {
     if (this != &other) {
       clear();
@@ -29,7 +30,7 @@ public:
     }
     return *this;
   }
-  SmallVector &operator=(SmallVector &&other) {
+  SmallVector &operator=(SmallVector &&other) noexcept {
     if (this != &other) {
       clear();
       take(other);
@@ -46,16 +47,22 @@ public:
   bool empty() const { return size_ == 0; }
   T *data() { return data_; }
   const T *data() const { return data_; }
-  T &operator[](std::size_t index) { return data_[index]; }
-  const T &operator[](std::size_t index) const { return data_[index]; }
+  T &operator[](std::size_t index) {
+    assert(index < size_);
+    return data_[index];
+  }
+  const T &operator[](std::size_t index) const {
+    assert(index < size_);
+    return data_[index];
+  }
   T *begin() { return data_; }
   T *end() { return data_ + size_; }
   const T *begin() const { return data_; }
   const T *end() const { return data_ + size_; }
-  T &front() { return data_[0]; }
-  const T &front() const { return data_[0]; }
-  T &back() { return data_[size_ - 1]; }
-  const T &back() const { return data_[size_ - 1]; }
+  T &front() { return (*this)[0]; }
+  const T &front() const { return (*this)[0]; }
+  T &back() { return (*this)[size_ - 1]; }
+  const T &back() const { return (*this)[size_ - 1]; }
 
   void clear() {
     std::destroy_n(data_, size_);
@@ -86,7 +93,10 @@ public:
   }
   void push_back(const T &value) { emplace_back(value); }
   void push_back(T &&value) { emplace_back(std::move(value)); }
-  void pop_back() { std::destroy_at(data_ + --size_); }
+  void pop_back() {
+    assert(size_ > 0);
+    std::destroy_at(data_ + --size_);
+  }
   /// @brief Without the one at index: those after it move up.
   void erase(std::size_t index) {
     std::move(data_ + index + 1, data_ + size_, data_ + index);
@@ -137,7 +147,7 @@ private:
       size_ = std::exchange(other.size_, 0);
       return;
     }
-    reserve(other.size_);
+    // (There is room: in place, other has no more than N.)
     std::uninitialized_move_n(other.data_, other.size_, data_);
     size_ = other.size_;
     other.clear();

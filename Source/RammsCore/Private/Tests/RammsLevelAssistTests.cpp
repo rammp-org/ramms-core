@@ -6069,6 +6069,17 @@ bool FRammsCurbSeatHeightLowered::RunTest(const FString& Parameters)
 	rammp::curb::ExecMeasure M;
 	Access::GatherExecMeasure(*R.Curb, M);
 	TestTrue(TEXT("before the crossing takes the seat: the executor told the seat is still to be brought to the plan's height"), M.seat_to_height);
+	// ...and how far behind their commands the motors' profiles run, as that is set at the time.
+	if (IConsoleVariable* const Behind = IConsoleManager::Get().FindConsoleVariable(TEXT("Ramms.Motor.FollowDelayIntervals")); TestNotNull(TEXT("Ramms.Motor.FollowDelayIntervals"), Behind))
+	{
+		const float					Set = Behind->GetFloat();
+		const EConsoleVariableFlags By = static_cast<EConsoleVariableFlags>(Behind->GetFlags() & ECVF_SetByMask);
+		Behind->Set(Set + 0.5f, By);
+		Access::GatherExecMeasure(*R.Curb, M);
+		TestTrue(TEXT("the executor told how far behind the motors run"), FMath::IsNearlyEqual(M.follow_delay_intervals, static_cast<double>(Set) + 0.5, 1e-6));
+		Behind->Set(Set, By);
+		Access::GatherExecMeasure(*R.Curb, M);
+	}
 	// The crossing takes the seat: walked from the rider's height to the crossing's at the shift speed, the executor
 	// told it waits all the while.
 	const float	  Dt = 1.0f / 30.0f;

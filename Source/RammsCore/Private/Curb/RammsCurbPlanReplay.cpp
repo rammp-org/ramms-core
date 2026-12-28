@@ -17,12 +17,12 @@
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
 #include "Serialization/ObjectAndNameAsStringProxyArchive.h"
+#include "UObject/UnrealType.h"
 
 #if !UE_BUILD_SHIPPING
 	#include "Dom/JsonObject.h"
 	#include "Serialization/JsonSerializer.h"
 	#include "Serialization/JsonWriter.h"
-	#include "UObject/UnrealType.h"
 #endif
 
 namespace RammsCurb
@@ -66,27 +66,64 @@ namespace RammsCurb
 		{
 			Ar << V;
 		}
+		/** How many follow, of so many bits each. More than there is left of a file that is being read: it is damaged, and there are none. */
+		int32 Count(FArchive& Ar, std::size_t Now, int64 Bits)
+		{
+			int32 Num = static_cast<int32>(Now);
+			Ar << Num;
+			if (Ar.IsLoading() && (Ar.IsError() || Num < 0 || Bits * Num > 8 * (Ar.TotalSize() - Ar.Tell())))
+			{
+				Ar.SetError();
+				return 0;
+			}
+			return Num;
+		}
+		/** (As a TArray and a TBitArray are written.) */
 		template <typename T>
 		requires std::is_arithmetic_v<T>
 		void Field(FArchive& Ar, std::vector<T>& Values)
 		{
-			TArray<T> Array = FromLib(Values);
-			Ar << Array;
-			Values.assign(Array.GetData(), Array.GetData() + Array.Num());
+			Values.resize(Count(Ar, Values.size(), 8 * sizeof(T)));
+			if (!Values.empty())
+			{
+				Ar.Serialize(Values.data(), Values.size() * sizeof(T));
+			}
 		}
 		void Field(FArchive& Ar, std::vector<bool>& Values)
 		{
-			TBitArray<> Bits;
-			for (const bool bValue : Values)
+			Values.resize(Count(Ar, Values.size(), 1));
+			std::vector<uint32> Words((Values.size() + 31) / 32);
+			for (std::size_t i = 0; i < Values.size(); ++i)
 			{
-				Bits.Add(bValue);
+				Words[i / 32] |= static_cast<uint32>(Values[i]) << (i % 32);
 			}
-			Ar << Bits;
-			Values.resize(Bits.Num());
-			for (int32 i = 0; i < Bits.Num(); ++i)
+			if (!Words.empty())
 			{
-				Values[i] = Bits[i];
+				Ar.Serialize(Words.data(), Words.size() * sizeof(uint32));
 			}
+			for (std::size_t i = 0; i < Values.size(); ++i)
+			{
+				Values[i] = ((Words[i / 32] >> (i % 32)) & 1) != 0;
+			}
+		}
+		/** A name, unless it is said to be longer than what is left. */
+		void Field(FArchive& Ar, std::string& Value)
+		{
+			if (Ar.IsLoading())
+			{
+				const int64 At = Ar.Tell();
+				int32		Num = 0;
+				Ar << Num;
+				if (Ar.IsError() || FMath::Abs(static_cast<int64>(Num)) * (Num < 0 ? 2 : 1) > Ar.TotalSize() - Ar.Tell())
+				{
+					Ar.SetError();
+					return;
+				}
+				Ar.Seek(At);
+			}
+			FString Text = FromLib(Value);
+			Ar << Text;
+			Value = ToLib(Text);
 		}
 		void Field(FArchive& Ar, rammp::curb::FourBarTable& Table)
 		{
@@ -154,10 +191,11 @@ namespace RammsCurb
 			}
 			for (rammp::curb::PlannerLeg& L : In.legs)
 			{
-				FString Name = FromLib(L.name);
-				Ar << Name;
-				Fields(Ar, L.tyre_width_cm, L.preload_cm, L.measured, L.off_ground, L.max_crank_rate_rad_s, L.grid);
-				L.name = ToLib(Name);
+				Fields(Ar, L.name, L.tyre_width_cm, L.preload_cm, L.measured, L.off_ground, L.max_crank_rate_rad_s, L.grid);
+			}
+			if (Ar.IsError()) // (the tagged structs' own reading takes what it finds)
+			{
+				return false;
 			}
 			FRammsCurbTerrain Terrain = FromLib(In.terrain);
 			FRammsCurbTuning  Tuning = FromLib(In.tuning);
@@ -192,6 +230,24 @@ namespace RammsCurb
 				Fields(Ar, In.seat_fallback.set, In.seat_fallback.height_cm, In.seat_fallback.x_range);
 			}
 			return !Ar.IsError();
+		}
+
+		/** Every number of a reflected struct's, and of those in it, is one. */
+		bool AllNumbers(const UStruct* Struct, const void* Of)
+		{
+			for (TFieldIterator<FProperty> It(Struct); It; ++It)
+			{
+				const void* const Value = It->ContainerPtrToValuePtr<void>(Of);
+				if (const FNumericProperty* Number = CastField<FNumericProperty>(*It); Number && Number->IsFloatingPoint() && !rammp::is_finite(Number->GetFloatingPointPropertyValue(Value)))
+				{
+					return false;
+				}
+				if (const FStructProperty* Inner = CastField<FStructProperty>(*It); Inner && !AllNumbers(Inner->Struct, Value))
+				{
+					return false;
+				}
+			}
+			return true;
 		}
 	} // namespace
 
@@ -228,6 +284,16 @@ namespace RammsCurb
 			OutWhy = FString::Printf(TEXT("%s is not a planner input (or not this version of one)"), *Path);
 			return false;
 		}
+		if (const FRammsCurbTuning Tuning = FromLib(Out.tuning); !AllNumbers(FRammsCurbTuning::StaticStruct(), &Tuning))
+		{
+			OutWhy = FString::Printf(TEXT("%s is damaged: its tuning has a number that is none"), *Path);
+			return false;
+		}
+		if (const std::string Problem = rammp::curb::problem(Out); !Problem.empty())
+		{
+			OutWhy = FString::Printf(TEXT("%s is damaged: %s"), *Path, *FromLib(Problem));
+			return false;
+		}
 		return true;
 	}
 
@@ -241,7 +307,7 @@ namespace RammsCurb
 
 		TAutoConsoleVariable<float> CVarCurbReplayExecDt(TEXT("Ramms.Curb.ReplayExecDt"), 0.0f,
 			TEXT("Development: with a tick (s) over 0, ramms.Curb.PlanReplay also runs the executor closed round its kinematic robot "
-				 "(ExecDryRun) on each plan at that tick, and writes what it did (the least commanded speed, holds, the log and a trace)."),
+				 "(exec_dry_run) on each plan at that tick, and writes what it did (the least commanded speed, holds, the log and a trace)."),
 			ECVF_Default);
 
 		TAutoConsoleVariable<int32> CVarCurbReplayExecTrace(TEXT("Ramms.Curb.ReplayExecTrace"), 1,

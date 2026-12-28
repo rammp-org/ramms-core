@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <cstdint>
 
 namespace rammp {
@@ -7,6 +8,8 @@ namespace rammp {
 /**
  * @brief Numbers that repeat for a seed, the same on every machine and with every compiler (the
  *        standard library's distributions differ from one to another).
+ * @details A linear congruential generator, the one behind Unreal's FRandomStream: what draws from
+ *          it is the same there and here. Good enough to pick samples and shake a simulation with.
  */
 class Random {
 public:
@@ -14,23 +17,22 @@ public:
       : state_(seed) {}
 
   /// @brief In [0, 1).
-  double next() { return static_cast<double>(bits() >> 11) * 0x1.0p-53; }
+  double next() { return fraction(); }
   /// @brief In [low, high).
   double in(double low, double high) { return low + (high - low) * next(); }
-  /// @brief A whole number, low and high among them.
+  /// @brief A whole number, low and high among them (at most 2^23 of them can come up).
   int pick(int low, int high) {
-    return low + static_cast<int>(bits() % static_cast<std::uint64_t>(high - low + 1));
+    const auto count = static_cast<float>(std::int64_t{high} - low + 1);
+    return static_cast<int>(low + static_cast<std::int64_t>(fraction() * count));
   }
 
 private:
-  std::uint64_t bits() {
-    std::uint64_t z = (state_ += 0x9E3779B97F4A7C15ull);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-    return z ^ (z >> 31);
+  float fraction() {
+    state_ = state_ * 196314165u + 907633515u;
+    return std::bit_cast<float>(0x3F800000u | (state_ >> 9)) - 1.0f;
   }
 
-  std::uint64_t state_;
+  std::uint32_t state_;
 };
 
 } // namespace rammp

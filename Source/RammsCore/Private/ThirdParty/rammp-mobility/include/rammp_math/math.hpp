@@ -89,8 +89,45 @@ template <std::floating_point T> int round_to_int(T x) { return static_cast<int>
 template <std::floating_point T> int ceil_to_int(T x) { return static_cast<int>(ceil(x)); }
 template <std::floating_point T> int floor_to_int(T x) { return static_cast<int>(floor(x)); }
 
-/// @brief The same angle (rad) within half a turn of 0.
+/**
+ * @brief x is a number, and not infinite.
+ * @details By its bits: a compiler told that there are no such values (fast math, as game engines
+ * build with) takes std::isfinite for true, and a dead sensor's reading would pass. The bits are
+ * read from memory it may assume nothing about (volatile), for Clang 19 and later draw the same
+ * conclusion from the bits of a value that they know for a float.
+ */
+template <std::floating_point T> constexpr bool is_finite(const T &x) {
+  using Bits = std::conditional_t<sizeof(T) == sizeof(std::uint32_t), std::uint32_t, std::uint64_t>;
+  static_assert(sizeof(T) == sizeof(Bits));
+  // (All but the sign and what comes after the point.)
+  constexpr Bits kExponent =
+      static_cast<Bits>(~Bits{0} << (std::numeric_limits<T>::digits - 1)) & (~Bits{0} >> 1);
+  if (std::is_constant_evaluated()) {
+    return (std::bit_cast<Bits>(x) & kExponent) != kExponent;
+  }
+  volatile Bits bits = std::bit_cast<Bits>(x);
+  return (bits & kExponent) != kExponent;
+}
+template <std::floating_point T> bool is_finite(const espp::Vector2d<T> &v) {
+  return is_finite(v.x()) && is_finite(v.y());
+}
+template <std::floating_point T> bool is_finite(const espp::Vector3d<T> &v) {
+  return is_finite(v.x()) && is_finite(v.y()) && is_finite(v.z());
+}
+
+/// @brief The same angle (rad) within half a turn of 0. (What is no number comes back as it is, and
+///        one so large that next to nothing of a turn is left in it as 0.)
 template <std::floating_point T> constexpr T unwind_radians(T angle) {
+  constexpr T kTurn = T(2) * std::numbers::pi_v<T>;
+  if (!is_finite(angle)) {
+    return angle;
+  }
+  if (angle > T(1e4) || angle < T(-1e4)) { // whole turns at once
+    if (abs(angle) * std::numeric_limits<T>::epsilon() > T(1)) {
+      return T(0);
+    }
+    angle -= kTurn * static_cast<T>(static_cast<std::int64_t>(angle / kTurn));
+  }
   while (angle > std::numbers::pi_v<T>) {
     angle -= T(2) * std::numbers::pi_v<T>;
   }
@@ -101,26 +138,6 @@ template <std::floating_point T> constexpr T unwind_radians(T angle) {
 }
 /// @brief How far to turn (rad), the short way, to come from one angle to another.
 constexpr double angle_between(double from, double to) { return unwind_radians(to - from); }
-
-/**
- * @brief x is a number, and not infinite.
- * @details By its bits: a compiler told that there are no such values (fast math, as game engines
- * build with) takes std::isfinite for true, and a dead sensor's reading would pass.
- */
-template <std::floating_point T> constexpr bool is_finite(T x) {
-  if constexpr (sizeof(T) == sizeof(std::uint32_t)) {
-    return (std::bit_cast<std::uint32_t>(x) & 0x7f800000U) != 0x7f800000U;
-  } else {
-    static_assert(sizeof(T) == sizeof(std::uint64_t));
-    return (std::bit_cast<std::uint64_t>(x) & 0x7ff0000000000000U) != 0x7ff0000000000000U;
-  }
-}
-template <std::floating_point T> bool is_finite(const espp::Vector2d<T> &v) {
-  return is_finite(v.x()) && is_finite(v.y());
-}
-template <std::floating_point T> bool is_finite(const espp::Vector3d<T> &v) {
-  return is_finite(v.x()) && is_finite(v.y()) && is_finite(v.z());
-}
 
 /// @brief Within tolerance of one another, each axis on its own.
 template <std::floating_point T>
@@ -193,14 +210,15 @@ T distance(const espp::Vector3d<T> &a, const espp::Vector3d<T> &b) {
 }
 
 /// @brief The unit vector along v; zero for a vector too short to have a
-/// direction.
+/// direction. (Of one that is not a number, nor is what is given back; but with fast math a compiler
+/// may take it for either, as with max().)
 template <std::floating_point T> espp::Vector2d<T> unit(const espp::Vector2d<T> &v) {
   const T squared = v.magnitude_squared();
-  return squared > T(1e-8) ? v * (T(1) / sqrt(squared)) : espp::Vector2d<T>{};
+  return squared < T(1e-8) ? espp::Vector2d<T>{} : v * (T(1) / sqrt(squared));
 }
 template <std::floating_point T> espp::Vector3d<T> unit(const espp::Vector3d<T> &v) {
   const T squared = v.magnitude_squared();
-  return squared > T(1e-8) ? v * (T(1) / sqrt(squared)) : espp::Vector3d<T>{};
+  return squared < T(1e-8) ? espp::Vector3d<T>{} : v * (T(1) / sqrt(squared));
 }
 template <typename T> constexpr T component(const espp::Vector2d<T> &v, int index) {
   return index == 0 ? v.x() : v.y();

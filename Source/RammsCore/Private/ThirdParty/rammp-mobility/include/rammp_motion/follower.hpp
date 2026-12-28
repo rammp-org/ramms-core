@@ -155,6 +155,13 @@ struct Follower {
    *  its own first gaps show, which it would be slow to slew down from. */
   void seed_cadence(const CommandInterval &from) { cadence_ = from; }
 
+  /** How far behind its commands it runs (CommandInterval::delay_intervals,
+   *  jitter_margin), from here on: the delay slews to it. */
+  void set_delay(double intervals, double margin) {
+    cadence_.delay_intervals = intervals;
+    cadence_.jitter_margin = margin;
+  }
+
   /** A command, first seen at time Now (s). */
   void command(double new_target, double now);
 

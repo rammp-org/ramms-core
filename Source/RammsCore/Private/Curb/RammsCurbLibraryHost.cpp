@@ -9,6 +9,10 @@
 #include "HAL/IConsoleManager.h"
 #include "Tasks/Task.h"
 
+#include <atomic>
+#include <memory>
+#include <string>
+
 THIRD_PARTY_INCLUDES_START
 #include "rammp_support/setting.hpp"
 #include "rammp_support/workers.hpp"
@@ -23,13 +27,20 @@ namespace RammsCurb
 			class FJob : public Job
 			{
 			public:
-				explicit FJob(UE::Tasks::TTask<bool> InTask)
-					: Task(MoveTemp(InTask)) {}
+				FJob(std::shared_ptr<std::atomic<bool>> InBegun, UE::Tasks::TTask<bool> InTask)
+					: Begun(MoveTemp(InBegun)), Task(MoveTemp(InTask)) {}
 				bool is_done() override { return Task.IsCompleted(); }
 				void wait() override { Task.Wait(); }
+				/** Not begun yet, it is not any more; waited for either way: the task is this module's code. */
+				void drop() override
+				{
+					Begun->exchange(true);
+					Task.Wait();
+				}
 
 			private:
-				UE::Tasks::TTask<bool> Task;
+				std::shared_ptr<std::atomic<bool>> Begun;
+				UE::Tasks::TTask<bool>			   Task;
 			};
 
 		public:
@@ -40,13 +51,18 @@ namespace RammsCurb
 			std::shared_ptr<Job> start(std::function<void()> Work) override
 			{
 				// (A plan: it takes longer than a tick, and the frame does not wait for it.)
-				return std::make_shared<FJob>(UE::Tasks::Launch(
+				auto Begun = std::make_shared<std::atomic<bool>>(false);
+				auto Task = UE::Tasks::Launch(
 					UE_SOURCE_LOCATION,
-					[Work = MoveTemp(Work)]() {
-						Work();
+					[Begun, Work = MoveTemp(Work)]() {
+						if (!Begun->exchange(true))
+						{
+							Work();
+						}
 						return true;
 					},
-					UE::Tasks::ETaskPriority::BackgroundHigh));
+					UE::Tasks::ETaskPriority::BackgroundHigh);
+				return std::make_shared<FJob>(MoveTemp(Begun), MoveTemp(Task));
 			}
 		};
 
@@ -55,6 +71,24 @@ namespace RammsCurb
 		{
 			static TArray<IConsoleVariable*> Registered;
 			return Registered;
+		}
+
+		/** A setting's help as the console has it: the settings it names (Curb.PreferFloor) by their names there. */
+		FString HelpOf(const rammp::AnySetting& Setting)
+		{
+			const auto		  IsLetter = [](char C) { return (C >= 'a' && C <= 'z') || (C >= 'A' && C <= 'Z'); };
+			const std::string Group = "Curb.";
+			std::string		  Out(Setting.help());
+			for (std::size_t At = 0; (At = Out.find(Group, At)) != std::string::npos; At += Group.size())
+			{
+				const std::size_t Next = At + Group.size();
+				if (Next < Out.size() && IsLetter(Out[Next]) && (At == 0 || (Out[At - 1] != '.' && !IsLetter(Out[At - 1]))))
+				{
+					Out.insert(At, "Ramms.");
+					At += 6;
+				}
+			}
+			return FromLib(Out);
 		}
 
 		void Forward(IConsoleVariable& Variable, rammp::AnySetting& Setting)
@@ -74,7 +108,7 @@ namespace RammsCurb
 		for (rammp::AnySetting* Setting = rammp::AnySetting::first(); Setting; Setting = Setting->next())
 		{
 			const FString	  Name = TEXT("Ramms.") + FromLib(std::string(Setting->name()));
-			const FString	  Help = FromLib(std::string(Setting->help()));
+			const FString	  Help = HelpOf(*Setting);
 			IConsoleVariable* Variable = Setting->is_whole()
 				? IConsoleManager::Get().RegisterConsoleVariable(*Name, static_cast<int32>(Setting->default_number()), *Help, ECVF_Default)
 				: IConsoleManager::Get().RegisterConsoleVariable(*Name, static_cast<float>(Setting->default_number()), *Help, ECVF_Default);

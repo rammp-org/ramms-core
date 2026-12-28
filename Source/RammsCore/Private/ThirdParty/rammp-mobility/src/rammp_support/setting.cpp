@@ -1,5 +1,7 @@
 #include "rammp_support/setting.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <cstdint>
 
 namespace rammp {
@@ -8,6 +10,11 @@ namespace {
 AnySetting *&head() {
   static AnySetting *first = nullptr;
   return first;
+}
+/// (By its bits, read from memory: with fast math a compiler takes std::isnan for false.)
+bool is_number(const double &value) {
+  volatile std::uint64_t bits = std::bit_cast<std::uint64_t>(value);
+  return (bits & 0x7fffffffffffffffu) <= 0x7ff0000000000000u;
 }
 char lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
 } // namespace
@@ -32,8 +39,11 @@ AnySetting::~AnySetting() {
 }
 
 void AnySetting::set_number(double value) {
+  if (!is_number(value)) {
+    return;
+  }
   if (whole_) {
-    int_.store(static_cast<int>(value), kOrder);
+    int_.store(static_cast<int>(std::clamp(value, -2147483648.0, 2147483647.0)), kOrder);
   } else {
     float_.store(static_cast<float>(value), kOrder);
   }

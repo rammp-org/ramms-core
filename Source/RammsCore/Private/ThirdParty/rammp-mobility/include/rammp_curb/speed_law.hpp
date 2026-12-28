@@ -508,7 +508,8 @@ public:
    *
    * Cadence: the commands' interval and delay as the controller has followed them all along (the
    * base's followers are as old); copies begun afresh take it up, or their delay would be the one
-   * this crossing's first frames show. None: they find their own.
+   * this crossing's first frames show. None: they find their own. How far behind the commands it
+   * runs (delay_intervals, jitter_margin) they take at every call.
    */
   bool follow_motors(double now, double dt, const Vec2d &commands, const Vec2d &measured,
                      const Vec2d &max_rate, const Vec2d &max_accel, Vec2d &out_now, Vec2d &out_next,
@@ -606,7 +607,7 @@ constexpr double kSpeedTrimSteadyCmS = 1.0;
 constexpr double kSpeedTrimGradeDeg = 2.0;
 constexpr double kSpeedTrimFadeSeconds = 1.0;
 /**
- * On level ground (development, ramms.Curb.SpeedTrimLevel) the trim is
+ * On level ground, where a program trims there at all, the trim is
  * bounded to this either way (cm/s).
  */
 constexpr double kSpeedTrimLevelMaxCmS = 6.0;

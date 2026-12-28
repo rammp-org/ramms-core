@@ -220,7 +220,7 @@ constexpr double kLandingWalkSlackCmS = 10.0;
  */
 constexpr double kPlantBegunCm = 0.4;
 /**
- * The load of a wheel being set down says that it is down (Curb.load_touch_n) once it has been
+ * The load of a wheel being set down says that it is down (Curb.LoadTouchN) once it has been
  * there for this long (s): a frame of the curb runner's, three at 60 a second. A jolt of the leg,
  * read as load for less, is not the ground.
  */
@@ -620,6 +620,13 @@ struct ExecMeasure {
    * see nothing (and do not act).
    */
   std::vector<TerrainProbe> probes;
+  /**
+   * How far behind their commands the motors' followers run as they are set now
+   * (rammp::motion::CommandInterval::delay_intervals and jitter_margin): the executor's lag model
+   * runs as far behind.
+   */
+  double follow_delay_intervals = rammp::motion::kFollowDelayIntervals;
+  double follow_jitter_margin = rammp::motion::kFollowJitterMargin;
 };
 
 /** What to command this tick. */
@@ -931,7 +938,7 @@ public:
   /**
    * Work out each leg's load cap every tick (ExecCommand::leg_load_cap_n): how hard it may press
    * its wheel onto the ground, from the share of the weight it carries. Off by default -- dry runs
-   * never cap; the controller turns it on for a crossing (Curb.LoadCap). Caps change no target.
+   * never cap; a controller turns it on for a crossing. Caps change no target.
    */
   void set_load_caps(bool on) { load_caps_ = on; }
 
@@ -994,7 +1001,8 @@ public:
   bool has_fault() const { return fault_; }
   const std::string &get_fault_why() const { return fault_why_; }
   /**
-   * The fault is about the robot itself -- near tipping, or the base off its planned attitude --
+   * The fault is about the robot itself -- near tipping, the base off its planned attitude, or what
+   * is measured of it no number --
    * rather than the terrain, a leg or the time a step took: not one to try again on.
    */
   bool is_safety_fault() const { return fault_ && safety_fault_; }
@@ -1023,6 +1031,12 @@ public:
   bool take_replan_ask(ReplanAsk &out);
   /** The stability margin measured on the last tick (cm). */
   double get_live_margin_cm() const { return live_margin_cm_; }
+
+  /**
+   * How far behind their commands (s) it takes the motors' profiles to run: their follower's delay
+   * at the ticks' interval and jitter, as ExecMeasure has it set.
+   */
+  double follow_delay_seconds() const;
 
   bool is_running() const { return running_; }
   ExecPhase get_phase() const { return phase_; }
@@ -1226,6 +1240,18 @@ private:
   double predicted_margin(int leg, const ExecMeasure &measure, double &out_at) const;
   /** A runtime check faults: Why logged, the executor halted. safety: is_safety_fault. */
   void fault(const std::string &why, bool safety = false);
+  /**
+   * A measurement with something in it that is none -- no number, or one that is no robot's (a
+   * sensor that gave nothing, a pose a mile away): that part of it is made of what was last
+   * measured, gone on from by what was commanded since (stand_in). So the crossing goes on over a
+   * reading or two, and a halt brakes and holds as any halt does. watch_measuring counts how long,
+   * and faults: kUnmeasuredSeconds, or again and again (kUnmeasuredRecovery). (Followed on, a dead
+   * sensor read as a robot exactly on its plan.)
+   */
+  const ExecMeasure &stand_in(const ExecMeasure &measure);
+  /** The robot has a seat that is measured: not measured, it is lost, not a robot without one. */
+  bool is_seat_due() const { return seen_.seat.valid || in_.model.seat.shifts(); }
+  void watch_measuring(const char *lost, double dt);
   /** The halted executor's tick: the speed braked to rest, the legs to their targets. */
   void tick_halted(const ExecMeasure &measure, LevelState &level, ExecCommand &out, double dt,
                    bool wheels_measured);
@@ -1419,11 +1445,6 @@ private:
    */
   static double hip_walk_cm_s(const ExecLeg &l, double height_rate_cm_s);
   /**
-   * The motors' profiles' delay behind their commands (s): the follower's
-   * at the ticks' interval and jitter (tick_cadence_).
-   */
-  double follow_delay_seconds() const;
-  /**
    * How far (cm) the robot goes in a tick (tick_dt_ at the speed it has, at most kMaxTickLeadCm):
    * an action due on the plan's position is begun on the last tick short of it rather than the
    * first past it.
@@ -1561,6 +1582,11 @@ private:
   bool safety_fault_ = false;
   std::string fault_why_;
   bool halted_ = false;
+  /** The last measurement, or what stood in for it (stand_in). */
+  ExecMeasure seen_;
+  /** How long (s) something was not measured, less some for when all was; and that was logged. */
+  double unmeasured_seconds_ = 0.0;
+  bool unmeasured_said_ = false;
   double halt_decel_ = 0.0;
   bool halt_set_up_ = false;
   bool stopped_ = false;
@@ -1914,6 +1940,9 @@ struct ExecDryRunOptions {
    * under its load -- so the rider's mass stands aft of where the plan has it.
    */
   double seat_pitch_off_deg = 0.0;
+  /** What is measured made otherwise than it is before the executor has it, at time (s): readings
+   *  lost, a sensor that is off. None: as it is. */
+  std::function<void(ExecMeasure &measure, const Executor &executor, double time)> mismeasure;
   /**
    * The robot as it is, where its masses are not as planned (a heavier rider, one sat further
    * back): the run's least margin (ExecDryRunResult::min_margin_cm) is taken of it, while the

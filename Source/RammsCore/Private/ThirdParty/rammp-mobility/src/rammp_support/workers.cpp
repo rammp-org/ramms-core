@@ -23,6 +23,7 @@ class InTurn : public Workers {
         std::exchange(work_, nullptr)();
       }
     }
+    void drop() override { work_ = nullptr; }
 
   private:
     std::function<void()> work_;

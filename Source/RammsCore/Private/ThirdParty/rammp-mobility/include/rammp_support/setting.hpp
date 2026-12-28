@@ -11,7 +11,10 @@
  * passed in.
  *
  * Each is one for the whole program, and there is a list of all of them, so that a program can
- * offer them under names of its own without naming them one by one.
+ * offer them under names of its own without naming them one by one. They are in it, and have their
+ * values, once the program's own objects at namespace scope have been made: before main(), an
+ * algorithm that is asked reads 0 for one that is not there yet. A program that links the library
+ * as an archive has those of the parts it uses.
  */
 namespace rammp {
 
@@ -27,8 +30,12 @@ public:
   std::string_view help() const { return help_; }
   /// @brief A whole number (an int's), or one with a fraction (a float's).
   bool is_whole() const { return whole_; }
-  double number() const { return whole_ ? int_.load(kOrder) : float_.load(kOrder); }
-  /// @brief Set from a number of either kind; a whole one takes it without its fraction.
+  double number() const {
+    return whole_ ? static_cast<double>(int_.load(kOrder))
+                  : static_cast<double>(float_.load(kOrder));
+  }
+  /// @brief Set from a number of either kind; a whole one takes it without its fraction, and as near
+  ///        as an int comes. What is not a number changes nothing.
   void set_number(double value);
   /// @brief What it was built with.
   double default_number() const { return default_; }

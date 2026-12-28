@@ -19,8 +19,9 @@ rammp::Setting<int> setting_plan_in_step(
 
 PlanTask::~PlanTask() {
   // The task owns its input; nothing here outlives it, but a plan under way at shutdown is waited
-  // for rather than left running against a module that is going away.
-  wait();
+  // for rather than left running against a module that is going away. One that nobody has begun
+  // never is.
+  task_.drop();
 }
 
 void PlanTask::launch(const PlannerInput &in) {
@@ -39,7 +40,9 @@ void PlanTask::launch(const PlannerInput &in) {
   if (setting_plan_in_step.get() != 0) {
     // (Curb.PlanInStep: done before the caller goes on, so the tick
     // that takes it is the same in every run.)
+    const double from = clock_seconds();
     task_.wait();
+    last_held_seconds_ = clock_seconds() - from;
   }
 }
 

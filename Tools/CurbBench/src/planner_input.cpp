@@ -33,7 +33,7 @@ namespace CurbBench
 		{
 			char* End = nullptr;
 			Out = std::strtod(S.c_str(), &End);
-			return End != S.c_str() && *End == 0 && !std::isnan(Out);
+			return End != S.c_str() && *End == 0 && std::isfinite(Out);
 		}
 		std::vector<double> Numbers(const std::string& S)
 		{
@@ -55,7 +55,7 @@ namespace CurbBench
 			double	   V = 0.0;
 			const bool bOk = Parse(V, S);
 			F = static_cast<float>(V);
-			return bOk;
+			return bOk && std::isfinite(F);
 		}
 		bool SetField(bool& F, const std::string& S)
 		{
@@ -125,8 +125,11 @@ namespace CurbBench
 					bError = true;
 					return;
 				}
-				std::memcpy(Out, Bytes.data() + At, Size);
-				At += Size;
+				if (Size > 0) // (none: Out, an empty list's, may be a null pointer)
+				{
+					std::memcpy(Out, Bytes.data() + At, Size);
+					At += Size;
+				}
 			}
 			template <typename T>
 			requires std::is_arithmetic_v<T>
@@ -222,7 +225,7 @@ namespace CurbBench
 			if (N < 0) // two bytes a character
 			{
 				std::string Out;
-				for (std::int32_t i = 0; i < -N && !Ar.bError; ++i)
+				for (std::int64_t i = 0; i < -std::int64_t{ N } && !Ar.bError; ++i)
 				{
 					std::uint16_t C = 0;
 					Ar << C;
@@ -264,6 +267,11 @@ namespace CurbBench
 				const std::string Name = ReadString(Ar);
 				std::int32_t	  Inner = 0;
 				Ar << Inner;
+				if (Inner < 0 || Inner > 8) // (a map has two, and a struct its name and its guid)
+				{
+					Ar.bError = true;
+					return false;
+				}
 				Left += Inner - 1;
 				(i == 0 ? Tag.Type : Tag.Struct) = i < 2 ? Name : Tag.Struct;
 			}
@@ -334,11 +342,14 @@ namespace CurbBench
 			for (FTag Tag; ReadTag(Ar, Tag);)
 			{
 				const std::size_t End = Ar.At + static_cast<std::size_t>(rammp::max(0, Tag.Size));
-				Take(Tag);
-				if (End > Ar.Bytes.size())
+				if (Tag.Size < 0 || End > Ar.Bytes.size())
 				{
 					Ar.bError = true;
 					return;
+				}
+				if (Tag.Size > 0 || Tag.Type == "BoolProperty") // (a flag is in its tag)
+				{
+					Take(Tag);
 				}
 				Ar.At = End;
 			}
@@ -348,11 +359,11 @@ namespace CurbBench
 		{
 			ReadStruct(Ar, [&](const FTag& Tag) {
 				const std::string V = ReadValue(Ar, Tag);
-				Tag.Name == "Origin"		 ? SetField(P.origin, V)
-					: Tag.Name == "Gradient" ? SetField(P.gradient, V)
-					: Tag.Name == "FitRmsCm" ? SetField(P.fit_rms_cm, V)
-					: Tag.Name == "FitMaxCm" ? SetField(P.fit_max_cm, V)
-											 : false;
+				Ar.bError |= !(Tag.Name == "Origin" ? SetField(P.origin, V)
+						: Tag.Name == "Gradient"	? SetField(P.gradient, V)
+						: Tag.Name == "FitRmsCm"	? SetField(P.fit_rms_cm, V)
+						: Tag.Name == "FitMaxCm"	? SetField(P.fit_max_cm, V)
+													: true); // (one this does not know: another version's)
 			});
 		}
 		void ReadTerrain(FReader& Ar, Terrain& T)
@@ -364,17 +375,17 @@ namespace CurbBench
 					return;
 				}
 				const std::string V = ReadValue(Ar, Tag);
-				Tag.Name == "bValid"				  ? SetField(T.valid, V)
-					: Tag.Name == "EdgePoint"		  ? SetField(T.edge_point, V)
-					: Tag.Name == "EdgeDirection"	  ? SetField(T.edge_direction, V)
-					: Tag.Name == "EdgeNormal"		  ? SetField(T.edge_normal, V)
-					: Tag.Name == "ApproachAngleDeg"  ? SetField(T.approach_angle_deg, V)
-					: Tag.Name == "EdgeFitResidualCm" ? SetField(T.edge_fit_residual_cm, V)
-					: Tag.Name == "StepHeightCm"	  ? SetField(T.step_height_cm, V)
-					: Tag.Name == "StepHeightRangeCm" ? SetField(T.step_height_range_cm, V)
-					: Tag.Name == "FarDepthCm"		  ? SetField(T.far_depth_cm, V)
-					: Tag.Name == "bFarDepthObserved" ? SetField(T.far_depth_observed, V)
-													  : false;
+				Ar.bError |= !(Tag.Name == "bValid"		  ? SetField(T.valid, V)
+						: Tag.Name == "EdgePoint"		  ? SetField(T.edge_point, V)
+						: Tag.Name == "EdgeDirection"	  ? SetField(T.edge_direction, V)
+						: Tag.Name == "EdgeNormal"		  ? SetField(T.edge_normal, V)
+						: Tag.Name == "ApproachAngleDeg"  ? SetField(T.approach_angle_deg, V)
+						: Tag.Name == "EdgeFitResidualCm" ? SetField(T.edge_fit_residual_cm, V)
+						: Tag.Name == "StepHeightCm"	  ? SetField(T.step_height_cm, V)
+						: Tag.Name == "StepHeightRangeCm" ? SetField(T.step_height_range_cm, V)
+						: Tag.Name == "FarDepthCm"		  ? SetField(T.far_depth_cm, V)
+						: Tag.Name == "bFarDepthObserved" ? SetField(T.far_depth_observed, V)
+														  : true);
 			});
 		}
 
@@ -399,7 +410,7 @@ namespace CurbBench
 			{
 				std::uint8_t Kind = 0, Axle = 0;
 				Ar << Kind << Axle << L.y << L.radius_cm << L.contact_width_cm << L.moving_mass_kg << L.zero_pose << L.roll_direction << L.four_bar;
-				L.kind = static_cast<LegKind>(Kind);
+				L.kind = static_cast<LegKind>(Kind); // (what is none of them, problem() says)
 				L.axle = static_cast<rammp::curb::Axle>(Axle);
 			}
 			Ar << In.model.center_of_mass << In.model.mass_kg << In.model.belly_half_extent << In.model.belly_underside_cm;
@@ -425,7 +436,10 @@ namespace CurbBench
 				Ar << L.tyre_width_cm << L.preload_cm << L.measured << L.off_ground << L.max_crank_rate_rad_s << L.grid;
 			}
 			ReadTerrain(Ar, In.terrain);
-			ReadStruct(Ar, [&](const FTag& Tag) { SetTuning(In.tuning, Tag.Name, ReadValue(Ar, Tag)); });
+			ReadStruct(Ar, [&](const FTag& Tag) {
+				const std::string V = ReadValue(Ar, Tag);
+				Ar.bError |= !TuningField(Tag.Name).empty() && !SetTuning(In.tuning, Tag.Name, V);
+			});
 			Ar << In.origin << In.origin_z << In.heading << In.attitude_deg << In.entry_speed_cm_s << In.try_no_walk << In.try_knots << In.try_search;
 			if (Version >= 2)
 			{
@@ -456,12 +470,25 @@ namespace CurbBench
 		}
 	} // namespace
 
-	bool SetTuning(rammp::curb::Tuning& Tuning, const std::string& Name, const std::string& Value)
+	std::string TuningField(const std::string& Name)
 	{
 		const std::string Asked = Plain(Name);
 		for (const FField& F : Fields)
 		{
 			if (Asked == Plain(F.Name))
+			{
+				return F.Name;
+			}
+		}
+		return {};
+	}
+
+	bool SetTuning(rammp::curb::Tuning& Tuning, const std::string& Name, const std::string& Value)
+	{
+		const std::string Asked = TuningField(Name);
+		for (const FField& F : Fields)
+		{
+			if (Asked == F.Name)
 			{
 				return F.Set(Tuning, Value);
 			}
@@ -478,11 +505,24 @@ namespace CurbBench
 			return false;
 		}
 		FReader Ar;
-		Ar.Bytes.assign(std::istreambuf_iterator<char>(In), std::istreambuf_iterator<char>());
+		try
+		{
+			Ar.Bytes.assign(std::istreambuf_iterator<char>(In), std::istreambuf_iterator<char>());
+		}
+		catch (const std::ios_base::failure&) // a folder
+		{
+			OutWhy = "cannot read " + Path;
+			return false;
+		}
 		Out = PlannerInput();
 		if (!ReadInput(Ar, Out))
 		{
 			OutWhy = Path + " is not a planner input, or not a version of one this reads";
+			return false;
+		}
+		if (const std::string Problem = problem(Out); !Problem.empty())
+		{
+			OutWhy = Path + " is damaged: " + Problem;
 			return false;
 		}
 		return true;

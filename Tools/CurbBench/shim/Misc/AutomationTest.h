@@ -1,4 +1,4 @@
-// Enough of Unreal's automation tests to run RammsCore's own on what this folder builds (curb_tests.cpp).
+// Enough of Unreal's automation tests to run RammsCore's own on what this folder builds.
 #pragma once
 #include "CoreMinimal.h"
 

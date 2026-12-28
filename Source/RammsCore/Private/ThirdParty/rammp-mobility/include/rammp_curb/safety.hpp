@@ -113,6 +113,16 @@ constexpr double kActionTimeoutExtraSeconds = 1.0;
 constexpr double kLateActionSeconds = 0.3;
 
 /**
+ * This long (s) with something not measured (no number, or one no robot has), the crossing faults:
+ * a reading or two lost is ridden out, a sensor that has gone is not. Of the time since when all
+ * was measured, this share is taken off again: nor is one that keeps losing them. And the most
+ * (cm/s) a robot is taken to go.
+ */
+constexpr double kUnmeasuredSeconds = 0.1;
+constexpr double kUnmeasuredRecovery = 0.1;
+constexpr double kMostSpeedCmS = 1000.0;
+
+/**
  * Re-plan triggers before any wheel has begun to cross: the heading turned this far (deg) from the
  * plan's, or a wheel's window this far (cm, of chassis travel) from where the plan has it. After
  * the crossing has begun a re-plan is not possible: the heading turned that far faults, the window

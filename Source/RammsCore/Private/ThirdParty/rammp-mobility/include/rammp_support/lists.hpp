@@ -34,6 +34,11 @@ template <typename T> void append(std::vector<T> &values, std::span<const T> mor
 template <typename T> void append(std::vector<T> &values, const std::vector<T> &more) {
   values.insert(values.end(), more.begin(), more.end());
 }
+/// @brief The same, moved: more is left with what a move leaves of them.
+template <typename T> void append(std::vector<T> &values, std::vector<T> &&more) {
+  values.insert(values.end(), std::make_move_iterator(more.begin()),
+                std::make_move_iterator(more.end()));
+}
 
 /**
  * @brief In order by less, the same on every machine.
