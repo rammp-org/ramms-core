@@ -9,7 +9,7 @@
 /**
  * Whether a plan of a crossing may be driven, whoever made it: a look at the plan alone against the
  * robot, the terrain and the tuning it was asked for with, by none of the planner's own working. It
- * is what CurbPlanner::plan holds a planner's plans to first (then rehearse_plan):
+ * is what every planner's plans are held to first (then rehearse_plan; tested_plan is both):
  *
  *  - its form: a wheel for every leg and a sample every sample_cm of travel (0.1 to 2 cm), from
  *    where the robot stands along the heading it was asked for; every number a number; each wheel's
@@ -26,7 +26,8 @@
  *    its keep-off window, no set is off the ground that is never lifted together, the chassis
  *    heights left to it are min_corridor_cm, and the base is inclined no more than
  *    max_planned_tilt_deg. At its end the robot is as the crossing leaves it: level, its centre
- *    wheels where they were, the chassis at the middle of what its legs allow;
+ *    wheels where they were (or, ones too slow for that, as near as they get in the time after the
+ *    last wheel's landing), the chassis at the middle of what its legs allow;
  *  - its rates, at the speed it plans: the drive's acceleration and deceleration, from the speed
  *    the robot moves at; the chassis' height, the centre wheels and the seat; the base's turn rate
  *    and its change; timed at the speed it is driven at, or what the seat's shift slows that to;
@@ -68,7 +69,9 @@ PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan);
 
 /**
  * Drives plan once in the model, with the executor that would drive the robot by it, round a robot
- * whose legs lag as in's tuning has it (exec_dry_run, undisturbed): wrong is a run that faults,
+ * whose legs lag as in's tuning has it (exec_dry_run, undisturbed), from where it stands on the
+ * terrain it is told with its legs as they are (that they measure up to kMaxPlaneBiasCm off that is
+ * the executor's to take up, not the plan's fault): wrong is a run that faults,
  * is held for longer than the curb controller waits or does not end in the time a crossing gets
  * (30 s and twice what is planned from the first lift to the last load, 300 s at most), one in which the levelled
  * robot stands less than min_live_stability_margin_cm inside its wheels, and one in which a wheel
@@ -78,5 +81,12 @@ PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan);
  * For a plan check_plan finds nothing wrong with. Some tens of milliseconds.
  */
 PlanCheck rehearse_plan(const PlannerInput &in, const CurbSchedule &plan);
+
+/**
+ * plan, where check_plan and then rehearse_plan find nothing wrong with it for the crossing in asks
+ * for; else a refusal that says what they do (its summary the first of it, its lines plan's and all
+ * that is said, its work plan's). A refusal comes back as it is.
+ */
+CurbSchedule tested_plan(const PlannerInput &in, CurbSchedule plan);
 
 } // namespace rammp::curb

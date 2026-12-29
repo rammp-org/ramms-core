@@ -27,12 +27,14 @@ constexpr double kLeastSampleCm = 0.1;
 constexpr double kMostSampleCm = 2.0;
 /** How far apart planned stops are at the least (cm): next to each other, it never leaves the first. */
 constexpr double kStopsApartCm = 3.0;
+/** The rounds in which the robot is stood on its terrain (stood_on_its_terrain). */
+constexpr int kStandRounds = 6;
+/** How far apart (cm) the wheels it stands on are for its lean to be taken from them. */
+constexpr double kStandApartCm = 15.0;
 /** A planned stop's re-pose is looked at in this many poses. */
 constexpr int kDwellPoses = 8;
 /** The share of swing_clearance a wheel on its way up is over the edge by, at the least. */
 constexpr double kRisingShare = 0.4;
-/** The most (cm) a leg on its way up may hold the chassis up as that comes down on it. */
-constexpr double kMostPropCm = 4.5;
 /** The slowest a lift may be eased to (cm/s), and the longest it may begin before it need (s). */
 constexpr double kLeastLiftSpeed = 4.0;
 constexpr double kMostEarlySeconds = 3.0;
@@ -58,6 +60,9 @@ constexpr double kSecondsOff = 1.0;
 constexpr double kEndHeightCm = 3.0;
 constexpr double kEndWalkCm = 2.0;
 constexpr double kEndTiltDeg = 0.5;
+/** A centre wheel too slow to get there goes this share of its pace, for this long at the least. */
+constexpr double kEndWalkShare = 0.8;
+constexpr double kHomeSeconds = 1.5;
 /** What a landing's time may be short of what the leg takes (s). */
 constexpr double kLandingSlackSeconds = 0.1;
 /** What a lift's or a landing's own time may be off by from the travel it is planned over (s). */
@@ -339,9 +344,9 @@ void Check::poses(const PlanModel &m) {
                  s.approach ? "not done" : "done", plan_.level_from_s));
     }
     if (k < k0) {
-      // (The level-in goes from the stance towards the pose the plan has here, more and more of it:
-      // held to what the stance is.)
-      if (s.s >= plan_.level_in_from_s) {
+      // (The level-in goes from the stance, which it is in where it begins, towards the pose the plan
+      // has here, more and more of it: held to what the stance is.)
+      if (s.s > plan_.level_in_from_s + kSame) {
         pose(m, q, s.b, min(t_.min_stability_margin, t_.min_live_stability_margin_cm),
              text("at %.0f cm, levelling in", s.s));
       }
@@ -435,11 +440,31 @@ void Check::end(const PlanModel &m) {
   if (const double tilt = inclination_deg(s.pitch_deg, s.roll_deg); tilt > kEndTiltDeg) {
     wrong(text("it ends with the base inclined %.2f deg (%.1f at most)", tilt, kEndTiltDeg));
   }
+  // Its centre wheels home -- or, ones too slow for that, as near as they get from where they are as
+  // the last wheel takes its load, in the time the plan has left (kHomeSeconds at the least: one
+  // that stops short of that is not done).
+  double last = 0.0;
+  for (const WheelPlan &w : plan_.wheels) {
+    last = max(last, w.s_loaded);
+  }
+  const int k_last = clamp(ceil_to_int(last / ds_), 0, num_ - 1);
+  const double shift = max(0.1, static_cast<double>(t_.center_shift_speed));
+  const double aft = max_aft_walk_per_cm_now(m.is_climb(), in_.model);
   for (int i = 0; i < m.num_legs(); ++i) {
-    const double off = m.is_centre(i) ? s.x[m.side(i)] - in_.legs[i].measured.x() : 0.0;
-    if (abs(off) > kEndWalkCm) {
-      wrong(text("it ends with the '%s' wheel %+.1f cm from where it stood (%.0f at most)", name(i),
-                 off, kEndWalkCm));
+    if (!m.is_centre(i)) {
+      continue;
+    }
+    const double home = in_.legs[i].measured.x(), off = s.x[m.side(i)] - home;
+    double walked = 0.0;
+    for (int k = k_last + 1; k < num_; ++k) {
+      const double step = ds_ * shift / max(kMinTimingSpeed, plan_.samples[k].v_drive);
+      walked += off > 0.0 ? min(step, aft * ds_) : step;
+    }
+    const double left = abs(plan_.samples[k_last].x[m.side(i)] - home) -
+                        kEndWalkShare * max(walked, shift * kHomeSeconds);
+    if (abs(off) > max(kEndWalkCm, left)) {
+      wrong(text("it ends with the '%s' wheel %+.1f cm from where it stood (%.1f at most)", name(i),
+                 off, max(kEndWalkCm, left)));
     }
   }
 }
@@ -629,9 +654,12 @@ void Check::seat() {
   const double decel = max(1.0, static_cast<double>(t_.deceleration));
   std::vector<double> least(num_);
   const double slowed = max(floor, cruise - min(speed.x(), max(0.0, seat.fore_slow_down_cm_s)));
+  // (Smoothed, the drive slows ahead of the shift and after it: over the length twice, the least over
+  // it and the mean of that.)
+  const int smoothed = ceil_to_int(max(0.0, static_cast<double>(t_.speed_smoothing_cm)) / ds_);
   for (int k = 0; k < num_; ++k) {
     bool forward = false;
-    for (int j = max(1, k - 2); j <= min(num_ - 1, k + 3); ++j) {
+    for (int j = max(1, k - 2 - smoothed); j <= min(num_ - 1, k + 3 + smoothed); ++j) {
       forward = forward || plan_.samples[j].seat_x - plan_.samples[j - 1].seat_x > kSame;
     }
     least[k] = min(plan_.samples[k].v,
@@ -817,8 +845,8 @@ void Check::timing(const PlanModel &m) {
       }
       // The time it is planned over, by which the executor begins it too, and by which it is late.
       const double fastest = *std::max_element(v.begin() + g.k_up, v.begin() + g.k_down + 1);
-      const double lead = lift_lead_seconds(g, fastest, speed, t_, ds_);
-      const double shortest = lift_lead_seconds(g, fastest, g.speed_up, t_, ds_);
+      const double lead = lift_lead_seconds(g, {fastest, fastest}, speed, t_, ds_);
+      const double shortest = lift_lead_seconds(g, {fastest, fastest}, g.speed_up, t_, ds_);
       const double ahead = seconds(w.s_lift_start, w.s_clear);
       if (w.t_lift < lead - kTimesSlackSeconds || w.t_lift_min < shortest - kTimesSlackSeconds ||
           abs(w.t_lift - w.t_ease - w.t_lift_min) > kTimesSlackSeconds) {
@@ -905,6 +933,92 @@ PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan) {
   return out;
 }
 
+/**
+ * in, with the robot standing on the terrain it is told: its legs as they are measured, the chassis
+ * as high and leaning as those that are on the ground hold it there. What it measures of itself and
+ * what it sees of the ground are off from each other by some millimetres, and the executor takes
+ * that up (LevelState's biases, as much as kMaxPlaneBiasCm); in the model, a robot over its ground
+ * by them stands on nothing. As it is where fewer than three wheels are that near the ground, or
+ * they are not that near it together.
+ */
+static PlannerInput stood_on_its_terrain(const PlannerInput &in) {
+  const PlanModel m(in);
+  PlannerInput out = in;
+  std::uint32_t standing = 0;
+  double most_off = 0.0;
+  double height = in.origin_z,
+         rise[2] = {sin(deg_to_rad(in.attitude_deg.x())), sin(deg_to_rad(in.attitude_deg.y()))};
+  for (int again = 0; again < kStandRounds; ++again) {
+    const Vec2d lean(rad_to_deg(asin(clamp(rise[0], -1.0, 1.0))),
+                     rad_to_deg(asin(clamp(rise[1], -1.0, 1.0))));
+    const ChassisFrame f = chassis_frame_from(Vec3d(in.heading.x(), in.heading.y(), 0.0),
+                                              deg_to_rad(lean.x()), deg_to_rad(lean.y()),
+                                              Vec3d(in.origin.x(), in.origin.y(), height), Vec3d{});
+    // How far each wheel is under where it stands on its surface, and the plane through that.
+    double n = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, sr = 0, sxr = 0, syr = 0;
+    constexpr double kAnywhere = 1e9;
+    Vec2d least(kAnywhere, kAnywhere), most(-kAnywhere, -kAnywhere);
+    most_off = 0.0;
+    for (int i = 0; i < m.num_legs(); ++i) {
+      const Vec2d leg = in.legs[i].measured;
+      const Vec3d w = f.to_world(Vec3d(leg.x(), m.leg_y(i), leg.y()));
+      const Vec2d xy(w.x(), w.y());
+      const bool far_side = in.terrain.distance_past_edge(xy) >= 0.0;
+      const double under = m.contact_centre_z(i, xy, far_side, lean.x(), lean.y()) - w.z();
+      // (Those that come that near as it is set down on the others stand too.)
+      if (!in.legs[i].off_ground && abs(under) <= kMaxPlaneBiasCm) {
+        standing |= 1u << i;
+      }
+      if ((standing >> i) & 1u) {
+        most_off = max(most_off, abs(under));
+        const double x = leg.x(), y = m.leg_y(i);
+        least = Vec2d(min(least.x(), x), min(least.y(), y));
+        most = Vec2d(max(most.x(), x), max(most.y(), y));
+        n += 1.0;
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        syy += y * y;
+        sxy += x * y;
+        sr += under;
+        sxr += x * under;
+        syr += y * under;
+      }
+    }
+    // (Its lean one way only from wheels apart that way: of one side's by themselves, nearly in a
+    // row, a few millimetres between them would make degrees.)
+    if (!(most.x() - least.x() >= kStandApartCm)) {
+      sxx = 1.0;
+      sx = sxy = sxr = 0.0;
+    }
+    if (!(most.y() - least.y() >= kStandApartCm)) {
+      syy = 1.0;
+      sy = sxy = syr = 0.0;
+    }
+    const double det =
+        n * (sxx * syy - sxy * sxy) - sx * (sx * syy - sxy * sy) + sy * (sx * sxy - sxx * sy);
+    if (n < 3.0 || !(abs(det) > 1e-6)) {
+      return in;
+    }
+    height += (sr * (sxx * syy - sxy * sxy) - sx * (sxr * syy - sxy * syr) +
+               sy * (sxr * sxy - sxx * syr)) /
+              det;
+    rise[0] +=
+        (n * (sxr * syy - sxy * syr) - sr * (sx * syy - sxy * sy) + sy * (sx * syr - sxr * sy)) /
+        det;
+    rise[1] +=
+        (n * (sxx * syr - sxr * sxy) - sx * (sx * syr - sxr * sy) + sr * (sx * sxy - sxx * sy)) /
+        det;
+  }
+  out.origin_z = height;
+  out.attitude_deg = Vec2d(rad_to_deg(asin(clamp(rise[0], -1.0, 1.0))),
+                           rad_to_deg(asin(clamp(rise[1], -1.0, 1.0))));
+  return most_off <= kMaxPlaneBiasCm && is_finite(out.origin_z) &&
+                 is_finite(out.attitude_deg.x()) && is_finite(out.attitude_deg.y())
+             ? out
+             : in;
+}
+
 PlanCheck rehearse_plan(const PlannerInput &in, const CurbSchedule &plan) {
   PlanCheck out;
   auto wrong = [&out](std::string what) {
@@ -916,7 +1030,7 @@ PlanCheck rehearse_plan(const PlannerInput &in, const CurbSchedule &plan) {
   options.replan = false; // (nothing it meets is off what was planned on)
   options.max_seconds =
       min(kRehearsedSeconds + 2.0 * plan.planned_crossing_seconds, kMostRehearsedSeconds);
-  const ExecDryRunResult run = exec_dry_run(in, plan, options);
+  const ExecDryRunResult run = exec_dry_run(stood_on_its_terrain(in), plan, options);
   if (run.faulted) {
     wrong(text("driven in the model, it faults: %s", run.fault_why));
   } else if (!run.done) {
@@ -945,6 +1059,29 @@ PlanCheck rehearse_plan(const PlannerInput &in, const CurbSchedule &plan) {
                                                       : "stands in its keep-off window"));
   }
   return out;
+}
+
+CurbSchedule tested_plan(const PlannerInput &in, CurbSchedule plan) {
+  if (!plan.is_valid()) {
+    return plan;
+  }
+  PlanCheck found = check_plan(in, plan);
+  if (found.is_ok()) {
+    found = rehearse_plan(in, plan);
+  }
+  if (found.is_ok()) {
+    return plan;
+  }
+  CurbSchedule refused;
+  refused.summary = text("its plan does not pass the check: %s (%d thing%s in all)",
+                         found.wrong.empty() ? std::string("?") : found.wrong.front(),
+                         found.num_wrong, found.num_wrong == 1 ? "" : "s");
+  refused.plan_work = plan.plan_work;
+  refused.lines = std::move(plan.lines);
+  for (const std::string &line : found.wrong) {
+    refused.lines.push_back("wrong: " + line);
+  }
+  return refused;
 }
 
 } // namespace rammp::curb

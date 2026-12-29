@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -129,6 +130,16 @@ struct WheelMove {
    */
   double speed_up = 0.0;
   double speed_down = 0.0;
+  /**
+   * How far forward (cm, along the heading) of where it stood the leg has the wheel as it rises, at
+   * heights evenly from z_plant to z_top: a corner's wheel goes round its pivots, and comes to its
+   * window by that as well as by the robot's travel.
+   */
+  std::array<double, 9> forward = {};
+  /** forward, its centre at height z. */
+  double forward_at(double z) const;
+  /** Whether it goes forward at all as it rises. */
+  bool goes_forward() const;
 };
 
 /** What of a plan its wheels' moves turn on, by sample. */
@@ -151,13 +162,35 @@ struct PlanPaths {
 WheelMove wheel_move(const PlannerInput &in, const PlanModel &m, int leg, double d_up,
                      double d_down, const PlanPaths &paths);
 
+/** How the robot goes as a wheel of it lifts. */
+struct LiftWay {
+  /** How fast it is driven (cm/s) up to the wheel's window, and at the most over it. */
+  double to_window = 0.0;
+  double over_window = 0.0;
+  /** How fast its chassis comes down meanwhile (cm/s): its leg has that to take up as well. */
+  double sinking = 0.0;
+};
+
 /**
- * How long before reaching its window (s) the wheel's lift must begin to be over its clearance
- * profile from there on, driven at v (cm/s), its leg rising at speed (cm/s): its trapezoid, the
- * servo's lag and a settle.
+ * How long before the robot has it at its window (s) the wheel's lift must begin to be over its
+ * clearance profile from wherever it comes to the window on, its leg rising at speed (cm/s): its
+ * trapezoid, the servo's lag, how far forward its leg takes it as it rises (WheelMove::forward),
+ * and a settle.
  */
-double lift_lead_seconds(const WheelMove &g, double v, double speed, const Tuning &t,
+double lift_lead_seconds(const WheelMove &g, const LiftWay &way, double speed, const Tuning &t,
                          double sample_cm);
+
+/**
+ * The way of a lift begun seconds before its window, with the speeds v (cm/s, by sample) and the
+ * chassis heights b (cm; none: not planned yet), driven at over_window at the most over it: such
+ * that the wheel is nowhere nearer its window, nor the chassis higher over where it stands there,
+ * than they are by that.
+ */
+LiftWay lift_way(const WheelMove &g, std::span<const double> v, std::span<const double> b,
+                 double seconds, double over_window, double sample_cm);
+
+/** The most (cm) a leg on its way up may hold the chassis up as that comes down on it. */
+inline constexpr double kMostPropCm = 4.5;
 
 /** What a wheel's way up comes to (rising). */
 struct Rising {

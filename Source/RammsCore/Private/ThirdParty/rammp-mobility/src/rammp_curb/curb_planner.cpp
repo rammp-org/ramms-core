@@ -118,23 +118,7 @@ CurbSchedule CurbPlanner::plan(const PlannerInput &in) const {
     if (!way.whole_reach) {
       at.x_range[1] = at.x_range.x() + share * (at.x_range.y() - at.x_range.x());
     }
-    out = make(asked);
-    if (out.is_valid()) {
-      PlanCheck found = check_plan(asked, out);
-      found = found.is_ok() ? rehearse_plan(asked, out) : found;
-      if (!found.is_ok()) {
-        const std::string what = found.wrong.empty() ? std::string("?") : found.wrong.front();
-        CurbSchedule refused;
-        refused.summary = text("its plan does not pass the check: %s (%d thing%s in all)", what,
-                               found.num_wrong, found.num_wrong == 1 ? "" : "s");
-        refused.plan_work = out.plan_work;
-        refused.lines = std::move(out.lines);
-        for (const std::string &line : found.wrong) {
-          refused.lines.push_back("wrong: " + line);
-        }
-        out = std::move(refused);
-      }
-    }
+    out = tested_plan(asked, make(asked));
     // (Its whole reach there, whatever share of it was planned over.)
     out.seat_height_cm = at.height_cm;
     out.seat_x_range = way.fallback ? in.seat_fallback.x_range : seat.x_range;

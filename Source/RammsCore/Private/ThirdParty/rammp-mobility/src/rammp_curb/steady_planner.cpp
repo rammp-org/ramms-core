@@ -123,7 +123,7 @@ void Steady::time_wheels(CurbSchedule &plan, bool b_planned) {
     const WheelMove g = wheel_move(in_, m_, i, window.d_up, window.d_down, paths);
     const double v = *std::max_element(v_.begin() + g.k_up, v_.begin() + g.k_down + 1);
     WheelPlan &w = plan.wheels[i];
-    w.t_lift = lift_lead_seconds(g, v, g.speed_up, t_, kSampleCm) + kSpareSeconds;
+    w.t_lift = lift_lead_seconds(g, {v, v}, g.speed_up, t_, kSampleCm) + kSpareSeconds;
     if (t_.braking_deceleration > 0.0f) {
       w.t_lift = max(w.t_lift, brake_lead_seconds(v, kDriveLagSeconds, t_));
     }
