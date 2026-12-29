@@ -1139,8 +1139,66 @@ double Executor::swing_raise_cm(const LevelState &level) const {
   return max(0.0, m_ && m_->is_climb() ? bias.y() : bias.x());
 }
 
+Vec2d Executor::bias_under(int leg, const Vec2d &bias) const {
+  const ExecWheel &w = wheels_[leg];
+  return w.ground_seen ? Vec2d(bias.x(), min(bias.y(), ground_under(leg) + kGroundLowerCm)) : bias;
+}
+
+double Executor::traces_low_cm() const {
+  // (The least any wheel has it, of two or more: a tyre climbs a strip before that is traced under
+  // it. Nor lower than traced: a tyre gives under its load.)
+  double low = std::numeric_limits<double>::max();
+  int wheels = 0;
+  for (const ExecWheel &w : wheels_) {
+    low = w.on_trace ? min(low, w.over_trace_cm) : low;
+    wheels += w.on_trace ? 1 : 0;
+  }
+  return wheels >= 2 ? max(0.0, low) : 0.0;
+}
+
+double Executor::ground_under(int leg) const {
+  return wheels_[leg].ground_off_cm + traces_low_cm();
+}
+
+namespace {
+/**
+ * How high (cm) a tyre of this radius stands at xy on ground traced where it has rolled: on the
+ * highest there, each less by what the tyre curves up to it. What is traced under it now has the
+ * share given in what is kept of that place, or starts a new one with what is taken for it; what
+ * is further off than height_cm up the tyre is forgotten.
+ */
+double tyre_on(SmallVector<Vec3d, kTracedMost> &traced, const Vec2d &xy, double now, double share,
+               double taken, double radius_cm, double height_cm) {
+  const auto square = [&](const Vec3d &p) {
+    const Vec2d apart = Vec2d(p.x(), p.y()) - xy;
+    return dot(apart, apart);
+  };
+  int here = kNone;
+  for (int k = count(traced) - 1; k >= 0; --k) {
+    if (square(traced[k]) > 2.0 * radius_cm * height_cm) {
+      traced.erase(static_cast<std::size_t>(k));
+      here -= here == kNone ? 0 : 1;
+    } else if (square(traced[k]) <
+               (here == kNone ? kTracedEveryCm * kTracedEveryCm : square(traced[here]))) {
+      here = k;
+    }
+  }
+  if (here == kNone) {
+    traced.push_back(Vec3d(xy.x(), xy.y(), taken));
+  } else {
+    traced[here][2] += (now - traced[here].z()) * share;
+  }
+  double height = std::numeric_limits<double>::lowest();
+  for (const Vec3d &p : traced) {
+    height = max(height, p.z() - square(p) / (2.0 * max(1.0, radius_cm)));
+  }
+  return height;
+}
+} // namespace
+
 void Executor::measure_wheels(const ExecMeasure &measure, const Vec2d &bias, double dt) {
   const Terrain &terrain = m_->get_terrain();
+  const double carry_n = static_cast<double>(setting_load_touch_n.get());
   for (int i = 0; i < count(wheels_); ++i) {
     ExecWheel &w = wheels_[i];
     const ExecLeg &l = measure.legs[i];
@@ -1158,13 +1216,54 @@ void Executor::measure_wheels(const ExecMeasure &measure, const Vec2d &bias, dou
           m_->corner_x(i, m_->support_z(i, xy, true) - measure.origin_z) - l.xz.x();
       w.landed_past_cm = terrain.distance_past_edge(xy + measure.forward * shift);
     }
-    const bool far_side = is_airborne(w.state) && w.state != WheelState::PLANTING
-                              ? w.past_edge_cm >= 0.0
-                              : w.plane == 1;
+    w.over_far = is_airborne(w.state) && w.state != WheelState::PLANTING ? w.past_edge_cm >= 0.0
+                                                                         : w.plane == 1;
     w.raw_bottom_cm =
         l.wheel_world.z() -
-        m_->contact_centre_z(i, xy, far_side, measure.attitude_deg.x(), measure.attitude_deg.y());
-    w.bottom_cm = w.raw_bottom_cm - (far_side ? bias.y() : bias.x());
+        m_->contact_centre_z(i, xy, w.over_far, measure.attitude_deg.x(), measure.attitude_deg.y());
+    const bool carries =
+        w.state == WheelState::PLANTED && l.load && carry_n > 0.0 && l.load_n > carry_n;
+    // (Kept while it stands: were it dropped as its load falls under that, the legs would press
+    // after the traces, and ease again as its load rose.)
+    w.on_trace = w.on_trace && w.state == WheelState::PLANTED;
+    // Set down on the far surface, or on its way: where the trace under it finds that. (Not by the
+    // edge line, nor what is no part of the surface: the landing check has those.)
+    for (const TerrainProbe &p : measure.probes) {
+      if (w.plane != 1 || p.leg != i || !p.hit || abs(p.ahead_cm) > 1e-3 ||
+          terrain.distance_past_edge(p.xy) < kTerrainFaceBandCm) {
+        continue;
+      }
+      const double off = p.z - terrain.far_side.height_at(p.xy);
+      if (abs(off - bias.y()) <= in_.tuning.landing_tolerance_cm + kTerrainToleranceCm) {
+        const double share = min(1.0, dt / kGroundSeconds);
+        if (!w.ground_seen) {
+          w.trace_off_cm = bias.y();
+          w.traced.clear();
+        }
+        w.trace_off_cm += (off - w.trace_off_cm) * share;
+        w.ground_seen = true;
+        const double under =
+            tyre_on(w.traced, xy, off, share, w.trace_off_cm, m_->radius(i),
+                    static_cast<double>(in_.tuning.landing_tolerance_cm) + kTerrainToleranceCm);
+        // (Its leg's height moves a corner wheel a little fore and aft: over the edge of a joint
+        // and back, for as long as it stood there.)
+        const double by = w.state == WheelState::PLANTED ? kGroundSlope * length(xy - w.ground_xy)
+                                                         : std::numeric_limits<double>::max();
+        w.ground_off_cm = clamp(under, w.ground_off_cm - by, w.ground_off_cm + by);
+        w.ground_xy = xy;
+        if (carries) {
+          if (!w.on_trace) {
+            w.over_trace_cm = traces_low_cm();
+            w.on_trace = true;
+          }
+          w.over_trace_cm += (w.raw_bottom_cm - w.ground_off_cm - w.over_trace_cm) * share;
+        }
+      }
+    }
+  }
+  for (int i = 0; i < count(wheels_); ++i) {
+    ExecWheel &w = wheels_[i];
+    w.bottom_cm = w.raw_bottom_cm - (w.over_far ? bias_under(i, bias).y() : bias.x());
   }
 }
 
@@ -3270,9 +3369,13 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
       // faults: the two bands meet, so no landing stopped short is left pressing on until its
       // timeout.
       const bool near_side = w.bottom_cm <= t.landing_tolerance_cm + kTerrainToleranceCm;
+      // (Where the trace has found the ground, on the far side, over kGroundSeconds: one reading a
+      // few millimetres high would have the wheel down in the air. As traced, not taken to be low.)
+      const double under =
+          w.plane == 1 && w.ground_seen ? bias_under(i, bias).y() - w.ground_off_cm : lower;
       const bool on_traced = seen && !none &&
-                             lower >= -(t.landing_tolerance_cm + kTerrainToleranceCm) &&
-                             w.bottom_cm + lower <= kTouchCm;
+                             under >= -(t.landing_tolerance_cm + kTerrainToleranceCm) &&
+                             w.bottom_cm + under <= kTouchCm;
       const bool touch = w.bottom_cm <= kTouchCm || (near_side && on_traced);
       const bool leg_stopped = w.meas_vz > -kStallSpeedCmS;
       // Its set-down begun: the leg come down kPlantBegunCm from the highest it was since the
@@ -3703,8 +3806,8 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
       if (stage1_corner) {
         target = w.touch_z - (m_->preload(i) - pressed);
       } else if (!stage1) {
-        target = support_target(i, measure, ahead, ahead_cm, m_->preload(i), bias) + w.attitude_dz +
-                 w.preload_tilt_dz;
+        target = support_target(i, measure, ahead, ahead_cm, m_->preload(i), bias_under(i, bias)) +
+                 w.attitude_dz + w.preload_tilt_dz;
         if (ramp < 1.0) {
           target = ramped_target(i, w.stance_z, target, ramp, ahead);
         }
@@ -3717,15 +3820,16 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
         // Pressing its preload in over the load time.
         const double probe = min(m_->preload(i), kPlantProbeCm);
         const double press = lerp(probe, m_->preload(i), clamp(w.loading / kLoadSeconds, 0.0, 1.0));
-        target = support_target(i, measure, ahead, ahead_cm, press, bias) + w.attitude_dz +
-                 w.preload_tilt_dz;
+        target = support_target(i, measure, ahead, ahead_cm, press, bias_under(i, bias)) +
+                 w.attitude_dz + w.preload_tilt_dz;
         if (ramp < 1.0) {
           target = ramped_target(i, w.stance_z, target, ramp, ahead);
         }
       }
       break;
     case WheelState::PLANTING:
-      target = planting_target(i, measure, ahead_cm, bias, min(m_->preload(i), kPlantProbeCm));
+      target = planting_target(i, measure, ahead_cm, bias_under(i, bias),
+                               min(m_->preload(i), kPlantProbeCm));
       break;
     default: // Lifting, Clear, Held up
       if (w.stance_up) {
@@ -4688,8 +4792,8 @@ void Executor::tick_halted(const ExecMeasure &measure, LevelState &level, ExecCo
               ExecWheel &w = wheels_[i];
               w.plane = w.past_edge_cm > plan_.wheels[i].d_down ? 1 : 0;
               const double x = m_->is_centre(i) ? w.cmd_x : measure.legs[i].xz.x();
-              w.target_z =
-                  clamp_to_reach(i, x, planting_target(i, measure, 0.0, bias, m_->preload(i)));
+              w.target_z = clamp_to_reach(
+                  i, x, planting_target(i, measure, 0.0, bias_under(i, bias), m_->preload(i)));
               // Set down to stand on: its whole preload in.
               w.halt_press_cm = m_->preload(i);
               set_state(i, WheelState::PLANTING,
@@ -4740,7 +4844,8 @@ void Executor::tick_halted(const ExecMeasure &measure, LevelState &level, ExecCo
       } else {
         // On its way down: to the surface under it as the chassis now stands (it may settle as it
         // brakes), halt_press_cm in -- as the landing's target follows it while crossing.
-        w.target_z = clamp_to_reach(i, x, planting_target(i, measure, 0.0, bias, w.halt_press_cm));
+        w.target_z = clamp_to_reach(
+            i, x, planting_target(i, measure, 0.0, bias_under(i, bias), w.halt_press_cm));
       }
     }
     const bool setting_down = w.state == WheelState::PLANTING && !w.halt_held;
@@ -4908,6 +5013,12 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
   in_true.terrain.edge_point[2] += options.true_offset_cm.x();
   in_true.terrain.step_height_cm +=
       static_cast<float>(options.true_offset_cm.y() - options.true_offset_cm.x());
+  {
+    Plane &far_side = in_true.terrain.far_side;
+    const Vec3d from_edge = far_side.origin - in_true.terrain.edge_point;
+    far_side.origin[2] += dot(options.true_far_gradient, Vec2d(from_edge.x(), from_edge.y()));
+    far_side.gradient += options.true_far_gradient;
+  }
   const Terrain &true_t = in_true.terrain;
   const PlanModel m(in_true);
   const Tuning &t = in.tuning;

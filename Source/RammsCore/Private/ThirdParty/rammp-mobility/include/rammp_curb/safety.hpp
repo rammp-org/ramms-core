@@ -28,6 +28,7 @@ using monitor::kMarginReleaseCm;
 using monitor::kNumProbes;
 using monitor::kProbeAheadCm;
 using monitor::kSwingFaultCm;
+using monitor::kTerrainFaceBandCm;
 using monitor::kTerrainSeenCm;
 using monitor::kTerrainToleranceCm;
 using monitor::LegWatch;
