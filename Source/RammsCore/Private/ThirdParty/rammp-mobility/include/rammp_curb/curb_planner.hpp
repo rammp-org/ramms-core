@@ -31,11 +31,8 @@
  * that a planner, however it comes by its plans, does not send the robot where the model has it tip,
  * reach too far or set a wheel on the edge.
  *
- * All but per_wheel_planner's, which is plan_crossing as it is: it holds its plans to its own checks
- * as it makes them, and is not put to these, which find some of them wanting: a front or a rear
- * wheel's lift begun too late for how far the wheel goes forward as it rises (the slower the drive,
- * the more), and a seat too slow to be where the plan has it. The executor brakes for a late wheel,
- * and mostly crosses all the same (exec_dry_run).
+ * That goes for per_wheel_planner's too, which is plan_crossing: it puts each of its two grids' plans
+ * to them before it takes one, so that where one fails the other may do.
  */
 namespace rammp::curb {
 
@@ -57,8 +54,7 @@ public:
    * Every planner is given what plan_crossing takes care of by itself: an input that is none is
    * refused (problem); the seat is planned over the rider's share of its reach and then over the
    * whole (seat_reach_share), at the rider's height and then at the fallback's (seat_fallback); and
-   * a plan that check_plan or rehearse_plan finds something wrong with is refused
-   * (per_wheel_planner's is not put to them).
+   * a plan that check_plan or rehearse_plan finds something wrong with is refused (tested_plan).
    */
   CurbSchedule plan(const PlannerInput &in) const;
 
@@ -89,7 +85,7 @@ private:
   const char *name_;
   const char *help_;
   const CurbPlanner *next_ = nullptr;
-  /** It does what plan() does for a planner by itself, and its plans are not checked again. */
+  /** It does all that plan() does for a planner by itself: its plans are not tested again. */
   bool whole_ = false;
 };
 

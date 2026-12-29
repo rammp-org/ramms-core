@@ -47,7 +47,7 @@ A case is a line of `key=value`, a value with spaces in quotes. A key it does no
 | `ridge`, `ridge_past`, `kick_at`, `kick_pitch`, `kick_roll`, `seat_sag`, `drive_lag`, `lag_scale`, `stick` | The executor's other disturbances (`ExecDryRunOptions`) |
 | `dt` | The executor's tick (1/60 s) |
 | `exec=0`, `lines=1`, `trace=N` | Plan only; the plan's and the executor's lines too; a trace line every N ticks |
-| `check=1` | What is wrong with the plan by the library's two tests of one (`check_plan`, then `rehearse_plan`), which every planner's plans but `per-wheel`'s are put to anyway |
+| `check=1` | What the library's two tests of a plan (`check_plan`, then `rehearse_plan`) find wrong with it. Every planner's plans are put to them as they are made, so nothing: this is to see that it is so |
 
 The result has the plan's class and figures, `dry` (the plan followed open loop: `dry_run`) and `exec` (the executor closed round a kinematic robot: `exec_dry_run`).
 

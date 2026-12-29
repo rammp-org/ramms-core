@@ -910,6 +910,8 @@ void carry_touching_centres(const PlanModel &m, InstantQuery &q, std::uint32_t c
  * over_grid_budget of the other's finished valid plan -- and a plan whose
  * work is so over is not kept even where it finished: which grid stopped
  * when depends on the threads' timing, which plan is kept does not.
+ * Each grid's plan is put to the tests every planner's is (tested_plan) before it is one: what fails
+ * them is refused, saying what is wrong with it.
  * Pure: the same input gives the same plan (its lines may say how far the
  * other grid got).
  *

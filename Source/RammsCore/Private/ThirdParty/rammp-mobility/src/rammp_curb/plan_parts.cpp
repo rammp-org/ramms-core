@@ -34,6 +34,8 @@ constexpr double kSimDt = 0.01;
  * swing_clearance, and a first-order lag never quite arrives.
  */
 constexpr double kProfileToleranceCm = 0.25;
+/** A chassis coming down as a wheel lifts: how fast is taken over no less than this (s). */
+constexpr double kSinkSeconds = 0.15;
 /** A swing leg's command looks this far ahead (s) along its profile. */
 constexpr double kSwingLookSeconds = 0.3;
 /** The share of its speed the seat is planned to shift at: it gathers speed and slows down again. */
@@ -447,6 +449,13 @@ WheelMove wheel_move(const PlannerInput &in, const PlanModel &m, int leg, double
   g.z_land = m.support_z(leg, m.wheel_xy(leg, s_land, x_at(g.k_down, true)), true);
   g.z_top = max(g.z_plant, g.prof.max_over(s_up, s_land, ds));
   g.s_drop_from = s_land;
+  if (!m.is_centre(leg) && paths.b_planned) {
+    const double b = paths.b[g.k_up], x = m.corner_x(leg, g.z_plant - b);
+    for (int n = 0; n < count(g.forward); ++n) {
+      g.forward[n] =
+          m.corner_x(leg, lerp(g.z_plant, g.z_top, n / (count(g.forward) - 1.0)) - b) - x;
+    }
+  }
   // A crank that may turn only so fast: no faster on average over the move than turns it from
   // where it starts to where it ends (a corner's 4-bar table, at the chassis height planned
   // there).
@@ -477,29 +486,70 @@ WheelMove wheel_move(const PlannerInput &in, const PlanModel &m, int leg, double
   return g;
 }
 
-double lift_lead_seconds(const WheelMove &g, double v, double speed, const Tuning &t,
+double WheelMove::forward_at(double z) const {
+  const int last = count(forward) - 1;
+  const double at =
+      z_top > z_plant ? clamp((z - z_plant) / (z_top - z_plant), 0.0, 1.0) * last : 0.0;
+  const int n = min(static_cast<int>(at), last - 1);
+  return lerp(forward[n], forward[n + 1], at - n);
+}
+
+bool WheelMove::goes_forward() const {
+  return std::any_of(forward.begin(), forward.end(), [](double x) { return x > 0.0; });
+}
+
+LiftWay lift_way(const WheelMove &g, std::span<const double> v, std::span<const double> b,
+                 double seconds, double over_window, double sample_cm) {
+  LiftWay way;
+  way.over_window = over_window;
+  // (Its mean over that time, or what it is driven at as it comes there, if that is less.)
+  const double s = g.k_up * sample_cm;
+  const double mean = (s - travel_before(v, sample_cm, s, seconds)) / max(1e-3, seconds);
+  way.to_window = max(kMinTimingSpeed, min(mean, v[g.k_up]));
+  // The fastest it comes down on average from anywhere on the way to there (over no less than
+  // kSinkSeconds).
+  double time = 0.0;
+  for (int k = min(g.k_up, count(b) - 1); k > 0 && time < seconds;) {
+    time += sample_cm / max(kMinTimingSpeed, 0.5 * (v[k] + v[k - 1]));
+    --k;
+    way.sinking = max(way.sinking, (b[k] - b[g.k_up]) / max(kSinkSeconds, time));
+  }
+  return way;
+}
+
+double lift_lead_seconds(const WheelMove &g, const LiftWay &way, double speed, const Tuning &t,
                          double sample_cm) {
   // The wheel stands on its surface, its centre at z_plant; lifted, it must be over its clearance
   // profile from its window on. Its command rises to the most that profile asks over the window (a
-  // trapezoid at speed and leg_acceleration) and the wheel follows it a servo lag behind. How long
-  // before reaching the window must the lift begin?
+  // trapezoid at speed and leg_acceleration, over the chassis where that will be a servo lag on)
+  // and the wheel follows it a servo lag behind, going forward with its leg. How long before the
+  // robot has it at the window must the lift begin?
   const double tau = max(1e-3, static_cast<double>(t.servo_lag_seconds));
   const double accel = max(1.0, static_cast<double>(t.leg_acceleration));
   const double s_up = g.k_up * sample_cm, s_land = g.k_down * sample_cm;
   double lead = kLegSettleSeconds;
   if (g.z_top > g.z_plant) {
     auto clears = [&](double l) {
-      double c = g.z_plant, cv = 0.0, h = g.z_plant;
+      // (Its leg's: over a chassis this much higher than it is as the wheel comes to the window.)
+      auto chassis = [&](double time) { return way.sinking * (l - time); };
+      double c = g.z_plant - chassis(0.0), cv = 0.0, leg = c;
       for (double time = 0.0; time < l + 6.0; time += kSimDt) {
-        track_step(c, cv, g.z_top, speed, accel, kSimDt);
-        h += (c - h) * min(1.0, kSimDt / tau);
-        if (time + 1e-9 >= l) {
-          const double s = s_up + v * (time - l);
-          const double need = g.prof.at(min(s, s_land), sample_cm) - kProfileToleranceCm;
+        track_step(c, cv, g.z_top - chassis(time + tau), speed, accel, kSimDt);
+        leg += (c - leg) * min(1.0, kSimDt / tau);
+        const double h = leg + chassis(time);
+        const bool there = time + 1e-9 >= l;
+        // How far the robot has to go to have it at its window (less than none: past it); its leg
+        // may have it there before.
+        const double to_go = (there ? way.over_window : way.to_window) * (l - time);
+        if (there || g.forward_at(h) > to_go) {
+          const double s = s_up - to_go;
+          const double need =
+              min(g.z_top, g.prof.at(min(s, s_land), sample_cm)) - kProfileToleranceCm;
           if (h < need) {
             return false;
           }
-          if (s > s_land || h >= g.z_top - kProfileToleranceCm || v < kMinTimingSpeed) {
+          if (s > s_land || h >= g.z_top - kProfileToleranceCm ||
+              way.over_window < kMinTimingSpeed) {
             // Past the window, or at the top (it stays there), or
             // standing still at the window's edge, up in time.
             return true;
@@ -532,6 +582,11 @@ Rising rising(const PlanModel &m, int leg, const WheelMove &g, double d_up, doub
   auto x_at = [&](int k, double leg_z) {
     return m.is_centre(leg) ? paths.x[m.side(leg)][k] : m.corner_x(leg, leg_z);
   };
+  auto b_at = [&](double at) {
+    const double k = clamp(at / ds, 0.0, static_cast<double>(last));
+    const int below = min(static_cast<int>(k), max(0, last - 1));
+    return lerp(paths.b[below], paths.b[min(below + 1, last)], k - below);
+  };
   Rising out;
   double s = s_lift;
   // Its leg, in the chassis: from where the wheel stands. (c its command, h the wheel after it.)
@@ -547,9 +602,7 @@ Rising rising(const PlanModel &m, int leg, const WheelMove &g, double d_up, doub
   int rested_at = kNone;
   for (double time = 0.0; time < 60.0 && s <= s_land; time += kSimDt) {
     const int k = clamp(round_to_int(s / ds), 0, last);
-    const double b = lerp(paths.b[clamp(floor_to_int(s / ds), 0, last)],
-                          paths.b[clamp(floor_to_int(s / ds) + 1, 0, last)],
-                          clamp(s / ds - floor_to_int(s / ds), 0.0, 1.0));
+    const double b = b_at(s);
     const double x = x_at(k, h);
     const Vec2d at = m.wheel_xy(leg, s, x);
     if (m.distance_past(leg, s, x) >= d_up) {
@@ -560,7 +613,8 @@ Rising rising(const PlanModel &m, int leg, const WheelMove &g, double d_up, doub
     } else {
       out.over_ground = min(out.over_ground, h + b - m.support_z(leg, at, false));
     }
-    track_step(c, cv, max(g.z_top, g.z_plant) - b, speed, accel, kSimDt);
+    // (Aimed over the chassis where that will be a servo lag on, as the executor does.)
+    track_step(c, cv, max(g.z_top, g.z_plant) - b_at(s + v[k] * tau), speed, accel, kSimDt);
     h += (c - h) * min(1.0, kSimDt / tau);
     // (On, or resting at a planned stop meanwhile.)
     if (const int here = clamp(floor_to_int(s / ds + 1e-6), 0, last);

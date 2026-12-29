@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "rammp_curb/check_plan.hpp"
 #include "rammp_curb/plan_parts.hpp"
 #include "rammp_curb/speed_law.hpp"
 #include "rammp_curb/terrain_fit.hpp"
@@ -1921,6 +1922,10 @@ constexpr int kCapAfterLevelIn = 200;
  * (plan_seat), each timing the crossing at the last round's drive.
  */
 constexpr int kSeatDriveRounds = 4;
+/** Rounds more, each going half the way of the last two, where the seat could not follow those. */
+constexpr int kSeatHalvedRounds = 6;
+/** How far (cm) behind its planned path the seat may come, following it at the planned speed. */
+constexpr double kSeatFollowsCm = 0.5;
 /**
  * The drive's speed under the seat's shift, cm/s: rounds that change it
  * by no more than this anywhere have settled.
@@ -1975,10 +1980,29 @@ constexpr double kMergeFailCm = 12.0;
 constexpr double kGapMarginSeconds = 0.1;
 /** Lift and landing times are kept per speed to this (cm/s). */
 constexpr double kTimingSpeedStep = 0.5;
+/**
+ * A wheel's window may lie this far (cm) from where the plan has it for the heights found after,
+ * and its landing take this much longer (s): more, and both are found again (heights_in_time).
+ */
+constexpr double kWindowMovedCm = 1.0 + 1e-6;
+constexpr double kLandingLateSeconds = 0.05;
+/** The share of swing_clearance a rising wheel is over the edge by (check_plan asks 0.4). */
+constexpr double kPlannedRisingShare = 0.5;
+/** An eased lift is made faster where it props the chassis up by more (cm; kMostPropCm: refused). */
+constexpr double kPlannedPropCm = 4.0;
+/** How often the timing is found again for the heights, and a lift moved sooner by at least (s). */
+constexpr int kInTimeRounds = 4;
+constexpr double kLeastSoonerSeconds = 0.03;
+/** An eased lift too slow for the heights found after is made this much faster, until it is not. */
+constexpr double kHurriedLift = 1.2;
 /** No cap (cm/s). */
 constexpr double kNoCap = 1e9;
-/** Rounds of slowing for the seat's shift (plan_seat). */
-constexpr int kSeatPathRounds = 6;
+/**
+ * Rounds of slowing for the seat's shift (plan_seat), and past how many of them each slows it by
+ * more: a slow seat's shift begins the later the slower the robot goes, and takes many.
+ */
+constexpr int kSeatPathRounds = 16;
+constexpr int kSeatFineRounds = 4;
 
 enum class Fail : std::uint8_t {
   NONE,
@@ -2079,6 +2103,8 @@ private:
     std::vector<double> b;
     std::vector<double> b_lo;
     std::vector<double> b_hi;
+    /** How much sooner (s) than its lead each wheel's lift begins, for these heights (heights_in_time). */
+    double sooner[kMaxPlanLegs] = {};
     std::vector<double> margin;
     /** The seat's pivot fore/aft the pose was verified with (cm). */
     std::vector<double> seat_x;
@@ -2197,7 +2223,9 @@ private:
   /** The legs a drive stance holds up from the start, as p is timed. */
   std::uint32_t held_from_start_mask(const Plan &p) const;
   void compute_timing(Plan &p) const;
-  double lift_lead(const LegGeom &g, double v) const;
+  /** How long before its window the wheel's lift begins with p's speeds, at v over the window. */
+  double lift_lead(const Plan &p, const LegGeom &g, double v) const;
+  double lift_lead(const LegGeom &g, const LiftWay &way) const;
   double plant_time(int leg, const LegGeom &g, double v) const;
   double march_back(const Plan &p, double s, double seconds) const;
   /**
@@ -2207,9 +2235,9 @@ private:
   double level_in_start_s(const Plan &p) const;
   /**
    * The slowest rise (cm/s, kMinEasedLiftSpeed at least) that still
-   * clears the window with the lift begun lead s before it at speed v.
+   * clears the window with the lift begun lead s before it, the robot going that way.
    */
-  double slowest_lift_speed(const LegGeom &g, double v, double lead) const;
+  double slowest_lift_speed(const LegGeom &g, const LiftWay &way, double lead) const;
   /**
    * Which wheels are off the ground, on the far side and touching down at
    * each sample, from the wheels' events (s_lift_start .. SLoaded).
@@ -2223,6 +2251,8 @@ private:
    * reaches the level-in stays up. True when any lift was eased (the air masks rebuilt).
    */
   bool ease_lifts(Plan &p) const;
+  /** The eased lifts of p as fast as the heights found after ask of them, where that is faster. */
+  void hurry_eased_lifts(Plan &p) const;
   bool fix_seat(Plan &p) const;
   /**
    * The seat as it follows the instants' choices (fix_seat), the plan slowed where a pose needs it
@@ -2401,6 +2431,23 @@ private:
     return d >= d_up_[leg] && d < d_down_[leg];
   }
   bool height_path(Plan &p) const;
+  /**
+   * The chassis heights (cm, least and most) at which q's pose, taken at b, has every leg where it
+   * gets to from the stance in the level-in's time.
+   */
+  Vec2d level_in_heights(const InstantQuery &q, double b) const;
+  /**
+   * height_path, and p's lifts and landings timed for the heights it finds: where one is late with
+   * them, timed again with them and the heights found again.
+   */
+  bool heights_in_time(Plan &p) const;
+  /**
+   * Which wheel is late, or not over its window where p has it, with p's own paths and speeds --
+   * the chassis' heights last found moved it, or its leg has the chassis coming down to take up:
+   * kNone none. out_short: how far short of clear of the edge it is lifted (cm; none: 0), and
+   * out_why what it is.
+   */
+  int late_wheel(const Plan &p, double *out_short = nullptr, std::string *out_why = nullptr) const;
   bool verify_plan(Plan &p) const;
   void settle(Plan &p) const;
   /**
@@ -3026,23 +3073,24 @@ void Planner::passes(Plan &p) const {
   for (int k = num_s_ - 2; k >= 0; --k) {
     p.v[k] = min(p.v[k], sqrt(p.v[k + 1] * p.v[k + 1] + 2.0 * dec * ds_));
   }
-  // Smoothed over speed_smoothing_cm: the least over each window, then that averaged over it. Every
-  // sample's window holds each sample that its average draws on, so the result is nowhere above the
-  // speed it smooths.
+  // Smoothed over speed_smoothing_cm: the least over each window, then that averaged over it: never
+  // above the speed it smooths. (A window reaches back no further than half way to where the robot
+  // sets off: with that in it the least is the speed there, from rest a crawl for half a window.)
   const int half = round_to_int(0.5 * static_cast<double>(t_.speed_smoothing_cm) / ds_);
   if (half > 0 && !stops) {
+    auto first = [half](int k) { return max(k - half, (k + 1) / 2); };
     std::vector<double> least;
     least.resize(num_s_);
     for (int k = 0; k < num_s_; ++k) {
       double l = p.v[k];
-      for (int j = max(0, k - half); j <= min(num_s_ - 1, k + half); ++j) {
+      for (int j = first(k); j <= min(num_s_ - 1, k + half); ++j) {
         l = min(l, p.v[j]);
       }
       least[k] = l;
     }
     for (int k = 0; k < num_s_; ++k) {
       double sum = 0.0;
-      const int a = max(0, k - half), b = min(num_s_ - 1, k + half);
+      const int a = first(k), b = min(num_s_ - 1, k + half);
       for (int j = a; j <= b; ++j) {
         sum += least[j];
       }
@@ -3080,6 +3128,7 @@ void Planner::compute_geometry(Plan &p) const {
                              g.speed_up,
                              g.speed_down};
     g.key = hash64(g.prof.z.data(), g.prof.z.size() * sizeof(double), hash64(head, sizeof(head)));
+    g.key = hash64(g.forward.data(), sizeof(g.forward), g.key);
   }
   time_geometry_ += clock_seconds() - started;
 }
@@ -3122,26 +3171,49 @@ void Planner::compute_static_masks(Plan &p) const {
   }
 }
 
-double Planner::lift_lead(const LegGeom &g, double v) const {
-  const int key = round_to_int(v / kTimingSpeedStep);
-  const std::uint64_t memo =
-      g.key ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(key)) * 0x9E3779B97F4A7C15ull);
+double Planner::lift_lead(const Plan &p, const LegGeom &g, double v) const {
+  // At v all the way at first, then as the robot goes over the time that takes, once that is known:
+  // a wheel its leg takes forward as it rises comes to its window the sooner the slower the robot
+  // is driven, and a leg has a chassis coming down to take up as well.
+  double lead = lift_lead(g, {v, v, 0.0});
+  for (int again = 0; again < 2; ++again) {
+    const LiftWay way = lift_way(
+        g, p.v, p.built ? std::span<const double>(p.b) : std::span<const double>(), lead, v, ds_);
+    if (way.sinking <= 0.0 && !g.goes_forward()) {
+      break;
+    }
+    const double longer = max(lead, lift_lead(g, way));
+    if (longer <= lead + 1e-3) {
+      break;
+    }
+    lead = longer;
+  }
+  return lead;
+}
+
+double Planner::lift_lead(const LegGeom &g, const LiftWay &way) const {
+  // (In steps: the speed over the window to the nearest, the others to the side that takes longer.)
+  const int over = round_to_int(way.over_window / kTimingSpeedStep);
+  const int to = clamp(floor_to_int(way.to_window / kTimingSpeedStep + 1e-6), 1, max(1, over));
+  const int sinking = ceil_to_int(way.sinking / kTimingSpeedStep - 1e-6);
+  const int steps[3] = {over, to, sinking};
+  const std::uint64_t memo = hash64(steps, sizeof(steps), g.key);
   if (const double *found = find_in(lift_memo_, memo)) {
     return *found;
   }
   if (const double *found = parent_ ? find_in(parent_->lift_memo_, memo) : nullptr) {
     return *found;
   }
-  v = key * kTimingSpeedStep;
   const double lead = lift_lead_seconds(
-      g, v, g.speed_up > 0.0 ? g.speed_up : max(1.0, static_cast<double>(t_.leg_speed)), t_, ds_);
+      g, {to * kTimingSpeedStep, over * kTimingSpeedStep, sinking * kTimingSpeedStep},
+      g.speed_up > 0.0 ? g.speed_up : max(1.0, static_cast<double>(t_.leg_speed)), t_, ds_);
   lift_memo_[memo] = lead;
   return lead;
 }
 
-double Planner::slowest_lift_speed(const LegGeom &g, double v, double lead) const {
+double Planner::slowest_lift_speed(const LegGeom &g, const LiftWay &way, double lead) const {
   const double fast = g.speed_up > 0.0 ? g.speed_up : max(1.0, static_cast<double>(t_.leg_speed));
-  auto lead_at = [&](double speed) { return lift_lead_seconds(g, v, speed, t_, ds_); };
+  auto lead_at = [&](double speed) { return lift_lead_seconds(g, way, speed, t_, ds_); };
   double lo = min(kMinEasedLiftSpeed, fast), hi = fast;
   if (lead_at(lo) <= lead) {
     return lo;
@@ -3199,7 +3271,7 @@ void Planner::compute_timing(Plan &p) const {
     // of the window with the wheel still down. The executor caps the speed there as if the lift
     // might not happen, and a lift timed only to be clear by the window has it brake every
     // hand-off.
-    w.t_lift = lift_lead(g, v_up);
+    w.t_lift = lift_lead(p, g, v_up) + p.sooner[i];
     if (t_.braking_deceleration > 0.0f) {
       w.t_lift = max(w.t_lift, brake_lead_seconds(v_up, kDriveLagSeconds, t_));
     }
@@ -3315,8 +3387,10 @@ void Planner::drive_seat_path(const Plan &p, int k0, double x0, std::span<const 
   const std::vector<double> &v_plan = count(p.v_no_fore) == num_s_ ? p.v_no_fore : p.v;
   const double fast = seat_shift_speed(false), fast_aft = seat_shift_speed(true);
   const double accel = seat.shift_accel_cm_s2;
+  // (By no more than the seat shifts at, though its bands to come may ask more of it than that.)
+  const double most_slowed = min(fast, seat.fore_slow_down_cm_s);
   auto drive = [&](double v, double rate) {
-    return rate > 0.0 ? min(v, max(floor_, cruise_ - min(rate, seat.fore_slow_down_cm_s))) : v;
+    return rate > 0.0 ? min(v, max(floor_, cruise_ - min(rate, most_slowed))) : v;
   };
   out_path.assign(num_s_, x0);
   out_fore.assign(num_s_, kNoCap);
@@ -3378,12 +3452,26 @@ bool Planner::plan_seat_pass(Plan &p, bool drive) const {
     p.first_fail = first_fail_of(p);
     return is_ok(p);
   };
+  // The seat can follow path as fast as it shifts, at the speeds as they are now.
+  auto follows = [&](const std::vector<double> &path) {
+    double x = path[k0];
+    for (int k = k0 + 1; k < num_s_; ++k) {
+      const double dt =
+          ds_ / max(kMinTimingSpeed, max(p.v[k], p.v[k - 1])) + dwell_seconds(p, k - 1);
+      x += clamp(path[k] - x, -seat_shift_speed(true) * dt, seat_shift_speed(false) * dt);
+      if (abs(path[k] - x) > kSeatFollowsCm) {
+        return false;
+      }
+    }
+    return true;
+  };
   // The bands and choices are the free seat's at these speeds.
   if (!reverify(false)) {
     return false;
   }
   int drive_rounds = 0;
-  for (int round = 0; round < kSeatPathRounds + (drive ? kSeatDriveRounds : 0) && !stopped();
+  for (int round = 0;
+       round < kSeatPathRounds + (drive ? kSeatDriveRounds + kSeatHalvedRounds : 0) && !stopped();
        ++round) {
     // How far the seat may move from sample k - 1 to k.
     // (Forward, Step; aft, step_aft: seat_shift_speed.)
@@ -3462,13 +3550,18 @@ bool Planner::plan_seat_pass(Plan &p, bool drive) const {
         }
         if (!settled) {
           // Timed at this round's drive: with rounds to go, the seat found again at it; on the
-          // last, this seat kept where it verifies at it (the rounds can swing a sample or two
-          // about where the seat sets off).
+          // last, this seat kept where it can be followed and verifies at it (the rounds can swing
+          // a sample or two about where the seat sets off). Where it cannot be, they swing by more
+          // than that: on, by half as much each time.
+          for (int k = 0; k < num_s_ && drive_rounds >= kSeatDriveRounds; ++k) {
+            const double cap = 0.5 * (min(fore[k], cruise_) + min(p.fore_cap[k], cruise_));
+            fore[k] = cap < cruise_ - 1e-6 ? cap : kNoCap;
+          }
           p.fore_cap = std::move(fore);
           speed_envelope(p);
-          p.height_ok = height_path(p);
-          if (++drive_rounds < kSeatDriveRounds) {
-            if (!reverify(false)) {
+          p.height_ok = heights_in_time(p);
+          if (++drive_rounds < kSeatDriveRounds || !follows(path)) {
+            if (drive_rounds >= kSeatDriveRounds + kSeatHalvedRounds || !reverify(false)) {
               return false;
             }
             continue;
@@ -3506,11 +3599,11 @@ bool Planner::plan_seat_pass(Plan &p, bool drive) const {
         }
         if (released) {
           speed_envelope(p);
-          p.height_ok = height_path(p);
-          if (!reverify(true)) {
+          p.height_ok = heights_in_time(p);
+          if (!reverify(true) || !follows(p.seat_fix)) {
             p.seat_cap = kept;
             speed_envelope(p);
-            p.height_ok = height_path(p);
+            p.height_ok = heights_in_time(p);
             if (!reverify(true)) {
               p.seat_fix.clear();
               p.seat_planned = false;
@@ -3555,7 +3648,7 @@ bool Planner::plan_seat_pass(Plan &p, bool drive) const {
     if (seconds <= 1e-6) {
       return false;
     }
-    const double cap = 0.95 * run / seconds;
+    const double cap = (round < kSeatFineRounds ? 0.95 : 0.85) * run / seconds;
     bool new_ = false;
     for (int k = ka; k <= kb; ++k) {
       if (p.seat_cap[k] > cap + 1e-6) {
@@ -3570,7 +3663,7 @@ bool Planner::plan_seat_pass(Plan &p, bool drive) const {
                           "cm) slows them to %.1f cm/s",
                           p.name, dist, from, to, s_at(ka), s_at(kb), cap));
     speed_envelope(p);
-    p.height_ok = height_path(p);
+    p.height_ok = heights_in_time(p);
     if (!reverify(false)) {
       return false;
     }
@@ -3654,8 +3747,9 @@ bool Planner::ease_lifts(Plan &p) const {
     // The lead from there, the slowest rise that still clears the window with it -- and, where that
     // rise is the least allowed, only the lead it needs.
     const double lead = seconds_between(p, ke, index(w.s_clear));
-    const double speed = slowest_lift_speed(g, v_up, lead);
-    double need = lift_lead_seconds(g, v_up, speed, t_, ds_);
+    const LiftWay way = lift_way(g, p.v, p.b, lead, v_up, ds_);
+    const double speed = slowest_lift_speed(g, way, lead);
+    double need = lift_lead_seconds(g, way, speed, t_, ds_) + p.sooner[i];
     if (t_.braking_deceleration > 0.0f) {
       need = max(need, brake_lead_seconds(v_up, kDriveLagSeconds, t_));
     }
@@ -3697,14 +3791,33 @@ bool Planner::ease_lifts(Plan &p) const {
   return any;
 }
 
+void Planner::hurry_eased_lifts(Plan &p) const {
+  const PlanPaths paths{{p.x[0], p.x[1]}, p.b, true, ds_};
+  for (int i = 0; i < n_; ++i) {
+    WheelPlan &w = p.wheels[i];
+    if (w.held_from_start || w.lift_speed <= 0.0) {
+      continue;
+    }
+    const WheelMove g = wheel_move(in_, m_, i, d_up_[i], d_down_[i], paths);
+    auto lags = [&] {
+      const Rising up = rising(m_, i, g, d_up_[i], w.s_lift_start, w.lift_speed, p.v, paths);
+      return up.over_edge < kPlannedRisingShare * t_.swing_clearance ||
+             up.over_ground < -kPlannedPropCm;
+    };
+    while (w.lift_speed < g.speed_up && lags()) {
+      w.lift_speed = min(g.speed_up, kHurriedLift * w.lift_speed);
+    }
+  }
+}
+
 void Planner::output_eased(const Plan &plan, PlanClass plan_class, CurbSchedule &out) const {
   const double started = clock_seconds();
   const OnExit at_end2([&] { time_output_ += clock_seconds() - started; });
   // The seat planned at its own speed, where a path verifies; else each instant's own choice, as
   // before. (A plan the level search weighed with its seat has it already, or has none to plan.)
   Plan seated;
-  if (!plan.seat_weighed && (plan_class == PlanClass::LEVEL || plan_class == PlanClass::TILT) &&
-      seat_path_on() && in_.model.seat.shifts()) {
+  if (!plan.seat_weighed && plan_class != PlanClass::REFUSED && seat_path_on() &&
+      in_.model.seat.shifts()) {
     seated = plan;
     if (!plan_seat(seated)) {
       seated = Plan();
@@ -3720,6 +3833,7 @@ void Planner::output_eased(const Plan &plan, PlanClass plan_class, CurbSchedule 
       e.why_at.clear();
       e.fail_why.clear();
       e.height_ok = height_path(e);
+      hurry_eased_lifts(e);
       verify_plan(e);
       e.first_fail = first_fail_of(e);
       if (is_ok(e)) {
@@ -5107,8 +5221,17 @@ bool Planner::height_path(Plan &p) const {
       const double mid = 0.5 * (lo + hi);
       lo = hi = mid;
     }
-    bands[c] = Vec2d(lo, hi);
     wish[c] = 0.5 * (lo + hi);
+    if (c == 0) {
+      // (What every leg reaches from where it stands in the level-in's time, where any of it is.)
+      const Vec2d reached = level_in_heights(q, wish[c]);
+      if (max(lo, reached.x()) <= min(hi, reached.y())) {
+        lo = max(lo, reached.x());
+        hi = min(hi, reached.y());
+        wish[c] = clamp(wish[c], lo, hi);
+      }
+    }
+    bands[c] = Vec2d(lo, hi);
     if (q.touching != 0) {
       // A leg touching down bounds the chassis from above only where it
       // must reach: the path aims where it would without it, kept inside.
@@ -5363,6 +5486,103 @@ void Planner::settle(Plan &p) const {
   }
 }
 
+Vec2d Planner::level_in_heights(const InstantQuery &q, double b) const {
+  const double speed = max(1.0, static_cast<double>(t_.leg_speed));
+  const double accel = max(1.0, static_cast<double>(t_.leg_acceleration));
+  // The most a leg moves in the level-in's time, from rest to rest.
+  double most = 0.0, too_far = speed * level_in_seconds_;
+  for (int n = 0; n < 20; ++n) {
+    const double mid = 0.5 * (most + too_far);
+    (s_curve_seconds(mid, speed, accel) <= level_in_seconds_ ? most : too_far) = mid;
+  }
+  ++work_;
+  const InstantResult r = m_.evaluate(q, b);
+  Vec2d out(-std::numeric_limits<double>::max(), std::numeric_limits<double>::max());
+  for (int i = 0; i < n_; ++i) {
+    // (A chassis higher by some has every leg lower by that.)
+    const double same = b + r.leg_z[i] - in_.legs[i].measured.y();
+    out = Vec2d(max(out.x(), same - most), min(out.y(), same + most));
+  }
+  return out;
+}
+
+int Planner::late_wheel(const Plan &p, double *out_short, std::string *out_why) const {
+  std::vector<double> rests;
+  if (p.stops > 0) {
+    rests.resize(num_s_);
+    for (int k = 0; k < num_s_; ++k) {
+      rests[k] = dwell_seconds(p, k);
+    }
+  }
+  const PlanPaths paths{{p.x[0], p.x[1]}, p.b, true, ds_, rests};
+  for (int i = 0; i < n_; ++i) {
+    const WheelPlan &w = p.wheels[i];
+    const WheelMove g = wheel_move(in_, m_, i, d_up_[i], d_down_[i], paths);
+    double v_drop = 0.0;
+    for (int k = index(g.s_drop_from); k <= g.k_down; ++k) {
+      v_drop = max(v_drop, p.v[k]);
+    }
+    std::string why;
+    double lacks = 0.0;
+    if (s_at(g.k_up) < w.s_clear - kWindowMovedCm || s_at(g.k_down) > w.s_land + kWindowMovedCm) {
+      why = text("the '%s' wheel is in its window from %.1f to %.1f cm, not from %.1f to %.1f",
+                 leg_name(i), s_at(g.k_up), s_at(g.k_down), w.s_clear, w.s_land);
+    } else if (landing_seconds(g, v_drop, m_.preload(i), t_, ds_) >
+               w.t_plant + kLandingLateSeconds) {
+      why =
+          text("the '%s' wheel is not down in the %.2f s its landing has", leg_name(i), w.t_plant);
+    } else if (!w.held_from_start) {
+      const double speed = w.lift_speed > 0.0 ? min(w.lift_speed, g.speed_up) : g.speed_up;
+      const Rising up = rising(m_, i, g, d_up_[i], w.s_lift_start, speed, p.v, paths);
+      lacks = kPlannedRisingShare * t_.swing_clearance - up.over_edge;
+      if (lacks > 1e-6) {
+        why = text("the '%s' wheel, lifted at %.1f cm, comes over the edge with %.2f cm to spare",
+                   leg_name(i), w.s_lift_start, up.over_edge);
+      } else if (up.over_ground < -kMostPropCm) {
+        why = text("the '%s' wheel, lifted at %.1f cm, holds the chassis %.1f cm up", leg_name(i),
+                   w.s_lift_start, -up.over_ground);
+      }
+    }
+    if (!why.empty()) {
+      if (out_short) {
+        *out_short = max(0.0, lacks);
+      }
+      if (out_why) {
+        *out_why = why;
+      }
+      return i;
+    }
+  }
+  return kNone;
+}
+
+bool Planner::heights_in_time(Plan &p) const {
+  bool ok = height_path(p);
+  for (int again = 0; again < kInTimeRounds && ok && !stopped(); ++again) {
+    double lacks = 0.0;
+    const int late = late_wheel(p, &lacks);
+    if (late == kNone) {
+      break;
+    }
+    // Its window where these heights have it, its lead with the chassis going as they do, and
+    // sooner by what it still lacks where that alone was not enough.
+    if (again > 0 && lacks > 0.0) {
+      p.sooner[late] += max(kLeastSoonerSeconds, lacks / max(1.0, p.geom[late].speed_up));
+    }
+    p.built = true;
+    compute_geometry(p);
+    passes(p);
+    compute_timing(p);
+    ok = height_path(p);
+    if (!ok) {
+      // (Off the ground together with one it may not be, now that it lifts sooner: slowed for it.)
+      speed_envelope(p);
+      ok = height_path(p);
+    }
+  }
+  return ok;
+}
+
 bool Planner::verify_plan(Plan &p) const {
   const double started = clock_seconds();
   const int k0 = index(level_from_s_);
@@ -5563,6 +5783,13 @@ bool Planner::verify_plan(Plan &p) const {
       break;
     }
   }
+  // Every wheel up in time, and down, with the paths, heights and speeds as they are.
+  if (ok) {
+    std::string why;
+    if (const int late = late_wheel(p, nullptr, &why); late != kNone) {
+      fail(clamp(index(p.wheels[late].s_clear), k0, num_s_ - 1), why);
+    }
+  }
   // The level-in, from the drive stance to the first level pose: its
   // least margin by a straight move (reported).
   measure_level_in(p);
@@ -5594,7 +5821,7 @@ void Planner::evaluate(Plan &p, bool search_x, bool joint) const {
     p.built = true;
   }
   speed_envelope(p);
-  p.height_ok = height_path(p);
+  p.height_ok = heights_in_time(p);
   verify_plan(p);
   p.first_fail = first_fail_of(p);
   if (joint && search_x && !is_ok(p) && centre_[0] != kNone && centre_[1] != kNone) {
@@ -5611,7 +5838,7 @@ void Planner::evaluate(Plan &p, bool search_x, bool joint) const {
       j.height_ok = height_path(j);
     }
     speed_envelope(j);
-    j.height_ok = height_path(j);
+    j.height_ok = heights_in_time(j);
     verify_plan(j);
     j.first_fail = first_fail_of(j);
     // Kept only where it finds a level plan: a plan that still fails is a base for the tilt and the
@@ -5928,7 +6155,7 @@ bool Planner::tilt_plan(const Plan &base, std::span<const IndexRange> ranges,
           q.fail[k] = Fail::NONE;
         }
       }
-      q.height_ok = height_path(q);
+      q.height_ok = heights_in_time(q);
       verify_plan(q);
       q.first_fail = first_fail_of(q);
       last = q;
@@ -5946,7 +6173,7 @@ bool Planner::tilt_plan(const Plan &base, std::span<const IndexRange> ranges,
               g.fail[k] =
                   g.fail[k] == Fail::HEIGHT || g.fail[k] == Fail::VERIFY ? Fail::NONE : g.fail[k];
             }
-            g.height_ok = height_path(g);
+            g.height_ok = heights_in_time(g);
             verify_plan(g);
             g.first_fail = first_fail_of(g);
             if (is_ok(g)) {
@@ -7140,8 +7367,13 @@ CurbSchedule Planner::run() {
     }
     return ha.z() > hb.z() + 0.05;
   };
+  // A plan whose seat does not get along with it in time is kept only for want of one whose does.
+  auto unseated = [](const Plan &p) { return p.seat_weighed && !p.seat_planned; };
+  auto only_seated = [&](const Plan &a, const Plan &b) {
+    return is_ok(a) && is_ok(b) && !unseated(a) && unseated(b);
+  };
   auto enough = [&](const Plan &p) {
-    return is_ok(p) && (!prefer_floor_on() || p.v_floor >= preferred_floor - 0.05);
+    return is_ok(p) && !unseated(p) && (!prefer_floor_on() || p.v_floor >= preferred_floor - 0.05);
   };
   // A level plan weighed with its seat planned (SeatChoice), as output_eased would run it: its
   // floor is then the crossing's as the robot runs it, the drive slowed under the seat's forward
@@ -7209,7 +7441,10 @@ CurbSchedule Planner::run() {
     bool better = !have_best;
     if (!better) {
       const bool a = is_ok(p), b = is_ok(best);
-      better = a != b ? a : (a ? level_better(p, best) : p.fails_less_than(best));
+      better = a != b                               ? a
+               : a && unseated(p) != unseated(best) ? only_seated(p, best)
+               : a                                  ? level_better(p, best)
+                                                    : p.fails_less_than(best);
     }
     if (better && may_keep) {
       best = p;
@@ -7267,7 +7502,7 @@ CurbSchedule Planner::run() {
         continue;
       }
       pl.speed_envelope(p);
-      p.height_ok = pl.height_path(p);
+      p.height_ok = pl.heights_in_time(p);
       pl.verify_plan(p);
       p.first_fail = pl.first_fail_of(p);
       p.name = text("%s %+.0f/%+.0f/%+.0f/%+.0f%s%s", label, failed_at.xf, failed_at.x_lift,
@@ -7493,8 +7728,13 @@ CurbSchedule Planner::run() {
         if (!is_ok(held)) {
           continue;
         }
+        if (unseated(held) && !unseated(best)) {
+          pl.tried_.push_back(
+              text("%s: its seat did not plan, and %s's did: not kept", held.name, best.name));
+          continue;
+        }
         const double mine = pl.low_margin_cm(held, near_side);
-        if (mine > near_best + kHandOffNearMarginExtraCm) {
+        if (mine > near_best + kHandOffNearMarginExtraCm && !(unseated(best) && !unseated(held))) {
           pl.tried_.push_back(text("%s stands within %.1f cm of the margin's floor over %.0f cm of "
                                    "travel against %s's %.0f: not kept",
                                    held.name, kHandOffNearMarginCm, mine, best.name, near_best));
@@ -7550,11 +7790,15 @@ CurbSchedule Planner::run() {
     const double best_s = crossing(best);
     auto keeps = [&](const Plan &h) {
       return h.v_floor >= share * best.v_floor - 1e-6 || crossing(h) <= best_s + 1e-6 ||
-             (best.seat_weighed && !best.seat_planned && h.seat_planned);
+             (unseated(best) && !unseated(h));
     };
     int quickest = kNone;
     for (int pass = 0; pass < 2 && quickest == kNone; ++pass) {
       for (int h = 0; h < count(held_ok); ++h) {
+        if (unseated(held_ok[h]) && std::any_of(held_ok.begin(), held_ok.end(),
+                                                [&](const Plan &p) { return !unseated(p); })) {
+          continue;
+        }
         if ((pass == 1 || keeps(held_ok[h])) &&
             (quickest == kNone || crossing(held_ok[h]) < crossing(held_ok[quickest]) - 1e-6)) {
           quickest = h;
@@ -7567,7 +7811,7 @@ CurbSchedule Planner::run() {
       fastest = std::move(held_ok[quickest]);
     }
     const double held_s = any ? crossing(fastest) : 0.0;
-    const bool honest = best.seat_weighed && !best.seat_planned && any && fastest.seat_planned;
+    const bool honest = unseated(best) && any && !unseated(fastest);
     if (any) {
       tried_.push_back(
           text("%s: crossing %.2f s (%s: %.2f s)", fastest.name, held_s, best.name, best_s));
@@ -7651,7 +7895,7 @@ CurbSchedule Planner::run() {
         held.fail[k] = held.fail[k] == Fail::HEIGHT || held.fail[k] == Fail::VERIFY ? Fail::NONE
                                                                                     : held.fail[k];
       }
-      held.height_ok = height_path(held);
+      held.height_ok = heights_in_time(held);
       verify_plan(held);
       held.first_fail = first_fail_of(held);
       held.name = tilt.name + " held";
@@ -7810,10 +8054,11 @@ CurbSchedule Planner::run() {
       }
       // (Planned again held all the same where it planned level: hold_kept
       // judges the held plan by its own margins.)
-      const bool fast = hand_off()
-                            ? (hand_off_keeps || !have_best || !is_ok(best))
-                            : (!have_best || !is_ok(best) ||
-                               kept.v_floor >= planted_walk_floor_share() * best.v_floor - 1e-6);
+      const bool fast =
+          !have_best || !is_ok(best) || only_seated(kept, best) ||
+          (!only_seated(best, kept) &&
+           (hand_off() ? hand_off_keeps
+                       : kept.v_floor >= planted_walk_floor_share() * best.v_floor - 1e-6));
       offer(kept, fast || !is_ok(kept) || !seat_choice);
       if (is_ok(kept) && fast) {
         if (best.name != kept.name) {
@@ -7844,7 +8089,8 @@ CurbSchedule Planner::run() {
         })) {
       with_seat(up);
       const bool faster =
-          is_ok(up) && (!have_best || !is_ok(best) || up.v_floor > best.v_floor + 0.25);
+          is_ok(up) && (!have_best || !is_ok(best) || only_seated(up, best) ||
+                        (!only_seated(best, up) && up.v_floor > best.v_floor + 0.25));
       offer(up, /*may_keep=*/false);
       if (faster) {
         tried_.push_back(text("kept %s: level, floor %.1f cm/s, its centre wheels walking %.1f cm "
@@ -7936,7 +8182,7 @@ CurbSchedule Planner::run() {
       for (const int c : level) {
         const Plan &l = candidates[c];
         const double walk_cm = planted_walk_cm(l);
-        if (l.v_floor >= share * fastest - 1e-6 && walk_cm < least - 0.5) {
+        if (l.v_floor >= share * fastest - 1e-6 && walk_cm < least - 0.5 && !only_seated(best, l)) {
           least = walk_cm;
           calmest = &l;
         }
@@ -8386,7 +8632,8 @@ static CurbSchedule plan_crossing_on(const PlannerInput &in,
       const double started = clock_seconds();
       parallel_for(2, [&](int i) {
         Planner p(inputs[i], &race, i, give_up);
-        plans[i] = p.run();
+        // (Put to the tests before the other grid is told of it: one refused stops no other.)
+        plans[i] = tested_plan(in, p.run());
         race.publish(i, plans[i]);
       });
       const double wall = 1000.0 * (clock_seconds() - started);
@@ -8425,11 +8672,11 @@ static CurbSchedule plan_crossing_on(const PlannerInput &in,
     PlannerInput anchored = in;
     if (anchor_plan_origin(anchored, 1.0, setting_anchor_phase.get())) {
       Planner p(anchored, nullptr, 0, give_up);
-      return p.run();
+      return tested_plan(in, p.run());
     }
   }
   Planner p(in, nullptr, 0, give_up);
-  return p.run();
+  return tested_plan(in, p.run());
 }
 
 /**
