@@ -2476,6 +2476,17 @@ void URammsCurbNegotiationController::EnsureFiveBarGrids()
 	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': the 5-bar reach grids took %.1f ms"), *GetNameSafe(GetOwner()), FiveBarGrids->build_ms);
 }
 
+TArray<FName> URammsCurbNegotiationController::GetPlannerNames()
+{
+	TArray<FName> Names;
+	for (const rammp::curb::CurbPlanner* P = rammp::curb::CurbPlanner::first(); P; P = P->next())
+	{
+		Names.Add(FName(*RammsCurb::FromLib(std::string(P->name()))));
+	}
+	Names.Sort([](const FName& A, const FName& B) { return A.ToString() < B.ToString(); });
+	return Names;
+}
+
 bool URammsCurbNegotiationController::PlanPerWheel(const FRammsCurbProfile& Profile, FString& OutReason)
 {
 	DropPerWheelPlan();
@@ -2490,7 +2501,7 @@ bool URammsCurbNegotiationController::PlanPerWheel(const FRammsCurbProfile& Prof
 	{
 		UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': %s"), *GetNameSafe(GetOwner()), *DumpNote);
 	}
-	*Schedule = rammp::curb::plan_crossing(In);
+	*Schedule = CrossingPlanner->plan(In);
 	// (A look at a crossing, CheckFeasibility: not a run's.)
 	AdoptSeatHeight(*Schedule, /*bForRun=*/false);
 	AdoptSchedule();
@@ -2516,7 +2527,7 @@ bool URammsCurbNegotiationController::StartReplan(const FRammsCurbProfile& Profi
 	{
 		return false;
 	}
-	ReplanTask->launch(In);
+	ReplanTask->launch(In, *CrossingPlanner);
 	SayIfHeld(*ReplanTask);
 	ReplanGeneration = ++PlanGeneration;
 	OutReason = TEXT("re-planning off the game thread");
@@ -2639,6 +2650,17 @@ bool URammsCurbNegotiationController::FiveBarTurnsAt(const FLegState& State, con
 
 bool URammsCurbNegotiationController::PreparePerWheel(const FRammsCurbProfile& Profile, rammp::curb::PlannerInput& In, FString& OutReason)
 {
+	CrossingPlanner = Planner.IsNone() ? &rammp::curb::per_wheel_planner() : rammp::curb::CurbPlanner::find(RammsCurb::ToLib(Planner));
+	if (!CrossingPlanner)
+	{
+		FString There;
+		for (const FName& Name : GetPlannerNames())
+		{
+			There += (There.IsEmpty() ? TEXT("") : TEXT(", ")) + Name.ToString();
+		}
+		OutReason = FString::Printf(TEXT("there is no curb planner '%s' (Planner): there are %s"), *Planner.ToString(), *There);
+		return false;
+	}
 	const bool	bTerrain = Profile.Terrain.bValid;
 	const float StepHeight = bTerrain ? Profile.Terrain.StepHeightCm : Profile.StepHeightCm;
 	if (!FMath::IsFinite(StepHeight) || !FMath::IsFinite(Profile.EdgeDistanceCm) || !FMath::IsFinite(Profile.ApproachAngleDeg))
@@ -6990,7 +7012,7 @@ bool URammsCurbNegotiationController::BeginPerWheel(const FRammsCurbProfile& Pro
 	// refusal naming the binding wheel -- which comes on a later tick
 	// (TakeCrossingPlan).
 	*CrossingInput = In;
-	ReplanTask->launch(In);
+	ReplanTask->launch(In, *CrossingPlanner);
 	SayIfHeld(*ReplanTask);
 	ReplanGeneration = ++PlanGeneration;
 	PlanLines.Reset();
@@ -7234,13 +7256,13 @@ void URammsCurbNegotiationController::TakeCrossingPlan()
 
 void URammsCurbNegotiationController::LaunchPerWheelReplan(const FString& Why)
 {
-	if (!ReplanTask || !ReplanInput)
+	if (!ReplanTask || !ReplanInput || !CrossingPlanner)
 	{
 		return;
 	}
 	FillPlannerInput(*ReplanInput);
 	ReplanTerrain = ActiveTerrain;
-	ReplanTask->launch(*ReplanInput);
+	ReplanTask->launch(*ReplanInput, *CrossingPlanner);
 	SayIfHeld(*ReplanTask);
 	ReplanGeneration = ++PlanGeneration;
 	bReplanning = true;

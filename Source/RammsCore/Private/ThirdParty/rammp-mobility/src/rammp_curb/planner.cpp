@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "rammp_curb/plan_parts.hpp"
 #include "rammp_curb/speed_law.hpp"
 #include "rammp_curb/terrain_fit.hpp"
 #include "rammp_math/math.hpp"
@@ -480,17 +481,6 @@ rammp::Setting<float>
 
 double lift_height_share() {
   return clamp(static_cast<double>(setting_lift_height_share.get()), 0.0, 1.0);
-}
-
-rammp::Setting<float> setting_level_in_at_rest_share(
-    "Curb.LevelInAtRestShare", 1.3f,
-    "Development: over 0 (the default 1.3) a robot standing still whose level-in on the way would "
-    "leave it under this share of the floor speed (its room too short for the level-in's time at "
-    "that speed) levels in standing still instead, before it moves; 0 it levels in on the way, the "
-    "plan's speed held at the floor there, as before. Kept for comparison.");
-
-double level_in_at_rest_share() {
-  return static_cast<double>(setting_level_in_at_rest_share.get());
 }
 
 /** A grid stopped early (plan_crossing): its summary begins so. */
@@ -1875,31 +1865,10 @@ constexpr double kJointSpanCm = 16.0;
 constexpr double kCentreSpanCm = 20.0;
 constexpr double kJointPadCm = 24.0;
 /**
- * The slowest speed (cm/s) taken for timing between samples; a planned
- * stop's dwell (its re-pose, at rest) is timed apart.
- */
-constexpr double kMinTimingSpeed = 0.5;
-/**
  * A planned stop's re-pose is checked at this many poses between where
  * the robot arrives and where it leaves.
  */
 constexpr int kDwellPoseSteps = 8;
-/** The level-in's poses are checked at this many points along it. */
-constexpr int kLevelInPoseSteps = 4;
-/** The servo lag model's step (s). */
-constexpr double kSimDt = 0.01;
-/**
- * A lifted wheel need only be within this of its clearance profile (cm): the profile keeps
- * swing_clearance, and a first-order lag never quite arrives.
- */
-constexpr double kProfileToleranceCm = 0.25;
-/** A swing leg's command looks this far ahead (s) along its profile. */
-constexpr double kSwingLookSeconds = 0.3;
-/**
- * The margin is looked for at this many chassis heights across a
- * corridor when its middle has too little.
- */
-constexpr int kMarginProbes = 6;
 /** A centre wheel holding a knot holds it this far (cm) beyond the stretch that needs it. */
 constexpr double kEventPadCm = 1.0;
 /**
@@ -1909,11 +1878,6 @@ constexpr double kEventPadCm = 1.0;
 constexpr double kWalkHomeCm = 30.0;
 /** An eased lift (lift_ease_seconds) rises no slower than this (cm/s). */
 constexpr double kMinEasedLiftSpeed = 8.0;
-/**
- * The planner refuses a heading whose cosine to the edge's normal is
- * under this (80 deg off square).
- */
-constexpr double kMinApproachCos = 0.17;
 /**
  * ...and begins no nearer the level-in's end than this (cm of travel):
  * the executor brakes the level-in short of the first lift.
@@ -2009,15 +1973,8 @@ constexpr double kTiltEscalationDeg[] = {0.25, 0.5, 1.0};
 constexpr double kMergeFailCm = 12.0;
 /** Kept in hand between one wheel taking load and the next lifting (s). */
 constexpr double kGapMarginSeconds = 0.1;
-/**
- * A pose this far short of the margin at the corridor's middle is not looked for elsewhere in it
- * (cm): the corners' fore/aft and the centre of mass move it much less.
- */
-constexpr double kHopelessMarginCm = 8.0;
 /** Lift and landing times are kept per speed to this (cm/s). */
 constexpr double kTimingSpeedStep = 0.5;
-/** No value: a path's free start, or a sample with no wish (hold). */
-constexpr double kNoValue = 1e300;
 /** No cap (cm/s). */
 constexpr double kNoCap = 1e9;
 /** Rounds of slowing for the seat's shift (plan_seat). */
@@ -2035,123 +1992,10 @@ enum class Fail : std::uint8_t {
   VERIFY,
 };
 
-/**
- * Bands and asymmetric rates: the path through every band, rising no more than up[k] and falling no
- * more than down[k] from sample k - 1 to k, as near wish (kNoValue: hold) as it may. Start, unless
- * kNoValue, is where it must begin.
- */
-bool rate_path(std::span<const Vec2d> bands, std::span<const double> up,
-               std::span<const double> down, double start, std::span<const double> wish,
-               std::vector<double> &out, int &out_stuck) {
-  const int n = count(bands);
-  out_stuck = kNone;
-  out.resize(n);
-  if (n == 0) {
-    return false;
-  }
-  std::vector<Vec2d> tube(bands.begin(), bands.begin() + n);
-  if (start < kNoValue) {
-    tube[0][0] = max(tube[0].x(), start);
-    tube[0][1] = min(tube[0].y(), start);
-  }
-  for (int k = 0; k < n; ++k) {
-    if (k > 0) {
-      tube[k][0] = max(tube[k].x(), tube[k - 1].x() - down[k]);
-      tube[k][1] = min(tube[k].y(), tube[k - 1].y() + up[k]);
-    }
-    if (tube[k].x() > tube[k].y() + 1e-9) {
-      out_stuck = k;
-      return false;
-    }
-  }
-  for (int k = n - 2; k >= 0; --k) {
-    tube[k][0] = max(tube[k].x(), tube[k + 1].x() - up[k + 1]);
-    tube[k][1] = min(tube[k].y(), tube[k + 1].y() + down[k + 1]);
-    if (tube[k].x() > tube[k].y() + 1e-9) {
-      out_stuck = k;
-      return false;
-    }
-  }
-  for (int k = 0; k < n; ++k) {
-    double lo = tube[k].x(), hi = max(tube[k].x(), tube[k].y());
-    if (k > 0) {
-      lo = max(lo, out[k - 1] - down[k]);
-      hi = min(hi, out[k - 1] + up[k]);
-    }
-    const double want =
-        has(wish, k) && wish[k] < kNoValue ? wish[k] : (k > 0 ? out[k - 1] : 0.5 * (lo + hi));
-    out[k] = clamp(want, lo, max(lo, hi));
-  }
-  return true;
-}
-
-/**
- * A trapezoid tracker: a command at c moving at cv toward target, at
- * most speed, changing its speed by at most accel. One step of dt.
- */
-void track_step(double &c, double &cv, double target, double speed, double accel, double dt) {
-  const double gap = target - c;
-  const double want = sign(gap) * min(speed, sqrt(2.0 * accel * abs(gap)));
-  cv += clamp(want - cv, -accel * dt, accel * dt);
-  c += cv * dt;
-  if ((target - c) * gap < 0.0 && abs(cv) <= accel * dt * 1.01) {
-    c = target;
-    cv = 0.0;
-  }
-}
-
-/**
- * A lifted wheel's clearance profile along the travel: the world height
- * its centre needs at each sample from K0 on.
- */
-struct Profile {
-  int k0 = 0;
-  std::vector<double> z;
-
-  double at(double s, double ds) const {
-    if (count(z) == 0) {
-      return 0.0;
-    }
-    const double f = s / ds - k0;
-    const int i = clamp(floor_to_int(f), 0, count(z) - 1);
-    const int j = min(i + 1, count(z) - 1);
-    return lerp(z[i], z[j], clamp(f - i, 0.0, 1.0));
-  }
-
-  double max_over(double sa, double sb, double ds) const {
-    double best = max(at(sa, ds), at(sb, ds));
-    for (int k = ceil_to_int(sa / ds) - k0; k <= floor_to_int(sb / ds) - k0; ++k) {
-      if (has(z, k)) {
-        best = max(best, z[k]);
-      }
-    }
-    return best;
-  }
-};
-
-/**
- * What a leg's crossing is, given the centre wheels' paths and the chassis heights: where its
- * window begins and ends, its clearance profile, its planted and landed heights there, and its lift
- * and landing times by speed (filled as asked).
- */
-struct LegGeom {
-  int k_up = 0;
-  int k_down = 0;
-  Profile prof;
-  double z_plant = 0.0;
-  double z_land = 0.0;
-  double z_top = 0.0;
-  /** The profile is highest here before the landing (a descent's drop begins over the lip). */
-  double s_drop_from = 0.0;
+/** A leg's move over its window, with what its times are kept by. */
+struct LegGeom : WheelMove {
   /**
-   * The leg's vertical speed (cm/s) for its lift and its landing: leg_speed, or less where its
-   * crank's rate limit (PlannerLeg::max_crank_rate_rad_s) would not turn it through the move in the
-   * time leg_speed would take.
-   */
-  double speed_up = 0.0;
-  double speed_down = 0.0;
-  /**
-   * Everything above, and the leg, hashed (compute_geometry): the key of its lift and landing times
+   * The move, and the leg, hashed (compute_geometry): the key of its lift and landing times
    * at a speed (Planner::lift_memo_ and plant_memo_), which depend on nothing else.
    */
   std::uint64_t key = 0;
@@ -2343,8 +2187,6 @@ private:
   void init_plan(Plan &p, const std::string &name) const;
   void apply_level_in_cap(Plan &p) const;
   void passes(Plan &p) const;
-  double leg_x_at(int leg, const Plan &p, int k, bool landed) const;
-  double profile_z(int leg, double s, const Plan &p) const;
   void compute_geometry(Plan &p) const;
   void compute_static(Plan &p) const;
   /**
@@ -2363,8 +2205,6 @@ private:
    * as the crossing does, else the level-in's time before its end at the planned speed.
    */
   double level_in_start_s(const Plan &p) const;
-  /** lift_lead with the leg rising at speed (cm/s); not cached. */
-  double lift_lead_at(const LegGeom &g, double v, double speed) const;
   /**
    * The slowest rise (cm/s, kMinEasedLiftSpeed at least) that still
    * clears the window with the lift begun lead s before it at speed v.
@@ -2548,23 +2388,10 @@ private:
    * that holds a stop); only there may the plan run under the floor.
    */
   std::vector<std::uint8_t> stop_runs(const Plan &p) const {
-    std::vector<std::uint8_t> out;
-    out.assign(num_s_, 0);
-    for (int k = 0; k < num_s_; ++k) {
-      if (!p.stop[k]) {
-        continue;
-      }
-      for (int j = k; j >= 0 && (j == k || p.v[j] < floor_ - 1e-6); --j) {
-        out[j] = 1;
-      }
-      for (int j = k; j < num_s_ && (j == k || p.v[j] < floor_ - 1e-6); ++j) {
-        out[j] = 1;
-      }
-    }
-    return out;
+    return about_stops(p.v, p.stop, floor_);
   }
   /** The first sample after the plan's rise from rest (0 when it starts at or above the floor). */
-  int rise_end(const Plan &p) const;
+  int rise_end(const Plan &p) const { return risen_at(p.v, floor_); }
   /**
    * Whether leg leg, a 5-bar at fore/aft x, is inside its keep-off window
    * at sample k: off the ground whatever the speed.
@@ -2680,19 +2507,6 @@ private:
                   std::vector<TiltGap> *out_tight = nullptr,
                   std::span<const std::uint8_t> modes = {}, double rate_share = 1.0) const;
   /**
-   * The drive stance as measured, and how it levels in: its margin, and whether the robot must
-   * level in standing still. False, with why, when it cannot drive off in it at all.
-   */
-  bool approach_stance(std::string &out_why);
-  /** Where a level-in that begins at once, driving off or rolling on, is done (S, cm). */
-  double early_level_from() const;
-  /**
-   * Standing still, a level-in on the way that would leave the robot under
-   * Curb.LevelInAtRestShare of the floor speed is made standing still instead
-   * (level_in_at_rest), where the stance stands still.
-   */
-  void level_in_at_rest_if_slow();
-  /**
    * The level-in's least margin, by a straight move from the drive stance
    * to the plan's first level pose (level_in_margin_cm; reported).
    */
@@ -2707,6 +2521,9 @@ private:
   const PlannerInput &in_;
   PlanModel m_;
   const Tuning &t_;
+  /** Where the crossing starts (setup); what is asked for most is beside it, below. */
+  CrossingStart start_;
+  std::vector<double> level_in_speeds_;
   int n_ = 0;
   int num_s_ = 0;
   double ds_ = 1.0;
@@ -2958,225 +2775,35 @@ void Planner::join(Planner &f, bool taken) const {
 
 bool Planner::setup(std::string &out_why) {
   n_ = m_.num_legs();
-  if (n_ < 3 || n_ > kMaxPlanLegs) {
-    out_why = text("the planner takes 3 to %d legs, not %d", kMaxPlanLegs, n_);
-    return false;
-  }
-  if (!in_.terrain.valid) {
-    out_why = "no terrain to plan on";
-    return false;
-  }
-  // A heading near parallel to the edge (or away from it) never crosses it:
-  // the travel to each wheel's window would run to metres.
-  if (m_.normal_share() < kMinApproachCos) {
-    out_why = text("the heading is %.0f deg off square to the edge: too oblique to cross",
-                   rad_to_deg(acos(clamp(m_.normal_share(), -1.0, 1.0))));
-    return false;
-  }
-  cruise_ = max(1.0, static_cast<double>(t_.drive_speed));
-  floor_ = clamp(static_cast<double>(t_.min_speed_fraction), 0.0, 1.0) * cruise_;
   req_ = t_.min_stability_margin;
   b0_ = in_.origin_z;
-  int num_centres = 0;
-  for (int i = 0; i < n_; ++i) {
-    if (m_.is_centre(i)) {
-      ++num_centres;
-      centre_[m_.side(i)] = i;
-    } else if (m_.axle(i) == Axle::REAR) {
-      rear_mask_[m_.side(i)] |= 1u << i;
-    }
-  }
-  if (num_centres > 2 || (num_centres == 2 && (centre_[0] == kNone || centre_[1] == kNone))) {
-    out_why = "the planner walks at most two 5-bar legs, one on either side";
+  if (!crossing_start(in_, m_, ds_, start_, out_why)) {
     return false;
   }
-  d_up_.resize(n_);
-  d_down_.resize(n_);
-  eps_.resize(n_);
-  lambda_.resize(n_);
-  double s_last = 0.0;
-  double s_first = std::numeric_limits<double>::max();
-  for (int i = 0; i < n_; ++i) {
-    keep_off_window(m_.radius(i), m_.tyre_width(i), m_.roll_direction(i), in_.terrain.edge_normal,
-                    m_.is_climb(), t_, d_up_[i], d_down_[i], eps_[i], lambda_[i]);
-    const double x = in_.legs[i].measured.x();
-    if (m_.distance_past(i, 0.0, x) >= d_up_[i] - 1e-6) {
-      out_why = text("the '%s' wheel is already %.1f cm past the edge, inside its keep-off window "
-                     "(from %.1f cm): a crossing begun part way is not planned yet",
-                     leg_name(i), m_.distance_past(i, 0.0, x), d_up_[i]);
-      return false;
-    }
-    s_last = max(s_last, m_.travel_at(i, d_down_[i], x));
-    s_first = min(s_first, m_.travel_at(i, d_up_[i], x));
+  cruise_ = start_.cruise;
+  floor_ = start_.floor;
+  num_s_ = start_.num_samples;
+  for (int side = 0; side < 2; ++side) {
+    centre_[side] = start_.centre[side];
+    rear_mask_[side] = start_.rear_mask[side];
   }
-  // Past the last window: the longest landing tail at the cruise speed,
-  // the centre wheels' walk home, and room.
-  const double tail = cruise_ * 1.5 + 40.0 + t_.finish_clearance;
-  if (!(s_last + tail < kMostTravelCm)) {
-    out_why = text("the crossing would be %.0f m long, more than the %.0f m one is planned for",
-                   0.01 * (s_last + tail), 0.01 * kMostTravelCm);
-    return false;
+  for (const KeepOff &w : start_.windows) {
+    d_up_.push_back(w.d_up);
+    d_down_.push_back(w.d_down);
+    eps_.push_back(w.eps);
+    lambda_.push_back(w.lambda);
   }
-  num_s_ = max(2, ceil_to_int((s_last + tail) / ds_) + 1);
-
-  // The level-in: from the drive stance to every leg on the near surface
-  // under its wheel, level, at the chassis height the robot stands at now --
-  // the legs' move (from a tilted stance, the base turning no faster than
-  // tilt_rate_deg_per_sec / tilt_accel_deg_per_sec2), its lag, and a spare 0.3 s. It is done before
-  // any wheel comes within 30 cm of its window; on a near surface sloping
-  // more than kEarlyLevelInSlopeDeg it begins at once (the drive stance is
-  // least stable there), and the plan is level from where it ends.
-  double move = 0.0;
-  for (int i = 0; i < n_; ++i) {
-    const double x = in_.legs[i].measured.x();
-    const double z = m_.support_z(i, m_.wheel_xy(i, 0.0, x), false) - b0_;
-    move = max(move, abs(z - in_.legs[i].measured.y()));
-  }
-  // Every leg moves together along one S-curve in time (the executor's ramp): its share of the move
-  // bounded so that no leg goes faster than leg_speed / leg_acceleration and the base turns --
-  // pitch and roll together, along the straight way to level -- no faster than
-  // tilt_rate_deg_per_sec / tilt_accel_deg_per_sec2.
-  const double turn = length(in_.attitude_deg);
-  const double share_rate =
-      min(max(0.1, static_cast<double>(t_.tilt_rate_deg_per_sec)) / max(turn, 1e-3),
-          max(1.0, static_cast<double>(t_.leg_speed)) / max(move, 1e-3));
-  const double share_accel =
-      min(max(0.1, static_cast<double>(t_.tilt_accel_deg_per_sec2)) / max(turn, 1e-3),
-          max(1.0, static_cast<double>(t_.leg_acceleration)) / max(move, 1e-3));
-  level_in_seconds_ = s_curve_seconds(1.0, share_rate, share_accel) + t_.servo_lag_seconds + 0.3;
-  level_in_latest_ = max(0.0, s_first - 30.0 / m_.normal_share());
-  // On a near surface sloping more than kEarlyLevelInSlopeDeg the level-in begins as soon as the
-  // crossing does (the drive stance is least stable there); elsewhere it ends 30 cm short of the
-  // first window.
-  level_from_s_ = in_.terrain.near_side.slope_deg() > kEarlyLevelInSlopeDeg ? early_level_from()
-                                                                            : level_in_latest_;
-  if (!approach_stance(out_why)) {
-    return false;
-  }
-  level_in_at_rest_if_slow();
+  const LevelIn &level = start_.level_in;
+  level_from_s_ = level.end_s;
+  level_in_seconds_ = level.seconds;
+  level_in_latest_ = level.latest_s;
+  level_in_at_rest_ = level.at_rest;
+  level_in_at_once_ = level.at_once;
+  hold_through_level_in_ = level.hold_speed;
+  stance_margin_ = level.stance_margin;
+  stance_static_margin_ = level.stance_static_margin;
+  level_in_speeds_ = level_in_speeds(in_, start_, ds_);
   return true;
-}
-
-void Planner::level_in_at_rest_if_slow() {
-  // A robot standing still whose level-in on the way would be made under the floor speed -- the
-  // plan holds its speed at the floor there (apply_level_in_cap: a late level-in is a slower start,
-  // not a refusal), but its room is too short for the level-in's time at that speed, and the
-  // executor's late level-in cap crawls under it -- levels in standing still instead, before it
-  // moves, where its stance stands still: the same level-in, then the crossing from rest at the
-  // plan's own speeds. A slower start, not a crawl once under way. (level_in_at_rest_share of the
-  // floor, 1.3: a level-in can run over its planned time, which the executor's late level-in cap
-  // then takes off the speed, and the measured speed lags the command.)
-  const double share = level_in_at_rest_share();
-  if (share <= 0.0 || level_in_at_rest_ || hold_through_level_in_ || level_from_s_ <= 0.0 ||
-      level_in_seconds_ <= 0.0) {
-    return;
-  }
-  const double e = max(0.0, in_.entry_speed_cm_s);
-  if (e >= kStopSpeedCmS || stance_static_margin_ < req_ - 1e-9) {
-    return;
-  }
-  // The time to level_from_s rising from E at Acceleration to C, then held at C.
-  const double c = max(e + 1e-3, min(cruise_, share * floor_));
-  const double acc = max(1.0, static_cast<double>(t_.acceleration));
-  const double t_rise = (c - e) / acc;
-  const double d_rise = e * t_rise + 0.5 * acc * t_rise * t_rise;
-  const double time = level_from_s_ <= d_rise ? (sqrt(e * e + 2.0 * acc * level_from_s_) - e) / acc
-                                              : t_rise + (level_from_s_ - d_rise) / c;
-  if (time >= level_in_seconds_) {
-    return;
-  }
-  level_in_at_rest_ = true;
-  level_in_at_once_ = false;
-  level_from_s_ = 0.0;
-}
-
-double Planner::early_level_from() const {
-  // Levelling in from where it is, driving off: the distance the level-in takes from the entry
-  // speed, rising at Acceleration to the cruise speed or braking at Deceleration down to it (never
-  // past the 30 cm line).
-  const double v0 = max(0.0, in_.entry_speed_cm_s);
-  const double tl = level_in_seconds_;
-  double dist = 0.0;
-  if (v0 <= cruise_) {
-    const double acc = max(1.0, static_cast<double>(t_.acceleration));
-    const double t_rise = (cruise_ - v0) / acc;
-    dist = tl <= t_rise ? v0 * tl + 0.5 * acc * tl * tl
-                        : v0 * t_rise + 0.5 * acc * t_rise * t_rise + cruise_ * (tl - t_rise);
-  } else {
-    const double dec = max(1.0, static_cast<double>(t_.deceleration));
-    const double t_fall = (v0 - cruise_) / dec;
-    dist = tl <= t_fall ? v0 * tl - 0.5 * dec * tl * tl
-                        : v0 * t_fall - 0.5 * dec * t_fall * t_fall + cruise_ * (tl - t_fall);
-  }
-  return min(dist, level_in_latest_);
-}
-
-bool Planner::approach_stance(std::string &out_why) {
-  // The robot as it stands now, in the stance it drove up in: its legs where they are, the base at
-  // its measured attitude, the wheels on the ground carrying it. It drives on in that stance until
-  // the level-in is done. A planned pose keeps min_stability_margin braking and speeding up; this
-  // one the planner did not choose, and is held to the measured floor,
-  // min_live_stability_margin_cm:
-  //  - with min_stability_margin to spare, it levels in on the way, as
-  //    planned;
-  //  - standing still in it with too little to drive off but enough to
-  //    stand, it levels in first, standing still;
-  //  - otherwise, with min_live_stability_margin_cm braking and speeding up,
-  //    it levels in at once, driving off or rolling on;
-  //  - rolling with less than that, but that much at a steady speed, it
-  //    levels in at once holding its speed (no braking, no speeding up)
-  //    until it is level -- if it is level before the first wheel comes
-  //    within 30 cm of its window;
-  //  - else it refuses.
-  SmallVector<Vec2d, kMaxPlanLegs> xz;
-  std::uint32_t support = 0;
-  for (int i = 0; i < n_; ++i) {
-    xz.push_back(in_.legs[i].measured);
-    support |= (in_.legs[i].off_ground ? 0u : 1u) << i;
-  }
-  stance_margin_ =
-      m_.pose_margin_at(xz, support, 0, 0.0, b0_, in_.attitude_deg.x(), in_.attitude_deg.y(), true);
-  stance_static_margin_ = m_.pose_margin_at(xz, support, 0, 0.0, b0_, in_.attitude_deg.x(),
-                                            in_.attitude_deg.y(), false);
-  level_in_at_rest_ = false;
-  hold_through_level_in_ = false;
-  level_in_at_once_ = false;
-  if (stance_margin_ >= req_ - 1e-9) {
-    return true;
-  }
-  const double e = max(0.0, in_.entry_speed_cm_s);
-  const double live = max(0.0, static_cast<double>(t_.min_live_stability_margin_cm));
-  if (e < kStopSpeedCmS && stance_static_margin_ >= req_ - 1e-9) {
-    level_in_at_rest_ = true;
-    level_from_s_ = 0.0;
-    return true;
-  }
-  if (stance_margin_ >= live - 1e-9) {
-    level_in_at_once_ = true;
-    level_from_s_ = min(level_from_s_, early_level_from());
-    return true;
-  }
-  if (e >= kStopSpeedCmS && stance_static_margin_ >= live - 1e-9) {
-    hold_through_level_in_ = true;
-    level_from_s_ = e * level_in_seconds_;
-    if (level_from_s_ <= level_in_latest_ + 1e-9) {
-      return true;
-    }
-    out_why = text("the drive stance the robot rolls in at %.1f cm/s (pitch %+.1f, roll %+.1f deg) "
-                   "stands only %.2f cm inside its wheels braking or speeding up "
-                   "(MinLiveStabilityMarginCm %.1f): holding that speed it would level in only "
-                   "%.0f cm on, past the %.0f cm it has before the first wheel nears the edge",
-                   e, in_.attitude_deg.x(), in_.attitude_deg.y(), stance_margin_, live,
-                   level_from_s_, level_in_latest_);
-    return false;
-  }
-  out_why =
-      text("the drive stance the robot is %s in (pitch %+.1f, roll %+.1f deg) stands only %.2f cm "
-           "inside its wheels braking or speeding up and %.2f standing still "
-           "(MinLiveStabilityMarginCm %.1f, MinStabilityMargin %.1f)",
-           e < kStopSpeedCmS ? "standing" : text("rolling at %.1f cm/s", e), in_.attitude_deg.x(),
-           in_.attitude_deg.y(), stance_margin_, stance_static_margin_, live, req_);
-  return false;
 }
 
 double Planner::dwell_seconds(const Plan &p, int k) const {
@@ -3345,52 +2972,10 @@ void Planner::init_plan(Plan &p, const std::string &name) const {
 }
 
 void Planner::apply_level_in_cap(Plan &p) const {
-  // A start too close for the level-in at full speed: slow enough that it is done by level_from_s
-  // -- the most speed C at which, rising from the entry speed at Acceleration (or braking from it
-  // at Deceleration, no sooner) and held at C, the robot takes level_in_seconds to get there. Never
-  // under the floor: a level-in that is late is a slower start, not a refusal.
-  if (level_from_s_ <= 0.0 || level_in_seconds_ <= 0.0) {
-    return;
-  }
-  const double e = max(0.0, in_.entry_speed_cm_s);
-  if (hold_through_level_in_) {
-    // At the speed it rolls in at, no more, no less, until it is level.
-    for (int k = 0; k <= index(level_from_s_); ++k) {
-      p.v_cap[k] = e;
-      p.cap_by[k] = kCapLevelIn;
-    }
-    return;
-  }
-  const double acc = max(1.0, static_cast<double>(t_.acceleration));
-  const double dec = max(1.0, static_cast<double>(t_.deceleration));
-  const int kl = index(level_from_s_);
-  auto speed_at = [&](double c, int k) {
-    const double s = s_at(k);
-    return e > c ? max(c, sqrt(max(0.0, e * e - 2.0 * dec * s)))
-                 : min(c, sqrt(e * e + 2.0 * acc * s));
-  };
-  auto seconds = [&](double c) {
-    double time = 0.0;
-    for (int k = 1; k <= kl; ++k) {
-      time += ds_ / max(kMinTimingSpeed, 0.5 * (speed_at(c, k - 1) + speed_at(c, k)));
-    }
-    return time;
-  };
-  const double most = max(cruise_, e);
-  if (seconds(most) >= level_in_seconds_) {
-    return;
-  }
-  double lo = min(floor_, most), hi = most;
-  if (seconds(lo) >= level_in_seconds_) {
-    for (int n = 0; n < 30; ++n) {
-      const double mid = 0.5 * (lo + hi);
-      (seconds(mid) >= level_in_seconds_ ? lo : hi) = mid;
-    }
-  }
-  for (int k = 0; k <= kl; ++k) {
-    const double cap = speed_at(lo, k) + (e > lo ? 1e-9 : 0.0);
-    if (p.v_cap[k] > cap) {
-      p.v_cap[k] = cap;
+  for (int k = 0; k < count(level_in_speeds_); ++k) {
+    // (Held at the entry speed through the level-in: no more, no less.)
+    if (hold_through_level_in_ || p.v_cap[k] > level_in_speeds_[k]) {
+      p.v_cap[k] = level_in_speeds_[k];
       p.cap_by[k] = kCapLevelIn;
     }
   }
@@ -3466,146 +3051,24 @@ void Planner::passes(Plan &p) const {
   }
 }
 
-int Planner::rise_end(const Plan &p) const {
-  // As the run stats count it: the robot under way from rest has risen
-  // once its speed stops climbing (or it started at the floor or more).
-  if (count(p.v) == 0 || p.v[0] >= floor_ - 1e-6) {
-    return 0;
-  }
-  for (int k = 0; k + 1 < num_s_; ++k) {
-    if (p.v[k + 1] <= p.v[k] + 1e-9) {
-      return k;
-    }
-  }
-  return num_s_ - 1;
-}
-
 double Planner::march_back(const Plan &p, double s, double seconds) const {
-  double time = 0.0;
-  int k = index(s);
-  while (k > 0 && time < seconds) {
-    const double dt = ds_ / max(kMinTimingSpeed, 0.5 * (p.v[k] + p.v[k - 1]));
-    if (time + dt >= seconds) {
-      return s_at(k) - ds_ * (seconds - time) / dt;
-    }
-    time += dt;
-    --k;
-  }
-  return s_at(k);
+  return travel_before(p.v, ds_, s, seconds);
 }
 
 double Planner::level_in_start_s(const Plan &p) const {
-  const bool early = level_in_at_rest_ || level_in_at_once_ || hold_through_level_in_ ||
-                     in_.terrain.near_side.slope_deg() > kEarlyLevelInSlopeDeg;
-  return early ? 0.0 : max(0.0, march_back(p, level_from_s_, level_in_seconds_));
+  return level_in_begins(in_, start_.level_in, p.v, ds_);
 }
 
 double Planner::march_fwd(const Plan &p, double s, double seconds) const {
-  double time = 0.0;
-  int k = index(s);
-  while (k < num_s_ - 1 && time < seconds) {
-    const double dt = ds_ / max(kMinTimingSpeed, 0.5 * (p.v[k] + p.v[k + 1]));
-    if (time + dt >= seconds) {
-      return s_at(k) + ds_ * (seconds - time) / dt;
-    }
-    time += dt;
-    ++k;
-  }
-  return s_at(k);
-}
-
-double Planner::leg_x_at(int leg, const Plan &p, int k, bool landed) const {
-  if (m_.is_centre(leg)) {
-    return p.x[m_.side(leg)][k];
-  }
-  // A corner's fore/aft at the height it holds there: on the plane it stands on at the planned
-  // chassis height (before any is planned, at the height it stood at when the plan began).
-  if (!p.built) {
-    return in_.legs[leg].measured.x();
-  }
-  double x = in_.legs[leg].measured.x();
-  for (int pass = 0; pass < 2; ++pass) {
-    x = m_.corner_x(leg, m_.support_z(leg, m_.wheel_xy(leg, s_at(k), x), landed) - p.b[k]);
-  }
-  return x;
-}
-
-double Planner::profile_z(int leg, double s, const Plan &p) const {
-  // A lifted wheel's clearance where it is at travel S: a corner at the
-  // fore/aft its carry height puts it (the plan's chassis height there).
-  const int k = index(s);
-  double x = m_.is_centre(leg) ? p.x[m_.side(leg)][k] : in_.legs[leg].measured.x();
-  double need = m_.clearance_z(leg, m_.wheel_xy(leg, s, x));
-  if (!m_.is_centre(leg) && p.built) {
-    for (int pass = 0; pass < 2; ++pass) {
-      const Vec2d r = m_.reach(leg, x);
-      x = m_.corner_x(leg, clamp(need - p.b[k], r.x(), r.y()));
-      need = m_.clearance_z(leg, m_.wheel_xy(leg, s, x));
-    }
-  }
-  return need;
+  return travel_after(p.v, ds_, s, seconds);
 }
 
 void Planner::compute_geometry(Plan &p) const {
   const double started = clock_seconds();
+  const PlanPaths paths{{p.x[0], p.x[1]}, p.b, p.built, ds_};
   for (int i = 0; i < n_; ++i) {
     LegGeom &g = p.geom[i];
-    g = LegGeom();
-    // Where it reaches its window, and leaves it, at the fore/aft its leg
-    // holds there.
-    g.k_up = num_s_ - 1;
-    g.k_down = num_s_ - 1;
-    for (int k = 0; k < num_s_; ++k) {
-      if (m_.distance_past(i, s_at(k), leg_x_at(i, p, k, false)) >= d_up_[i]) {
-        g.k_up = k;
-        break;
-      }
-    }
-    for (int k = g.k_up; k < num_s_; ++k) {
-      if (m_.distance_past(i, s_at(k), leg_x_at(i, p, k, true)) >= d_down_[i]) {
-        g.k_down = k;
-        break;
-      }
-    }
-    const int reach = ceil_to_int(3.0 * m_.radius(i) / ds_) + 2;
-    g.prof.k0 = max(0, g.k_up - reach);
-    const int kb = min(num_s_ - 1, g.k_down + reach);
-    g.prof.z.resize(kb - g.prof.k0 + 1);
-    for (int k = g.prof.k0; k <= kb; ++k) {
-      g.prof.z[k - g.prof.k0] = profile_z(i, s_at(k), p);
-    }
-    const double s_up = s_at(g.k_up), s_land = s_at(g.k_down);
-    g.z_plant = m_.support_z(i, m_.wheel_xy(i, s_up, leg_x_at(i, p, g.k_up, false)), false);
-    g.z_land = m_.support_z(i, m_.wheel_xy(i, s_land, leg_x_at(i, p, g.k_down, true)), true);
-    g.z_top = max(g.z_plant, g.prof.max_over(s_up, s_land, ds_));
-    g.s_drop_from = s_land;
-    // A crank that may turn only so fast: no faster on average over the move than turns it from
-    // where it starts to where it ends (a corner's 4-bar table, at the chassis height planned
-    // there).
-    const double leg_speed = max(1.0, static_cast<double>(t_.leg_speed));
-    const double crank_rate = in_.legs[i].max_crank_rate_rad_s;
-    g.speed_up = g.speed_down = leg_speed;
-    if (crank_rate > 0.0 && !m_.is_centre(i)) {
-      const double b_up = b_guess_at(p, g.k_up), b_down = b_guess_at(p, g.k_down);
-      const double turn_up =
-          abs(m_.corner_crank(i, g.z_top - b_up) - m_.corner_crank(i, g.z_plant - b_up));
-      const double turn_down =
-          abs(m_.corner_crank(i, g.z_top - b_down) - m_.corner_crank(i, g.z_land - b_down));
-      if (turn_up > 1e-9) {
-        g.speed_up = min(leg_speed, max(0.1, (g.z_top - g.z_plant) * crank_rate / turn_up));
-      }
-      if (turn_down > 1e-9) {
-        g.speed_down = min(leg_speed, max(0.1, abs(g.z_top - g.z_land) * crank_rate / turn_down));
-      }
-    }
-    double z_max = g.prof.at(s_land, ds_);
-    for (double s = s_land; s >= s_land - 2.5 * m_.radius(i); s -= ds_) {
-      const double z = g.prof.at(s, ds_);
-      if (z > z_max + 1e-6) {
-        z_max = z;
-        g.s_drop_from = s;
-      }
-    }
+    static_cast<WheelMove &>(g) = wheel_move(in_, m_, i, d_up_[i], d_down_[i], paths);
     const double head[10] = {static_cast<double>(i),
                              static_cast<double>(g.k_up),
                              static_cast<double>(g.k_down),
@@ -3670,78 +3133,31 @@ double Planner::lift_lead(const LegGeom &g, double v) const {
     return *found;
   }
   v = key * kTimingSpeedStep;
-  const double lead = lift_lead_at(
-      g, v, g.speed_up > 0.0 ? g.speed_up : max(1.0, static_cast<double>(t_.leg_speed)));
+  const double lead = lift_lead_seconds(
+      g, v, g.speed_up > 0.0 ? g.speed_up : max(1.0, static_cast<double>(t_.leg_speed)), t_, ds_);
   lift_memo_[memo] = lead;
-  return lead;
-}
-
-double Planner::lift_lead_at(const LegGeom &g, double v, double speed) const {
-  // The wheel stands on its surface, its centre at ZPlant; lifted, it must be over its clearance
-  // profile from its window on. Its command rises to the most that profile asks over the window (a
-  // trapezoid at Speed and leg_acceleration) and the wheel follows it a servo lag behind. How long
-  // before reaching the window must the lift begin?
-  const double tau = max(1e-3, static_cast<double>(t_.servo_lag_seconds));
-  const double accel = max(1.0, static_cast<double>(t_.leg_acceleration));
-  const double s_up = s_at(g.k_up), s_land = s_at(g.k_down);
-  double lead = kLegSettleSeconds;
-  if (g.z_top > g.z_plant) {
-    auto clears = [&](double l) {
-      double c = g.z_plant, cv = 0.0, h = g.z_plant;
-      for (double t = 0.0; t < l + 6.0; t += kSimDt) {
-        track_step(c, cv, g.z_top, speed, accel, kSimDt);
-        h += (c - h) * min(1.0, kSimDt / tau);
-        if (t + 1e-9 >= l) {
-          const double s = s_up + v * (t - l);
-          const double need = g.prof.at(min(s, s_land), ds_) - kProfileToleranceCm;
-          if (h < need) {
-            return false;
-          }
-          if (s > s_land || h >= g.z_top - kProfileToleranceCm || v < kMinTimingSpeed) {
-            // Past the window, or at the top (it stays there), or
-            // standing still at the window's edge, up in time.
-            return true;
-          }
-        }
-      }
-      return true;
-    };
-    double lo = 0.0, hi = 0.5;
-    while (!clears(hi) && hi < 8.0) {
-      lo = hi;
-      hi *= 2.0;
-    }
-    for (int n = 0; n < 10; ++n) {
-      const double mid = 0.5 * (lo + hi);
-      (clears(mid) ? hi : lo) = mid;
-    }
-    lead = hi + kLegSettleSeconds;
-  }
   return lead;
 }
 
 double Planner::slowest_lift_speed(const LegGeom &g, double v, double lead) const {
   const double fast = g.speed_up > 0.0 ? g.speed_up : max(1.0, static_cast<double>(t_.leg_speed));
+  auto lead_at = [&](double speed) { return lift_lead_seconds(g, v, speed, t_, ds_); };
   double lo = min(kMinEasedLiftSpeed, fast), hi = fast;
-  if (lift_lead_at(g, v, lo) <= lead) {
+  if (lead_at(lo) <= lead) {
     return lo;
   }
-  if (lift_lead_at(g, v, hi) > lead) {
+  if (lead_at(hi) > lead) {
     return hi;
   }
   // The lead falls as the speed rises: the slowest that fits.
   for (int n = 0; n < 12; ++n) {
     const double mid = 0.5 * (lo + hi);
-    (lift_lead_at(g, v, mid) <= lead ? hi : lo) = mid;
+    (lead_at(mid) <= lead ? hi : lo) = mid;
   }
   return hi;
 }
 
 double Planner::plant_time(int leg, const LegGeom &g, double v) const {
-  // From over its profile to down on the far surface: the command tracks the profile a look ahead
-  // (it may come down as the terrain under the wheel falls away) until the wheel may land, then
-  // goes to the landing height; the wheel follows a lag behind. Seconds from the window's end until
-  // it touches, and settles.
   const int key = round_to_int(v / kTimingSpeedStep);
   const std::uint64_t memo =
       g.key ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(key)) * 0x9E3779B97F4A7C15ull);
@@ -3751,31 +3167,7 @@ double Planner::plant_time(int leg, const LegGeom &g, double v) const {
   if (const double *found = parent_ ? find_in(parent_->plant_memo_, memo) : nullptr) {
     return *found;
   }
-  v = key * kTimingSpeedStep;
-  const double tau = max(1e-3, static_cast<double>(t_.servo_lag_seconds));
-  const double speed =
-      g.speed_down > 0.0 ? g.speed_down : max(1.0, static_cast<double>(t_.leg_speed));
-  const double accel = max(1.0, static_cast<double>(t_.leg_acceleration));
-  const double s_land = s_at(g.k_down);
-  const double touch = g.z_land + m_.preload(leg);
-  const bool moving = v >= kMinTimingSpeed;
-  const double s_start = moving ? g.s_drop_from : s_land;
-  const double t_land = moving ? (s_land - s_start) / v : 0.0;
-  double c = g.prof.at(s_start, ds_), cv = 0.0, h = c;
-  double out = 8.0;
-  for (double t = 0.0; t < t_land + 8.0; t += kSimDt) {
-    const double s = s_start + (moving ? v * t : 0.0);
-    const double target =
-        t < t_land ? max(g.z_land, g.prof.max_over(s, min(s_land, s + v * kSwingLookSeconds), ds_))
-                   : g.z_land;
-    // Slowed near the ground as the executor sets it down (touchdown_speed).
-    track_step(c, cv, target, min(speed, touchdown_speed_cap(c - touch, t_)), accel, kSimDt);
-    h += (c - h) * min(1.0, kSimDt / tau);
-    if (t >= t_land && h <= touch + 0.05) {
-      out = max(0.0, t - t_land) + kLegSettleSeconds;
-      break;
-    }
-  }
+  const double out = landing_seconds(g, key * kTimingSpeedStep, m_.preload(leg), t_, ds_);
   plant_memo_[memo] = out;
   return out;
 }
@@ -4263,7 +3655,7 @@ bool Planner::ease_lifts(Plan &p) const {
     // rise is the least allowed, only the lead it needs.
     const double lead = seconds_between(p, ke, index(w.s_clear));
     const double speed = slowest_lift_speed(g, v_up, lead);
-    double need = lift_lead_at(g, v_up, speed);
+    double need = lift_lead_seconds(g, v_up, speed, t_, ds_);
     if (t_.braking_deceleration > 0.0f) {
       need = max(need, brake_lead_seconds(v_up, kDriveLagSeconds, t_));
     }
@@ -4400,69 +3792,8 @@ bool Planner::stands(const Plan &, const InstantQuery &q, double b_guess) const 
 
 bool Planner::feasible(const InstantQuery &q, double b_guess, InstantResult *out) const {
   ++count_feasible_;
-  ++work_;
-  InstantResult r = m_.evaluate(q, b_guess);
-  // The corners' fore/aft were taken at the guess; where the corridor that
-  // gives sits well away from it, take them again at its middle.
-  for (int again = 0; again < 2 && r.lo <= r.hi && abs(r.b - b_guess) > 0.5; ++again) {
-    const bool ok0 =
-        r.hi - r.lo >= t_.min_corridor_cm - 1e-9 && r.reach && r.margin >= req_for(q) - 1e-9;
-    if (ok0) {
-      break;
-    }
-    b_guess = r.b;
-    ++work_;
-    const InstantResult r2 = m_.evaluate(q, b_guess);
-    if (r2.hi - r2.lo < r.hi - r.lo - 1e-9) {
-      break;
-    }
-    r = r2;
-  }
-  const double width = r.hi - r.lo;
-  // A set the gait never lifts together does not stand, whatever its margin.
-  const bool allowed = !is_forbidden_set(in_.model, q.airborne, m_.is_climb());
-  bool ok =
-      allowed && width >= t_.min_corridor_cm - 1e-9 && r.reach && r.margin >= req_for(q) - 1e-9;
-  if (allowed && !ok && width >= t_.min_corridor_cm - 1e-9 &&
-      (!r.reach || r.margin > req_for(q) - kHopelessMarginCm)) {
-    // Somewhere else in the corridor, perhaps: the margin moves with the
-    // corners' fore/aft and the centre of mass's height.
-    const double hi = min(r.hi, r.lo + 60.0);
-    for (int p = 0; p <= kMarginProbes && !ok; ++p) {
-      InstantResult rp = r;
-      m_.pose_at(q, r.lo + 0.25 + (hi - r.lo - 0.5) * p / kMarginProbes, rp);
-      if (rp.reach && (!r.reach || rp.margin > r.margin)) {
-        r = rp;
-        ok = r.margin >= req_for(q) - 1e-9;
-      }
-    }
-  }
-  if (ok) {
-    // The margin must hold over min_corridor_cm of chassis heights, as the chassis height's path
-    // asks (height_path), not at one height only: about the pose found, else about another in the
-    // corridor.
-    const double half = 0.5 * t_.min_corridor_cm;
-    auto holds_at = [&](double b) {
-      InstantResult x = r;
-      m_.pose_at(q, b, x);
-      return x.reach && x.margin >= req_for(q) - 1e-9;
-    };
-    if (!(holds_at(r.b - half) && holds_at(r.b + half))) {
-      ok = false;
-      const double lo = r.lo + half, hi = min(r.hi, r.lo + 60.0) - half;
-      for (int p = 0; p <= kMarginProbes && !ok && hi >= lo; ++p) {
-        const double c = lo + (hi - lo) * p / kMarginProbes;
-        if (holds_at(c - half) && holds_at(c) && holds_at(c + half)) {
-          m_.pose_at(q, c, r);
-          ok = true;
-        }
-      }
-    }
-  }
-  if (out) {
-    *out = r;
-  }
-  return ok;
+  InstantResult r;
+  return find_pose(m_, q, b_guess, req_for(q), out ? *out : r, &work_);
 }
 
 void Planner::speed_envelope(Plan &p) const {
@@ -5712,11 +5043,6 @@ bool Planner::height_path(Plan &p) const {
   wish_floor.assign(count, -std::numeric_limits<double>::max());
   const double bh = max(0.1, static_cast<double>(t_.base_height_speed));
   bool ok = true;
-  auto holds = [&](const InstantQuery &q, const InstantResult &r, double b) {
-    InstantResult x = r;
-    m_.pose_at(q, b, x);
-    return x.reach && x.margin >= req_for(q) - 1e-9;
-  };
   for (int c = 0; c < count; ++c) {
     const int k = k0 + c;
     const InstantQuery q = query(p, k, p.air[k], p.far_side[k]);
@@ -5765,28 +5091,10 @@ bool Planner::height_path(Plan &p) const {
       lo = found->x();
       hi = found->y();
     } else {
-      InstantResult r;
-      const bool any = feasible(q, b_guess_at(p, k), &r);
-      lo = r.lo;
-      hi = min(r.hi, r.lo + 80.0);
-      if (!any || !(holds(q, r, lo) && holds(q, r, hi))) {
-        if (any) {
-          // Out from the best height while the margin holds, 0.5 cm
-          // steps.
-          const double best = r.b;
-          double a = best, z = best;
-          while (a - 0.5 >= lo - 1e-9 && holds(q, r, a - 0.5)) {
-            a -= 0.5;
-          }
-          while (z + 0.5 <= hi + 1e-9 && holds(q, r, z + 0.5)) {
-            z += 0.5;
-          }
-          lo = a;
-          hi = z;
-        } else {
-          hi = lo - 1.0;
-        }
-      }
+      ++count_feasible_;
+      const Vec2d heights = standing_heights(m_, q, b_guess_at(p, k), req_for(q), &work_);
+      lo = heights.x();
+      hi = heights.y();
       band_memo_[key] = Vec2d(lo, hi);
     }
     p.b_lo[k] = lo;
@@ -6264,45 +5572,11 @@ bool Planner::verify_plan(Plan &p) const {
 }
 
 void Planner::measure_level_in(const Plan &p) const {
-  // The level-in from the drive stance -- legs where they are, the base at its measured attitude --
-  // to the plan's first level pose, taken as a straight move of legs and base together, the wheels
-  // on the ground those down in both and one coming down once within half a centimetre of its
-  // surface: its least margin, braking and speeding up (holding its speed, or standing still:
-  // without). Reported, not required: how the legs are ordered through it is the executor's (its
-  // Prepare), and a straight move is the worst of them for a wheel coming down.
   const int k0 = index(level_from_s_);
   ++work_;
-  const InstantResult r = m_.evaluate(query(p, k0, p.air[k0], p.far_side[k0]), p.b[k0], true);
-  SmallVector<Vec2d, kMaxPlanLegs> from, to, xz;
-  std::uint32_t down = 0, lowered = 0;
-  for (int i = 0; i < n_; ++i) {
-    from.push_back(in_.legs[i].measured);
-    to.push_back(Vec2d(r.leg_x[i], r.leg_z[i]));
-    const bool up_at_k0 = (p.air[k0] >> i) & 1u;
-    down |= (!in_.legs[i].off_ground && !up_at_k0 ? 1u : 0u) << i;
-    lowered |= (in_.legs[i].off_ground && !up_at_k0 ? 1u : 0u) << i;
-  }
-  xz.resize(n_);
-  const double s_from = level_in_at_rest_ ? 0.0 : march_back(p, level_from_s_, level_in_seconds_);
-  const bool steady = level_in_at_rest_ || hold_through_level_in_;
-  level_in_margin_cm_ = std::numeric_limits<double>::max();
-  for (int m = 0; m <= kLevelInPoseSteps; ++m) {
-    const double u = double(m) / kLevelInPoseSteps;
-    const double s = level_in_at_rest_ ? 0.0 : lerp(s_from, level_from_s_, u);
-    const double b = lerp(b0_, p.b[k0], u);
-    const double pitch = lerp(in_.attitude_deg.x(), p.pitch[k0], u);
-    const double roll = lerp(in_.attitude_deg.y(), p.roll[k0], u);
-    std::uint32_t support = down;
-    for (int i = 0; i < n_; ++i) {
-      xz[i] = lerp(from[i], to[i], u);
-      if (((lowered >> i) & 1u) &&
-          xz[i].y() <= m_.leg_z_on_surface(i, s, xz[i].x(), b, pitch, roll, false) + 0.5) {
-        support |= 1u << i;
-      }
-    }
-    level_in_margin_cm_ =
-        min(level_in_margin_cm_, m_.pose_margin_at(xz, support, 0, s, b, pitch, roll, !steady));
-  }
+  level_in_margin_cm_ =
+      level_in_margin(in_, m_, start_.level_in, query(p, k0, p.air[k0], p.far_side[k0]), p.b[k0],
+                      march_back(p, level_from_s_, level_in_seconds_));
 }
 
 void Planner::evaluate(Plan &p, bool search_x, bool joint) const {
@@ -7561,6 +6835,7 @@ void Planner::output(const Plan &p, PlanClass plan_class, CurbSchedule &out) con
     // the seat's speed as it moves, not as planned (the seat follows the plan by travel, so a base
     // slowed on the plan's schedule slows the seat with it).
     s.v = has(p.v_no_fore, k) ? p.v_no_fore[k] : p.v[k];
+    s.v_drive = p.v[k];
     s.b = p.b[k];
     s.pitch_deg = p.pitch[k];
     s.roll_deg = p.roll[k];
@@ -9269,6 +8544,7 @@ CurbSchedule plan_crossing(const PlannerInput &in) {
   const ModelSeat &seat = in.model.seat;
   const PlannerInput::SeatFallback &fallback = in.seat_fallback;
   auto said = [](CurbSchedule &s, const ModelSeat &at) {
+    s.planner = "per-wheel";
     s.seat_height_cm = at.height_cm;
     s.seat_x_range = at.x_range;
     return std::move(s);

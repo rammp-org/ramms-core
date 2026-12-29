@@ -787,6 +787,7 @@ public:
    */
   void pose_at(const InstantQuery &q, double b, InstantResult &in_out) const;
 
+  const RobotModel &get_model() const { return model_; }
   const Tuning &get_tuning() const { return tuning_; }
   const Terrain &get_terrain() const { return terrain_; }
   Vec2d get_heading() const { return heading_; }

@@ -2,11 +2,14 @@
 // copy in ThirdParty), without Unreal.
 //
 //     curb_bench [-j THREADS] [--cvar NAME=VALUE ...] < cases > results
+//     curb_bench --cvars; curb_bench --planners     what there is to set, and to plan with
 //
 // A case is a line of key=value, a result a line of JSON, in the order asked. README.md has the keys. Nothing but robot= plans
 // the crossing recorded in that file, exactly as ramms.Curb.PlanReplay does in Unreal.
 
 #include "planner_input.h"
+#include "rammp_curb/check_plan.hpp"
+#include "rammp_curb/curb_planner.hpp"
 #include "rammp_curb/executor.hpp"
 #include "rammp_curb/planner.hpp"
 #include "rammp_curb_sim/dry_run.hpp"
@@ -289,6 +292,28 @@ namespace
 		return O;
 	}
 
+	/** The planner a case names, which its result then does too; the one a crossing is planned with where it names none. */
+	const CurbPlanner& PlannerOf(FCase& C, FJson& Out)
+	{
+		if (!C.Has("planner"))
+		{
+			return per_wheel_planner();
+		}
+		const std::string  Name = C.Text("planner");
+		const CurbPlanner* Found = CurbPlanner::find(Name);
+		if (!Found)
+		{
+			std::string There;
+			for (const CurbPlanner* P = CurbPlanner::first(); P; P = P->next())
+			{
+				There += (There.empty() ? "" : ", ") + std::string(P->name());
+			}
+			throw std::runtime_error("no planner " + Name + "; there are " + There);
+		}
+		Out.Add("planner", std::string(Found->name()));
+		return *Found;
+	}
+
 	std::string Run(const std::string& Line, const std::map<std::string, PlannerInput>& Robots)
 	{
 		FJson Out;
@@ -297,9 +322,12 @@ namespace
 			FCase C(Line);
 			Out.Add("id", C.Text("id"));
 			PlannerInput	  In = Robots.at(C.Text("robot", "made_up"));
+			const CurbPlanner& Planner = PlannerOf(C, Out);
 			const bool		  bLines = C.Number("lines") != 0.0;
 			const bool		  bExec = C.Number("exec", 1.0) != 0.0;
+			const bool		   bCheck = C.Number("check") != 0.0;
 			ExecDryRunOptions Options = Disturb(C);
+			Options.planner = &Planner;
 			Change(C, In);
 			RobotModel True = In.model;
 			const bool bTold = C.Number("told") != 0.0;
@@ -311,7 +339,7 @@ namespace
 			C.AllTaken();
 
 			const double	   Began = rammp::clock_seconds();
-			const CurbSchedule Plan = plan_crossing(In);
+			const CurbSchedule Plan = Planner.plan(In);
 			const double	   Planned = rammp::clock_seconds();
 			Out.Add("class", plan_class_name(Plan.plan_class)).Add("summary", Plan.summary).Add("floor", Plan.v_floor).Add("margin", Plan.min_margin);
 			Out.Add("corridor", Plan.narrowest_corridor_cm).Add("tilt", Plan.planned_max_tilt_deg).Add("stops", Plan.planned_stops);
@@ -319,6 +347,11 @@ namespace
 			if (bLines)
 			{
 				Out.Add("schedule", Plan.lines);
+			}
+			if (Plan.is_valid() && bCheck)
+			{
+				const PlanCheck Found = check_plan(In, Plan);
+				Out.Add("check", (Found.is_ok() ? rehearse_plan(In, Plan) : Found).wrong);
 			}
 			if (Plan.is_valid())
 			{
@@ -337,6 +370,10 @@ namespace
 				Exec.Add("tilt", R.max_tilt_deg).Add("stops", R.stops).Add("min_speed", R.min_speed_cm_s).Add("holds", R.counts.holds);
 				Exec.Add("max_hold", R.max_hold_seconds).Add("keep_off", R.keep_off_violations).Add("into_terrain", R.into_terrain);
 				Exec.Add("replans", R.replans).Add("faulted", R.faulted).Add("why", R.fault_why).Add("notes", R.notes);
+				if (!R.replan_refused.empty())
+				{
+					Exec.Add("replan_refused", R.replan_refused);
+				}
 				if (!R.done && !R.log.empty()) // what it was last at
 				{
 					Exec.Add("last", R.log.back());
@@ -370,7 +407,7 @@ namespace
 
 	int Usage()
 	{
-		std::fprintf(stderr, "curb_bench [-j THREADS] [--cvar NAME=VALUE ...] [--cvars] < cases > results\n");
+		std::fprintf(stderr, "curb_bench [-j THREADS] [--cvar NAME=VALUE ...] [--cvars] [--planners] < cases > results\n");
 		return 2;
 	}
 } // namespace
@@ -386,6 +423,14 @@ int main(int argc, char** argv)
 			for (const rammp::AnySetting* S = rammp::AnySetting::first(); S; S = S->next())
 			{
 				std::printf("Ramms.%.*s=%g  %.*s\n", static_cast<int>(S->name().size()), S->name().data(), S->number(), static_cast<int>(S->help().size()), S->help().data());
+			}
+			return 0;
+		}
+		if (Arg == "--planners") // what there is to name in a case
+		{
+			for (const CurbPlanner* P = CurbPlanner::first(); P; P = P->next())
+			{
+				std::printf("%.*s  %.*s\n", static_cast<int>(P->name().size()), P->name().data(), static_cast<int>(P->help().size()), P->help().data());
 			}
 			return 0;
 		}

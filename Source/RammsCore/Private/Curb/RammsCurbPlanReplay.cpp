@@ -330,6 +330,11 @@ namespace RammsCurb
 				 "the replay's Field=Value overrides of FRammsCurbTuning cannot reach."),
 			ECVF_Default);
 
+		TAutoConsoleVariable<FString> CVarCurbReplayPlanner(TEXT("Ramms.Curb.ReplayPlanner"), TEXT(""),
+			TEXT("Development: ramms.Curb.PlanReplay plans each input with this planner (the names a controller's Planner takes); empty, "
+				 "the default, with the per-wheel one."),
+			ECVF_Default);
+
 		/**
 		 * ramms.Curb.PlanReplay <file or folder> <out.json> [Field=Value ...]:
 		 * plan each planner input (a file, or every *.planin in a folder, in name
@@ -357,6 +362,13 @@ namespace RammsCurb
 					return;
 				}
 				Overrides.Emplace(Property, Value);
+			}
+			const FString					Asked = CVarCurbReplayPlanner.GetValueOnGameThread();
+			const rammp::curb::CurbPlanner* Planner = Asked.IsEmpty() ? &rammp::curb::per_wheel_planner() : rammp::curb::CurbPlanner::find(ToLib(Asked));
+			if (!Planner)
+			{
+				Ar.Logf(TEXT("ramms.Curb.PlanReplay: there is no planner '%s'"), *Asked);
+				return;
 			}
 			TArray<FString> Files;
 			if (IFileManager::Get().DirectoryExists(*Args[0]))
@@ -424,8 +436,8 @@ namespace RammsCurb
 					In.origin_z += In.terrain.near_side.height_at(In.origin) - In.terrain.near_side.height_at(Was);
 					Row->SetNumberField(TEXT("shift_cm"), Shift);
 				}
-				const double		Started = FPlatformTime::Seconds();
-				const rammp::curb::CurbSchedule S = rammp::curb::plan_crossing(In);
+				const double					Started = FPlatformTime::Seconds();
+				const rammp::curb::CurbSchedule S = Planner->plan(In);
 				Row->SetNumberField(TEXT("wall_ms"), 1000.0 * (FPlatformTime::Seconds() - Started));
 				{
 					// What the input held (the start the plan was made from), to tell two
@@ -452,6 +464,7 @@ namespace RammsCurb
 					Start->SetArrayField(TEXT("legs"), Legs);
 					Row->SetObjectField(TEXT("start"), Start);
 				}
+				Row->SetStringField(TEXT("planner"), FromLib(std::string(Planner->name())));
 				Row->SetStringField(TEXT("class"), FromLib(rammp::curb::plan_class_name(S.plan_class)));
 				Row->SetStringField(TEXT("summary"), FromLib(S.summary));
 				Row->SetNumberField(TEXT("floor"), S.v_floor);
@@ -478,6 +491,7 @@ namespace RammsCurb
 					// tick asked (the controller ticks once per frame).
 					rammp::curb::ExecDryRunOptions Options;
 					Options.dt = ExecDt;
+					Options.planner = Planner;
 					Options.trace_every = FMath::Max(0, CVarCurbReplayExecTrace.GetValueOnGameThread());
 					const rammp::curb::ExecDryRunResult R = rammp::curb::exec_dry_run(In, S, Options);
 					TSharedRef<FJsonObject> Exec = MakeShared<FJsonObject>();
