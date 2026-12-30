@@ -4500,22 +4500,25 @@ void URammsCurbNegotiationController::Abort()
 	}
 }
 
-bool URammsCurbNegotiationController::StepStick(float DeltaTime, double& OutScale, bool& bOutPaused)
+bool URammsCurbNegotiationController::StepStick(float DeltaTime, double& OutScale, double& OutTurn, bool& bOutPaused)
 {
 	OutScale = 1.0;
+	OutTurn = 0.0;
 	bOutPaused = false;
 	if (!Stick.bRequired || !bPerWheelCrossing || !Drive)
 	{
 		return true;
 	}
 	rammp::curb::StickGate& Gate = Drive->stick;
-	Gate.step(RammsCurb::ToLib(Stick), StickInput.X, StickInput.Y, StickInput.Z, DeltaTime);
 	// Where the crossing is: no leg yet moved for the curb (its plan still
 	// coming, or rolling up in the drive stance); levelled in, or levelling,
 	// with no wheel yet begun to cross; or crossing, to the end of Settle --
 	// and in that, whether nothing left needs the robot to travel (the rear
-	// wheels can touch down on the far surface), or it is finishing in place.
+	// wheels can touch down on the far surface), or it is finishing in place;
+	// and whether it may turn.
 	const bool				bRunning = !bAwaitingPlan && Executor && Executor->is_running();
+	const bool				bCanSteer = CanSteer();
+	Gate.step(RammsCurb::ToLib(Stick), StickInput.X, StickInput.Y, StickInput.Z, DeltaTime, bCanSteer);
 	rammp::curb::StickStage Stage;
 	Stage.legs_moved = bRunning && Executor->has_level_in_begun();
 	Stage.crossing = bRunning && (Executor->has_crossing_begun() || Executor->get_phase() == rammp::curb::ExecPhase::SETTLE);
@@ -4523,7 +4526,9 @@ bool URammsCurbNegotiationController::StepStick(float DeltaTime, double& OutScal
 	Stage.at_rest = DriveSpeed <= 0.0f && Telemetry && Telemetry->motion.is_full() && FMath::Abs(Telemetry->motion.get_speed()) < rammp::curb::kStopSpeedCmS;
 	Stage.rear_can_land = bRunning && Executor->can_finish_in_place();
 	Stage.finishing_in_place = bRunning && Executor->is_finishing_in_place();
+	Stage.can_steer = bCanSteer;
 	const rammp::curb::StickDecision Decision = rammp::curb::decide_stick(RammsCurb::ToLib(Stick), Gate, Stage);
+	OutTurn = Decision.turn;
 	switch (Decision.action)
 	{
 		case rammp::curb::StickAction::GO:
@@ -4564,6 +4569,18 @@ bool URammsCurbNegotiationController::StepStick(float DeltaTime, double& OutScal
 	StickPausedSeconds += DeltaTime;
 	StickWhy = RammsCurb::FromLib(Decision.why);
 	return true;
+}
+
+bool URammsCurbNegotiationController::CanSteer() const
+{
+	return Stick.bRequired && bPerWheelCrossing && !bAwaitingPlan && Executor && Executor->is_running() && Executor->can_steer();
+}
+
+void URammsCurbNegotiationController::FollowSteering()
+{
+	Heading = FVector(RammsCurb::FromLib(Executor->get_heading()), 0.0);
+	CrossTrackOrigin = RammsCurb::FromLib(Executor->get_line_origin());
+	HeadingErrorRad = 0.0f;
 }
 
 void URammsCurbNegotiationController::StepAssist(float DeltaTime)
@@ -5119,6 +5136,8 @@ void URammsCurbNegotiationController::StepStopping(float DeltaTime)
 	TrackLegRates(DeltaTime);
 	const float Moving = Telemetry && Telemetry->motion.is_full() ? Telemetry->motion.get_speed() : 0.0f;
 	bool		bAtRest = false;
+	float		YawRate = 0.0f;
+	bool		bSteering = false;
 	if (bPerWheelCrossing && Executor && Executor->is_running() && Executor->is_halted())
 	{
 		// The halted executor: the speed braked to rest, never over the hard
@@ -5128,11 +5147,19 @@ void URammsCurbNegotiationController::StepStopping(float DeltaTime)
 		GatherExecMeasure(DeltaTime, M);
 		M.probes.clear(); // nothing left to check
 		rammp::curb::ExecCommand Cmd;
+		const bool				 bWasSteering = Executor->is_steering();
 		Executor->tick(M, *Level, Cmd);
 		CommandPerWheelLegs(RammsCurb::FromLib(Cmd.leg_z), RammsCurb::FromLib(Cmd.leg_x));
 		ApplyLoadCaps(Cmd);
 		CommandSeat(Cmd.seat_x, DeltaTime);
 		DriveSpeed = static_cast<float>(Cmd.drive_speed);
+		// (A turn under way is brought to rest with the robot.)
+		bSteering = Cmd.steering;
+		YawRate = static_cast<float>(Cmd.yaw_rate);
+		if (bSteering || bWasSteering)
+		{
+			FollowSteering();
+		}
 		std::vector<std::string> Lines;
 		Executor->take_log(Lines);
 		for (const std::string& Line : Lines)
@@ -5171,7 +5198,7 @@ void URammsCurbNegotiationController::StepStopping(float DeltaTime)
 		}
 	}
 	PredictLegRates(DeltaTime);
-	CommandWheels(DriveSpeed, Tuning.HeadingGain * HeadingErrorRad);
+	CommandWheels(DriveSpeed, bSteering ? YawRate : Tuning.HeadingGain * HeadingErrorRad);
 	if (bAtRest)
 	{
 		EndStopping(FString::Printf(TEXT("at rest (%.1f cm/s)"), Moving), EStopEnd::AtRest);
@@ -7503,8 +7530,9 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	// The rider's stick: the share of the plan's speed it asks, or a pause; a
 	// cancel ends the crossing here.
 	double StickScale = 1.0;
+	double StickTurn = 0.0;
 	bool   bStickPaused = false;
-	if (!StepStick(DeltaTime, StickScale, bStickPaused))
+	if (!StepStick(DeltaTime, StickScale, StickTurn, bStickPaused))
 	{
 		return;
 	}
@@ -7662,8 +7690,13 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	GatherExecMeasure(DeltaTime, M);
 	RecordDebugProbes(M);
 	rammp::curb::ExecCommand Cmd;
-	Executor->set_operator(StickScale, bStickPaused);
+	Executor->set_operator(StickScale, bStickPaused, StickTurn);
+	const bool bWasSteering = Executor->is_steering();
 	Executor->tick(M, *Level, Cmd);
+	if (Cmd.steering || bWasSteering)
+	{
+		FollowSteering();
+	}
 	CommandPerWheelLegs(RammsCurb::FromLib(Cmd.leg_z), RammsCurb::FromLib(Cmd.leg_x));
 	ApplyLoadCaps(Cmd);
 	CommandSeat(Cmd.seat_x, DeltaTime);
@@ -7783,7 +7816,12 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	// The next tick is taken to be as long as this one.
 	PredictLegRates(DeltaTime);
 	DriveSpeed = static_cast<float>(Cmd.drive_speed);
-	const float YawRate = PerWheelSteering(DeltaTime, FMath::Min(Executor->get_diag().braking, CommitCap));
+	float YawRate = PerWheelSteering(DeltaTime, FMath::Min(Executor->get_diag().braking, CommitCap));
+	if (Cmd.steering)
+	{
+		YawRate = static_cast<float>(Cmd.yaw_rate);
+		LateralCmd = 0.0;
+	}
 	// Held still (the command at rest: a level-in standing still, a planned
 	// stop, a hold, a cap at zero; paused, or finishing in place, to the end of
 	// Settle -- and done, waiting for the stick to leave back): the chassis

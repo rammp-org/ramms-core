@@ -35,20 +35,29 @@ void StickGate::reset() {
   out_seconds_ = 0.0;
   seconds_ = 0.0;
   off_seconds_ = 0.0;
+  turn_ = 0.0;
 }
 
 StickIntent StickGate::step(const StickSpec &settings, double forward, double turn, double strafe,
-                            double dt) {
+                            double dt, bool steering) {
   dt = max(0.0, dt);
   const double release = clamp(static_cast<double>(settings.release_fraction), 0.0, 1.0);
   const double engage = clamp(static_cast<double>(settings.engage_fraction), release, 1.0);
-  const double sector = clamp(static_cast<double>(settings.forward_sector_deg), 0.0, 89.0);
+  // (Where the crossing can steer, the stick is to one side to turn, not to stop.)
+  const double sector =
+      clamp(steering ? max(kSteeringSectorDeg, static_cast<double>(settings.forward_sector_deg))
+                     : static_cast<double>(settings.forward_sector_deg),
+            0.0, 89.0);
   const double side = sqrt(turn * turn + strafe * strafe);
   const double size = sqrt(forward * forward + side * side);
   // How far round from straight ahead the stick points (deg): 0 ahead, 180
   // back.
   const double round = size > 1e-6 ? rad_to_deg(atan2(side, forward)) : 0.0;
   const bool ahead = round <= sector + 1e-9;
+  // To the side past where it is at rest, from there on.
+  turn_ = steering && release < 1.0 && abs(turn) > release
+              ? sign(turn) * min(1.0, (abs(turn) - release) / (1.0 - release))
+              : 0.0;
 
   if (intent_ == StickIntent::FORWARD) {
     const bool still = ahead && forward >= release;
@@ -84,6 +93,7 @@ StickDecision decide_stick(const StickSpec &settings, const StickGate &gate,
                            const StickStage &stage) {
   StickDecision out;
   const StickIntent intent = gate.get_intent();
+  out.turn = stage.can_steer && intent != StickIntent::BACK ? gate.get_turn() : 0.0;
   // Finishing in place already: on so to the end, whatever the stick. Held forward again, going on
   // along the plan would pull the legs, which have left its schedule, back to it.
   if (stage.finishing_in_place) {
@@ -147,7 +157,9 @@ StickDecision decide_stick(const StickSpec &settings, const StickGate &gate,
   if (back) {
     out.why = "Paused: a wheel has begun to cross, so it cannot back out -- push forward to finish";
   } else if (intent == StickIntent::SIDEWAYS) {
-    out.why = "Paused: steering is locked while crossing -- push forward to go on";
+    out.why = stage.can_steer
+                  ? "Paused: push forward to go on, and to one side as well to turn"
+                  : "Paused: steering is locked while crossing -- push forward to go on";
   } else {
     out.why = "Paused: push the stick forward to go on";
   }

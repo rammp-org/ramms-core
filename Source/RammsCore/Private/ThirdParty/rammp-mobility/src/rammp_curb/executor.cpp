@@ -653,6 +653,7 @@ bool Executor::begin(const PlannerInput &in_input, const CurbSchedule &in_plan,
   tick_cadence_.seed(in_.command_delay_seconds);
   ramp_attitude_ = false;
   s_ = dot(measure.origin_xy - plan_.origin, plan_.heading);
+  was_xy_ = measure.origin_xy;
   // From the speed the robot has (no faster than the plan was made for): the drive may have slowed
   // while the plan was being made, and from the plan's entry speed the command jumped back up only
   // to brake again.
@@ -694,6 +695,11 @@ bool Executor::begin(const PlannerInput &in_input, const CurbSchedule &in_plan,
   external_cap_ = std::numeric_limits<double>::max();
   operator_scale_ = 1.0;
   operator_paused_ = false;
+  operator_turn_ = 0.0;
+  yaw_cmd_ = 0.0;
+  steering_ = turned_ = turns_on_its_own_ = false;
+  yaw_told_ = Vec2d{};
+  turned_end_at_ = -1.0;
   seat_height_wait_said_ = false;
   finish_in_place_ = false;
   finish_attitude_ = Vec2d{};
@@ -820,7 +826,8 @@ bool Executor::adopt(const PlannerInput &in_input, const CurbSchedule &in_plan,
   return true;
 }
 
-void Executor::set_operator(double scale, bool paused) {
+void Executor::set_operator(double scale, bool paused, double turn) {
+  operator_turn_ = is_finite(turn) ? clamp(turn, -1.0, 1.0) : 0.0;
   // Finishing in place, the stick no longer moves the robot: it is braked to
   // rest where it is, and the crossing ends there.
   if (finish_in_place_) {
@@ -834,6 +841,237 @@ void Executor::set_operator(double scale, bool paused) {
   }
   operator_scale_ = clamp(scale, 0.0, 1.0);
   operator_paused_ = paused;
+}
+
+bool Executor::can_steer() const {
+  if (!running_ || halted_ || phase_ == ExecPhase::DONE || turns_on_its_own_ ||
+      !(in_.tuning.steer_out_deg_per_sec > 0.0f) || count(wheels_) == 0 ||
+      (finish_in_place_ && phase_ != ExecPhase::SETTLE)) {
+    return false;
+  }
+  return !any_of(wheels_,
+                 [](const ExecWheel &w) { return w.plane != 1 && w.state != WheelState::CLEAR; });
+}
+
+double Executor::turned_rise(double s_at) const {
+  if (!turned_) {
+    return 0.0;
+  }
+  const Plane &far_side = m_->get_terrain().far_side;
+  return far_side.height_at(plan_.origin + plan_.heading * s_at) -
+         far_side.height_at(planned_origin_ + planned_heading_ * s_at);
+}
+
+void Executor::find_place(const ExecMeasure &measure) {
+  if (steering_) {
+    follow_heading(measure);
+  } else {
+    s_ = dot(measure.origin_xy - plan_.origin, plan_.heading);
+  }
+  was_xy_ = measure.origin_xy;
+}
+
+void Executor::follow_heading(const ExecMeasure &measure) {
+  const Vec2d heading = unit(measure.forward);
+  if (nearly_zero(heading)) {
+    return;
+  }
+  if (!turned_) {
+    turned_ = true;
+    planned_origin_ = plan_.origin;
+    planned_heading_ = plan_.heading;
+  }
+  m_->face(measure.origin_xy, heading);
+  const Terrain &terrain = m_->get_terrain();
+  const double cos = max(0.1, m_->normal_share());
+  const double travelled = dot(measure.origin_xy - was_xy_, heading);
+  double s = s_ + travelled;
+  if (phase_ == ExecPhase::SETTLE && !finish_in_place_ && !operator_paused_) {
+    // Every wheel down, what is left is the legs' and the seat's way to the plan's end pose.
+    s = max(s, s_ + plan_speed_at(s_) * max(0.0, measure.dt));
+  }
+  // Each wheel still up: its window for this heading, and what it has still to go before it may be
+  // set down.
+  SmallVector<double, kMaxPlanLegs> left;
+  for (int i = 0; i < count(wheels_); ++i) {
+    const ExecWheel &w = wheels_[i];
+    left.push_back(0.0);
+    if (w.plane == 1) {
+      continue;
+    }
+    WheelPlan &p = plan_.wheels[i];
+    keep_off_window(m_->radius(i), m_->tyre_width(i), m_->roll_direction(i), terrain.edge_normal,
+                    m_->is_climb(), in_.tuning, p.d_up, p.d_down, p.eps, p.lambda);
+    const Vec3d &at = measure.legs[i].wheel_world;
+    const double past =
+        terrain.distance_past_edge(Vec2d(at.x(), at.y())) + (w.landed_past_cm - w.past_edge_cm);
+    left.back() = max(0.0, (p.d_down - past) / cos);
+    // (The plan's poses past its landing have it on the ground.)
+    s = min(s, w.s_land_planned + kSteerAheadCm - left.back());
+  }
+  // (Back no faster than the poses can follow.)
+  s_ = max(s, s_ - kSteerBackCmS * max(0.0, measure.dt));
+  for (int i = 0; i < count(wheels_); ++i) {
+    if (wheels_[i].plane == 1) {
+      continue;
+    }
+    WheelPlan &p = plan_.wheels[i];
+    const double later = s_ + left[i] - p.s_land;
+    p.s_land += later;
+    p.s_down += later;
+    p.s_loaded += later;
+    wheels_[i].s_drop += later;
+  }
+  in_.heading = plan_.heading = heading;
+  in_.origin = plan_.origin = measure.origin_xy - heading * s_;
+  m_->face(plan_.origin, heading);
+}
+
+bool Executor::is_clear_of_edge() {
+  turned_end_at_ = turned_end_at_ < 0.0 ? elapsed_ : turned_end_at_;
+  if (elapsed_ - turned_end_at_ >= kSteerFinishSeconds) {
+    return true;
+  }
+  const Terrain &terrain = m_->get_terrain();
+  for (int i = 0; i < count(wheels_); ++i) {
+    const Vec2d roll = m_->roll_direction(i);
+    const double reach =
+        m_->radius(i) * abs(dot(roll, terrain.edge_normal)) +
+        0.5 * m_->tyre_width(i) * abs(dot(Vec2d(-roll.y(), roll.x()), terrain.edge_normal));
+    if (wheels_[i].past_edge_cm - reach < in_.tuning.finish_clearance) {
+      return false;
+    }
+  }
+  return true;
+}
+
+Vec2d Executor::steer_room(const ExecMeasure &measure) const {
+  const double most = deg_to_rad(static_cast<double>(in_.tuning.steer_out_deg_per_sec));
+  Vec2d room(-most, most);
+  auto within = [&room](double least, double greatest) {
+    room = Vec2d(max(room.x(), min(0.0, least)), min(room.y(), max(0.0, greatest)));
+  };
+  const Terrain &terrain = m_->get_terrain();
+  const Vec2d forward = unit(measure.forward);
+  const Vec2d right(-forward.y(), forward.x());
+  const double over = dot(forward, terrain.edge_normal), along = dot(right, terrain.edge_normal);
+  // It turns about the middle of its centre wheels, which roll straight.
+  double pivot = 0.0;
+  int num_centres = 0;
+  bool all_down = true;
+  for (int i = 0; i < count(wheels_); ++i) {
+    all_down = all_down && wheels_[i].plane == 1;
+    if (m_->is_centre(i)) {
+      pivot += measure.legs[i].xz.x();
+      ++num_centres;
+    }
+  }
+  pivot /= max(1, num_centres);
+  // No wheel that stands on the far side (or is on its way down to it) back to the edge; and one
+  // still up is down a moment from now, close to it: the turn that would take it there is slowed in
+  // time for that.
+  const double slower = deg_to_rad(static_cast<double>(in_.tuning.steer_out_accel_deg_per_sec2));
+  const double v = max(1.0, max(v_hat_, v_cmd_));
+  for (int i = 0; i < count(wheels_); ++i) {
+    const ExecWheel &w = wheels_[i];
+    if (w.stance_up) {
+      continue;
+    }
+    const double to_go = w.plane == 1 ? 0.0 : max(0.0, plan_.wheels[i].s_land - s_);
+    const double past =
+        w.plane == 1 ? w.past_edge_cm : w.landed_past_cm + to_go * max(0.1, m_->normal_share());
+    double up = 0.0, down = 0.0, eps = 0.0, lambda = 0.0;
+    keep_off_window(m_->radius(i), m_->tyre_width(i),
+                    forward * in_.model.legs[i].roll_direction.x() +
+                        right * in_.model.legs[i].roll_direction.y(),
+                    terrain.edge_normal, m_->is_climb(), in_.tuning, up, down, eps, lambda);
+    // How far past the edge it goes per radian of turn.
+    const double per_turn = (measure.legs[i].xz.x() - pivot) * along - m_->leg_y(i) * over;
+    const double rate =
+        max(0.0, past - down - kSteerEdgeRoomCm) / (max(1e-3, abs(per_turn)) * kSteerEdgeSeconds) +
+        slower * to_go / v;
+    within(per_turn > 0.0 ? -rate : -most, per_turn < 0.0 ? rate : most);
+  }
+  // With a wheel still up, over the edge more than along it; with none, not back over it.
+  {
+    const double off = acos(clamp(over, -1.0, 1.0));
+    const double furthest = deg_to_rad(all_down ? kSteerMostDownDeg : kSteerMostDeg);
+    const double rate = max(0.0, furthest - off) / kSteerEdgeSeconds;
+    within(along > 0.0 ? -rate : -most, along < 0.0 ? rate : most);
+  }
+  // Its speed times its turn pushes it sideways: no harder than it stands that way.
+  SmallVector<Vec2d, kMaxPlanLegs> xz;
+  SmallVector<MeasuredWheel, kMaxPlanLegs> ws;
+  measured_wheels(measure, 0, 0, xz, ws);
+  auto sideways = [&](double accel) {
+    const PoseMargin r =
+        measured_margin(in_.model, measure.frame, xz, ws, measure.seat, right, accel, accel);
+    return r.support >= 3 ? r.dynamic_cm : -1e9;
+  };
+  const double pushed = sideways(kSteerSideAccelCmS2);
+  const double least = static_cast<double>(in_.tuning.min_live_stability_margin_cm);
+  double accel = kSteerSideAccelCmS2;
+  if (pushed < least) {
+    const double still = sideways(0.0);
+    accel *= still > least ? (still - least) / max(1e-6, still - pushed) : 0.0;
+  }
+  within(-accel / v, accel / v);
+  return room;
+}
+
+void Executor::step_steer(const ExecMeasure &measure, double dt) {
+  // (Not while something holds the robot: its margin low or a rim near the terrain is not the
+  // time.)
+  const bool asked = operator_turn_ != 0.0 && !operator_paused_ && !margin_watch_.hold &&
+                     !swing_stop_ && !holding_ && can_steer();
+  if (!asked && !steering_) {
+    return;
+  }
+  const Vec2d room = steer_room(measure);
+  const double most = deg_to_rad(static_cast<double>(in_.tuning.steer_out_deg_per_sec));
+  const double accel =
+      max(1e-3, deg_to_rad(static_cast<double>(in_.tuning.steer_out_accel_deg_per_sec2)));
+  const double want = asked ? clamp(operator_turn_ * most, room.x(), room.y()) : 0.0;
+  yaw_cmd_ = clamp(step_towards(yaw_cmd_, want, accel * dt), room.x(), room.y());
+  const bool turning = abs(yaw_cmd_) > 1e-6;
+  const double fades = std::exp(-dt / kSteerOwnSeconds);
+  yaw_told_ = Vec2d(max(-yaw_cmd_, yaw_told_.x() * fades), max(yaw_cmd_, yaw_told_.y() * fades));
+  yaw_asked_at_ = turning ? elapsed_ : yaw_asked_at_;
+  const Vec2d heading = unit(measure.forward);
+  if (turning && !steering_) {
+    steering_ = true;
+    yaw_seen_ = yaw_was_ = heading;
+    yaw_was_at_ = elapsed_;
+    yaw_told_ = Vec2d(max(-yaw_cmd_, 0.0), max(yaw_cmd_, 0.0));
+    log(text("steering out: turning with the rider's stick from %.1f cm on", s_));
+  }
+  if (!steering_) {
+    return;
+  }
+  // No longer told to turn it turns on for a while, as far as its drive is behind: held before it is
+  // still, its heading would be one it is seen to leave. But a robot that turns by itself -- it
+  // slips, or a drive fails -- is not followed round.
+  yaw_seen_ = unit(yaw_seen_ + (heading - yaw_seen_) * clamp(dt / kSteerSeenSeconds, 0.0, 1.0));
+  bool still = false;
+  if (const double over = elapsed_ - yaw_was_at_; over >= kSteerLookSeconds) {
+    const double rate = atan2(yaw_was_.x() * yaw_seen_.y() - yaw_was_.y() * yaw_seen_.x(),
+                              dot(yaw_was_, yaw_seen_)) /
+                        over;
+    still = abs(rate) <= deg_to_rad(kSteerStillDegS);
+    turns_on_its_own_ = abs(rate) > kSteerOwnShare * (rate < 0.0 ? yaw_told_.x() : yaw_told_.y()) +
+                                        deg_to_rad(kSteerOwnDegS);
+    yaw_was_ = yaw_seen_;
+    yaw_was_at_ = elapsed_;
+  }
+  const double since = elapsed_ - yaw_asked_at_;
+  if (turns_on_its_own_ || since >= kSteerSettleMostSeconds ||
+      (still && since >= kSteerSettleSeconds)) {
+    steering_ = false;
+    yaw_cmd_ = 0.0;
+    log(text("steering out: %s, %.1f deg from the heading the crossing was planned at",
+             turns_on_its_own_ ? "over, the robot turning faster than it is told" : "straight on",
+             rad_to_deg(acos(clamp(dot(plan_.heading, planned_heading_), -1.0, 1.0)))));
+  }
 }
 
 bool Executor::can_finish_in_place() const {
@@ -1385,7 +1623,7 @@ Executor::PlanAt Executor::between(double s_at) const {
   const ScheduleSample &p0 = plan_.samples[k];
   const ScheduleSample &p1 = plan_.samples[k + 1];
   const double a = p0.stop ? 1.0 : u - k;
-  out.b = lerp(p0.b, p1.b, a);
+  out.b = lerp(p0.b, p1.b, a) + turned_rise(s_at);
   out.pitch = lerp(p0.pitch_deg, p1.pitch_deg, a);
   out.roll = lerp(p0.roll_deg, p1.roll_deg, a);
   out.x[0] = lerp(p0.x[0], p1.x[0], a);
@@ -1436,7 +1674,7 @@ void Executor::prepare() {
       }
       w.z_top = pass == 0 ? top : max(w.z_top, top);
     }
-    w.s_drop = p.s_land;
+    w.s_drop = w.s_land_planned = p.s_land;
     double z_max = -std::numeric_limits<double>::max();
     for (double at = p.s_land; at >= p.s_land - 2.5 * m_->radius(i); at -= ds) {
       const double z = m_->clearance_z(i, m_->wheel_xy(i, at, x_at(at, w.z_top)));
@@ -1496,7 +1734,7 @@ double Executor::reach_room() const {
   if (!sm || dwelling_ || s_ < plan_.level_from_s) {
     return 0.0;
   }
-  return max(0.0, between(s_).b - (sm->b_lo + in_.tuning.leg_range_margin));
+  return max(0.0, between(s_).b - (sm->b_lo + turned_rise(s_) + in_.tuning.leg_range_margin));
 }
 
 double Executor::reach_drop() const {
@@ -2672,7 +2910,8 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
       out.leg_z[i] = wheels_[i].cmd_z;
       out.leg_x[i] = wheels_[i].cmd_x;
     }
-    out.drive_speed = 0.0;
+    out.drive_speed = out.yaw_rate = 0.0;
+    out.steering = false;
     return;
   }
   watch_measuring(lost, measure.dt);
@@ -2707,7 +2946,7 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
   }
 
   // Where the robot is along the plan, and how fast it goes.
-  s_ = dot(measure.origin_xy - plan_.origin, plan_.heading);
+  find_place(measure);
   v_hat_ = measure.speed_valid ? max(0.0, measure.speed_cm_s) : v_cmd_;
   const double v = max(v_hat_, v_cmd_);
 
@@ -4437,6 +4676,9 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
   }
   v_cmd_ = max(0.0, v_cmd_);
   out.drive_speed = v_cmd_;
+  step_steer(measure, dt);
+  out.yaw_rate = yaw_cmd_;
+  out.steering = steering_;
   // How long the command has been at rest (finishing in place, with no
   // speed measured: at rest once it has been for kUnmeasuredRestSeconds).
   cmd_still_seconds_ = v_cmd_ <= 1e-6 ? cmd_still_seconds_ + dt : 0.0;
@@ -4602,7 +4844,8 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
   // Done: past where the plan ends the crossing (or, finishing in place, at its end pose where the
   // robot stands), every wheel on the far side and every leg where it was sent.
   const char *const waiting = finish_in_place_ ? "waiting" : "rolling on";
-  if (phase_ == ExecPhase::SETTLE && (finish_in_place_ ? finish_pose_reached : s_ >= s_end_)) {
+  if (phase_ == ExecPhase::SETTLE &&
+      (finish_in_place_ ? finish_pose_reached : s_ >= s_end_ && (!turned_ || is_clear_of_edge()))) {
     // A support leg pressed into its surface stops short of its command by
     // up to its preload.
     bool settled = true;
@@ -4706,6 +4949,9 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
   }
 
   status_ = exec_phase_name(phase_);
+  if (steering_ && phase_ != ExecPhase::DONE) {
+    status_ += ", turning with the rider's stick";
+  }
   if (operator_paused_) {
     status_ += ", paused: the rider's stick is not held forward";
   } else if (finish_in_place_ && phase_ != ExecPhase::DONE) {
@@ -4737,7 +4983,7 @@ void Executor::tick_halted(const ExecMeasure &measure, LevelState &level, ExecCo
   const Tuning &t = in_.tuning;
   const double leg_speed = max(1.0, static_cast<double>(t.leg_speed));
   const double leg_accel = max(1.0, static_cast<double>(t.leg_acceleration));
-  s_ = dot(measure.origin_xy - plan_.origin, plan_.heading);
+  find_place(measure);
   v_hat_ = measure.speed_valid ? max(0.0, measure.speed_cm_s) : v_cmd_;
   const Vec2d bias = level.get_bias();
   if (!wheels_measured) {
@@ -4915,6 +5161,9 @@ void Executor::tick_halted(const ExecMeasure &measure, LevelState &level, ExecCo
   const double decel = v_cmd_ > braking ? max(halt_decel_, 2.0 * t.deceleration) : halt_decel_;
   v_cmd_ = max(0.0, v_cmd_ - decel * dt);
   out.drive_speed = v_cmd_;
+  step_steer(measure, dt);
+  out.yaw_rate = yaw_cmd_;
+  out.steering = steering_;
   diag_.braking = braking;
   diag_.braking_leg = braking_leg;
   diag_.target = 0.0;
@@ -5020,7 +5269,7 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
     far_side.gradient += options.true_far_gradient;
   }
   const Terrain &true_t = in_true.terrain;
-  const PlanModel m(in_true);
+  PlanModel m(in_true);
   const Tuning &t = in.tuning;
   const int n = count(in.legs);
   const double dt = max(1e-4, options.dt);
@@ -5098,14 +5347,17 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
   }
   const std::vector<double> held_z = lag_z;
   bool first_tick = true;
-  double travel = options.start_travel_cm, speed = max(0.0, in.entry_speed_cm_s), time = 0.0;
+  double speed = max(0.0, in.entry_speed_cm_s), time = 0.0;
   double origin_z = in.origin_z + options.true_offset_cm.x();
   Vec2d attitude = in.attitude_deg;
-  const Vec2d h = unit(in.heading);
+  // Its origin travel (cm) from a point (world xy) along its heading (a unit vector), and how fast
+  // it turns (rad/s, to its right).
+  Vec2d h = unit(in.heading);
+  Vec2d from = in.origin, at = from + h * options.start_travel_cm;
+  double travel = options.start_travel_cm, yaw_rate = 0.0, yaw_told = 0.0, turned = 0.0;
   auto frame_of = [&](double z, const Vec2d &att) {
-    return chassis_frame_from(
-        Vec3d(h.x(), h.y(), 0.0), deg_to_rad(att.x()), deg_to_rad(att.y()),
-        Vec3d(in.origin.x() + h.x() * travel, in.origin.y() + h.y() * travel, z), Vec3d{});
+    return chassis_frame_from(Vec3d(h.x(), h.y(), 0.0), deg_to_rad(att.x()), deg_to_rad(att.y()),
+                              Vec3d(at.x(), at.y(), z), Vec3d{});
   };
   auto wheel_at = [&](const ChassisFrame &f, int i, double z) {
     const double x = m.is_centre(i) ? leg[i].x() : m.corner_x(i, z);
@@ -5122,7 +5374,7 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
       seat && count(plan.samples) > 0 ? plan.samples[0].seat_x + options.seat_start_off_cm : 0.0;
   double seat_first_cmd_x = seat_sim_x;
   auto measure_now = [&]() {
-    meas.origin_xy = in.origin + h * travel;
+    meas.origin_xy = at;
     meas.origin_z = origin_z;
     meas.forward = h;
     meas.frame = frame_of(origin_z, attitude);
@@ -5245,7 +5497,11 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
     const bool paused = pause_asked || (let_go_from >= 0.0 && !in_place);
     // Finishing in place, the stick held forward again: the executor keeps
     // to the finish (set_operator ignored).
-    e.set_operator(in_place ? 1.0 : options.stick_scale, paused);
+    const double scale = options.stick_scale_steering >= 0.0 && e.can_steer()
+                             ? options.stick_scale_steering
+                             : options.stick_scale;
+    e.set_operator(in_place ? 1.0 : scale, paused,
+                   options.stick_turn ? options.stick_turn(time, e) : 0.0);
     const bool level_in_was = e.has_level_in_begun();
     // Halted and stopped, the controller ends the executor (the wheels
     // braked): from there the legs hold their last commands.
@@ -5363,7 +5619,7 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
       in_now.terrain.far_side.origin[2] += ask.refit_cm.y();
       in_now.terrain.edge_point[2] += ask.refit_cm.x();
       in_now.terrain.step_height_cm += static_cast<float>(ask.refit_cm.y() - ask.refit_cm.x());
-      in_now.origin = in.origin + h * travel;
+      in_now.origin = at;
       in_now.origin_z = origin_z;
       in_now.attitude_deg = attitude;
       in_now.entry_speed_cm_s = speed;
@@ -5466,7 +5722,37 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
                     min(1.0, dt / max(1e-3, static_cast<double>(t.servo_lag_seconds)));
     }
     speed += (cmd.drive_speed - speed) * min(1.0, dt / max(1e-3, options.drive_lag));
+    // It turns about the middle of its centre wheels, as much of what it is told to as its wheels
+    // give it, the drive's lag behind; not told to turn, it is held on its heading.
+    out.max_yaw_accel_deg_s2 =
+        max(out.max_yaw_accel_deg_s2, rad_to_deg(abs(cmd.yaw_rate - yaw_told)) / dt);
+    out.max_turn_push_cm_s2 = max(out.max_turn_push_cm_s2, abs(cmd.yaw_rate * cmd.drive_speed));
+    if (pause_asked && abs(speed) < 0.5) {
+      out.yaw_paused_deg_s = max(out.yaw_paused_deg_s, rad_to_deg(abs(cmd.yaw_rate)));
+    }
+    yaw_told = cmd.yaw_rate;
+    const double told = cmd.yaw_rate * options.yaw_share + deg_to_rad(options.yaw_drift_deg_s);
+    yaw_rate +=
+        ((cmd.steering ? told : 0.0) - yaw_rate) * min(1.0, dt / max(1e-3, options.drive_lag));
     travel += speed * dt;
+    at = from + h * travel;
+    if (yaw_rate != 0.0) {
+      double pivot = 0.0;
+      int centres = 0;
+      for (int i = 0; i < n; ++i) {
+        pivot += m.is_centre(i) ? leg[i].x() : 0.0;
+        centres += m.is_centre(i) ? 1 : 0;
+      }
+      pivot /= max(1, centres);
+      const Vec2d about = at + h * pivot;
+      const double by = yaw_rate * dt;
+      const Vec2d right(-h.y(), h.x());
+      h = unit(h * std::cos(by) + right * std::sin(by));
+      from = at = about - h * pivot;
+      travel = 0.0;
+      turned += by;
+      m.face(at, h);
+    }
     // The chassis on its support legs: a rigid base fitted by least squares to where each support
     // leg puts it (B + x tan(pitch) + y tan(roll) = the contact's centre height less the leg's
     // height), on the terrain as it is (a ridge under a wheel holds it up).
@@ -5579,9 +5865,18 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
     measure_now();
     // The checks, against the terrain as it is.
     for (int i = 0; i < n; ++i) {
-      const WheelPlan &p = plan.wheels[i];
+      const WheelPlan &p = e.get_plan().wheels[i];
       const Vec3d w = meas.legs[i].wheel_world;
       const double d = true_t.distance_past_edge(Vec2d(w.x(), w.y()));
+      // On the far side: over it by no more than its own width (up), or its rim in the face (down).
+      if (e.is_support(i) && e.get_wheels()[i].plane == 1) {
+        const double half =
+            0.5 * m.tyre_width(i) *
+            abs(dot(Vec2d(-m.roll_direction(i).y(), m.roll_direction(i).x()), true_t.edge_normal));
+        const double rim = m.radius(i) * abs(dot(m.roll_direction(i), true_t.edge_normal));
+        const double room = d - half - (m.is_climb() ? 0.0 : rim);
+        out.min_far_edge_room_cm = min(out.min_far_edge_room_cm, room);
+      }
       // On the ground on the near side: carrying, as the executor has it, or a
       // wheel it is lifting that still carries load.
       const bool loaded = e.get_wheels()[i].plane == 0 &&
@@ -5630,6 +5925,14 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
       {
         out.min_margin_cm = min(out.min_margin_cm, min(0.0, r.dynamic_cm));
       }
+      if (yaw_rate != 0.0 && r.support >= 3) {
+        const double push = abs(speed * yaw_rate);
+        out.min_turn_margin_cm =
+            min(out.min_turn_margin_cm,
+                measured_margin(options.true_model ? *options.true_model : in.model, meas.frame, xz,
+                                ws, meas.seat, Vec2d(-h.y(), h.x()), push, push)
+                    .dynamic_cm);
+      }
       const double margin = r.support >= 3  ? r.dynamic_cm
                             : r.support > 0 ? min(0.0, r.dynamic_cm)
                                             : -1.0;
@@ -5653,6 +5956,9 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
     }
     if (in_place) {
       out.in_place_travel_cm = max(out.in_place_travel_cm, e.get_s() - out.in_place_at_cm);
+    }
+    if (out.can_steer_at < 0.0 && e.can_steer()) {
+      out.can_steer_at = time;
     }
     if (out.can_finish_from_cm < 0.0 && e.can_finish_in_place()) {
       out.can_finish_from_cm = e.get_s();
@@ -5719,6 +6025,9 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
     }
   }
   out.end_phase = e.get_phase();
+  out.turned_deg = rad_to_deg(turned);
+  out.final_yaw_rate_deg_s = rad_to_deg(yaw_rate);
+  out.held_heading_off_deg = rad_to_deg(acos(clamp(dot(h, e.get_heading()), -1.0, 1.0)));
   out.final_attitude_deg = attitude;
   out.final_planned_attitude_deg = e.get_planned_attitude();
   out.counts = e.get_counts();

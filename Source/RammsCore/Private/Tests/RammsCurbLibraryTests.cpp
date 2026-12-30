@@ -33,7 +33,8 @@ namespace RammsCurbLibraryTests
 		X(BrakingDeceleration, braking_deceleration) X(CrossingSpeedRatio, crossing_speed_ratio) X(SpeedSmoothingCm, speed_smoothing_cm) \
 		X(HeadingGain, heading_gain) X(CrossTrackGainDegPerCm, cross_track_gain_deg_per_cm) X(MaxCrossTrackSteerDeg, max_cross_track_steer_deg) \
 		X(bAllowPlannedStop, allow_planned_stop) X(LegSpeed, leg_speed) X(BaseHeightSpeed, base_height_speed) \
-		X(CenterShiftSpeed, center_shift_speed) X(SettleTolerance, settle_tolerance) X(PlantPreload, plant_preload) \
+		X(CenterShiftSpeed, center_shift_speed) X(SteerOutDegPerSec, steer_out_deg_per_sec) \
+		X(SteerOutAccelDegPerSec2, steer_out_accel_deg_per_sec2) X(SettleTolerance, settle_tolerance) X(PlantPreload, plant_preload) \
 		X(TouchdownSpeed, touchdown_speed) X(MainWheelPreload, main_wheel_preload) X(ServoLagSeconds, servo_lag_seconds) \
 		X(LegRangeMargin, leg_range_margin) X(SwingClearance, swing_clearance) X(ChassisUnderside, chassis_underside) \
 		X(ChassisClearance, chassis_clearance) X(FaceMargin, face_margin) X(EdgeMargin, edge_margin) X(LandingOverlap, landing_overlap) \

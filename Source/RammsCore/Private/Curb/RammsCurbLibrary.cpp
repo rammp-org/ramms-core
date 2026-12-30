@@ -246,6 +246,8 @@ namespace RammsCurb
 		Out.leg_speed = From.LegSpeed;
 		Out.base_height_speed = From.BaseHeightSpeed;
 		Out.center_shift_speed = From.CenterShiftSpeed;
+		Out.steer_out_deg_per_sec = From.SteerOutDegPerSec;
+		Out.steer_out_accel_deg_per_sec2 = From.SteerOutAccelDegPerSec2;
 		Out.settle_tolerance = From.SettleTolerance;
 		Out.plant_preload = From.PlantPreload;
 		Out.touchdown_speed = From.TouchdownSpeed;
@@ -360,6 +362,8 @@ namespace RammsCurb
 		Out.LegSpeed = From.leg_speed;
 		Out.BaseHeightSpeed = From.base_height_speed;
 		Out.CenterShiftSpeed = From.center_shift_speed;
+		Out.SteerOutDegPerSec = From.steer_out_deg_per_sec;
+		Out.SteerOutAccelDegPerSec2 = From.steer_out_accel_deg_per_sec2;
 		Out.SettleTolerance = From.settle_tolerance;
 		Out.PlantPreload = From.plant_preload;
 		Out.TouchdownSpeed = From.touchdown_speed;

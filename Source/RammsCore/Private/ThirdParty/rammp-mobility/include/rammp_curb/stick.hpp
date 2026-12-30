@@ -18,6 +18,9 @@ namespace rammp::curb {
  */
 constexpr double kPauseHoldSeconds = 0.5;
 
+/** Where the crossing can steer, the stick reads forward as far round from straight ahead (deg). */
+constexpr double kSteeringSectorDeg = 80.0;
+
 /** What the rider asks of a crossing with the stick. */
 enum class StickIntent : std::uint8_t {
   /** Held forward: go on, at StickGate::get_scale of the plan's speed. */
@@ -46,14 +49,21 @@ public:
 
   /**
    * One tick of dt (s): Forward, turn and strafe as the drive controls
-   * carry them, each -1..1 (forward, turning right, to the right).
+   * carry them, each -1..1 (forward, turning right, to the right). steering: the crossing can steer
+   * now (StickStage::can_steer): forward is then as far round as kSteeringSectorDeg, and how far
+   * the stick is to the side is a turn (get_turn).
    */
-  StickIntent step(const StickSpec &settings, double forward, double turn, double strafe,
-                   double dt);
+  StickIntent step(const StickSpec &settings, double forward, double turn, double strafe, double dt,
+                   bool steering = false);
 
   StickIntent get_intent() const { return intent_; }
   /** Held forward, how far (0..1): the share of the plan's speed asked for; else 0. */
   double get_scale() const { return scale_; }
+  /**
+   * How far to the side the stick asks to turn, where the crossing can steer (-1..1, positive to
+   * the right): nothing within release_fraction, and all of it at the end of its travel.
+   */
+  double get_turn() const { return turn_; }
   /** How long (s) the stick has read what it reads now, without a break. */
   double get_seconds() const { return seconds_; }
   /** How long (s) the stick has read back without a break; 0 when it does not. */
@@ -68,6 +78,7 @@ public:
 private:
   StickIntent intent_ = StickIntent::LET_GO;
   double scale_ = 0.0;
+  double turn_ = 0.0;
   /** Held forward, how long (s) it has been out of forward. */
   double out_seconds_ = 0.0;
   double seconds_ = 0.0;
@@ -96,6 +107,11 @@ struct StickStage {
    * taken on an earlier tick).
    */
   bool finishing_in_place = false;
+  /**
+   * The robot may turn: every wheel is across, or up and clear on its way over
+   * (Executor::can_steer; a per-wheel crossing only).
+   */
+  bool can_steer = false;
 };
 
 /** What the stick does to a crossing on a tick. */
@@ -120,6 +136,8 @@ struct StickDecision {
   StickAction action = StickAction::PAUSE;
   /** Go: the share of the plan's speed the stick asks. */
   double scale = 0.0;
+  /** Where the crossing can steer: how far to the side the stick asks to turn (StickGate). */
+  double turn = 0.0;
   /**
    * Pause and FINISH_IN_PLACE: the status line, saying why and what the
    * stick does next; Cancel: why, for the log.
@@ -139,9 +157,11 @@ const char *finishing_in_place_why();
  * (a robot paused short of there that rolled on into it, the stick long let
  * go, at once); until then it pauses, and forward again goes on along the
  * plan. Before any leg has moved for the curb, back or sideways read for
- * release_seconds cancels. Levelled in with no wheel yet lifted, back read
- * for cancel_hold_seconds with the robot at rest cancels. Anything else -- let
- * go, or any direction once a wheel has begun to cross -- pauses.
+ * release_seconds cancels. Where the crossing can steer, the stick to one side turns the robot:
+ * held forward as well it goes on turning; to the side alone it pauses, or finishes in place, as
+ * above. Levelled in with no wheel yet lifted, back read for cancel_hold_seconds with the robot at
+ * rest cancels. Anything else -- let go, or any direction once a wheel has begun to cross --
+ * pauses.
  */
 StickDecision decide_stick(const StickSpec &settings, const StickGate &gate,
                            const StickStage &stage);
