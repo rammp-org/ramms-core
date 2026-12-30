@@ -60,12 +60,21 @@ struct PlanCheck {
   bool is_ok() const { return num_wrong == 0; }
 };
 
+/** Where a plan is taken up. */
+enum class PlanFrom {
+  /** Its beginning: the robot stands before the curb, in its drive stance. */
+  START,
+  /** Some way into it, level already: how it begins is not looked at (back_out_plan). */
+  MIDWAY,
+};
+
 /**
  * Holds plan to all of the above for the crossing in asks for. A refusal is no plan to drive, and
  * is not ok. Whatever is in a plan that is damaged, it says so: it does not fail on it, nor take
  * long.
  */
-PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan);
+PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan,
+                     PlanFrom from = PlanFrom::START);
 
 /**
  * Drives plan once in the model, with the executor that would drive the robot by it, round a robot

@@ -883,7 +883,7 @@ void Check::timing(const PlanModel &m) {
 }
 } // namespace
 
-PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan) {
+PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan, PlanFrom from) {
   PlanCheck out;
   auto none = [&out](const std::string &why) {
     out.num_wrong = 1;
@@ -911,6 +911,10 @@ PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan) {
   }
   // As the plan has it: from its origin, the seat at the height it was planned at.
   PlannerInput asked = in;
+  if (from == PlanFrom::MIDWAY && count(plan.samples) > 0) {
+    asked.entry_speed_cm_s = plan.samples.front().v; // (Nobody drives it from there.)
+    asked.tuning.allow_slow_crossing = true;
+  }
   if (plan.seat_fallback && in.seat_fallback.set) {
     asked.model.seat.height_cm = in.seat_fallback.height_cm;
     asked.model.seat.x_range = in.seat_fallback.x_range;
@@ -923,7 +927,9 @@ PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan) {
   at_plan_origin(asked, plan);
   const PlanModel m(asked);
   Check rest(asked, plan, out);
-  rest.level_in(m);
+  if (from == PlanFrom::START) {
+    rest.level_in(m);
+  }
   rest.poses(m);
   rest.end(m);
   rest.rates(m);

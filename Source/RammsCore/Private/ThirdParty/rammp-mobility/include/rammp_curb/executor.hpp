@@ -4,6 +4,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -243,6 +244,17 @@ constexpr double kSteerOwnSeconds = 0.5;
  */
 constexpr double kSteerAheadCm = 0.5;
 constexpr double kSteerBackCmS = 30.0;
+/**
+ * Sent the other way (Executor::turn_about), a wheel on the ground in the window it then has, or
+ * within this much (cm) of it, is up before the robot moves.
+ */
+constexpr double kByWindowCm = 2.0;
+/**
+ * ...and up once it is no more than this (cm) under the height it is carried over the edge at (what
+ * that is raised by, the higher side found above its plane, left out with its leg at its end): its
+ * leg may be at the end of its reach, and the chassis goes no higher until the robot moves.
+ */
+constexpr double kByWindowToleranceCm = 1.0;
 /** A hold lasting longer than this (s) faults the crossing. */
 constexpr double kHoldTimeoutSeconds = 5.0;
 /** The lift's permits: the centre wheels within this (cm) of their planned fore/aft. */
@@ -263,6 +275,8 @@ constexpr double kClearToleranceCm = 0.3;
  * touchdown or a fault.
  */
 constexpr double kTouchCm = 0.3;
+/** A wheel being set down with the edge still under its rim is kept this much (cm) over it. */
+constexpr double kLandingRimCm = 0.3;
 /**
  * The far surface under a wheel is where the trace there finds it, over this time (s), once that is
  * more than this (cm) under its plane and bias. What the traces are off, by the wheels that carry
@@ -672,7 +686,8 @@ struct ExecMeasure {
   /**
    * The terrain traced this tick ahead of and under each wheel (at kProbeAheadCm along Forward from
    * its centre), for the terrain monitor, the landing check and swing clearance; none: those checks
-   * see nothing (and do not act).
+   * see nothing (and do not act). On the way back out of a crossing (Executor::is_going_back) as
+   * far the other way, where the robot goes: ahead_cm is then under 0 for those ahead of it.
    */
   std::vector<TerrainProbe> probes;
   /**
@@ -789,6 +804,14 @@ struct ExecWheel {
    * from then, so one aimed higher at once (the stick let go) has its time to get up there.
    */
   double at_aim_at = 0.0;
+  /** Being set down, the edge still under its rim: down as the robot goes on (planting_target). */
+  bool waits_on_edge = false;
+  /** Lifting, the stick let go: as high as its leg goes with the chassis where it stands. */
+  bool waits_on_chassis = false;
+  /** Sent the other way (Executor::turn_about), it stood in the window it has now, or by it. */
+  bool stood_inside = false;
+  /** Sent the other way, it was in the air where the plan it goes by now has it down. */
+  bool down_first = false;
   /**
    * The attitude loop's share (cm), while it supports; and the tilt of the plane that best fits the
    * support legs' preloads, taken out (cm): the preloads share the load out among the legs, but do
@@ -802,6 +825,14 @@ struct ExecWheel {
    */
   double z_top = 0.0;
   double s_drop = 0.0;
+  /**
+   * In the air when the stick was let go: how high its centre was then (world, cm), and how far the
+   * robot had come (S). It is not let down while the robot stands -- its leg, or its arm, would come
+   * down on the edge the robot was to have carried it past -- and comes down over what is left of
+   * the way to its landing once the robot goes on.
+   */
+  std::optional<double> kept_z;
+  double kept_s = 0.0;
   /**
    * Where the plan as it was made lands it (S): the plan's own WheelPlan::s_land moves as the robot
    * steers out.
@@ -1073,14 +1104,15 @@ public:
   /** Turning, or turned too shortly ago for its heading to be held (ExecCommand::steering). */
   bool is_steering() const { return steering_; }
   /** The heading to hold (world, unit), and a point of the line along it the robot keeps to. */
-  const Vec2d &get_heading() const { return plan_.heading; }
+  Vec2d get_heading() const { return going_back_ ? plan_.heading * -1.0 : plan_.heading; }
   const Vec2d &get_line_origin() const { return plan_.origin; }
 
   /**
    * Nothing left of the crossing needs the robot to travel: every wheel is on the far side
    * (planted, loading or being set down there) or off the ground past its window (Lifting or Clear,
    * landed_past_cm at DDown or on), over the far surface where it may be set down -- the rear
-   * wheels, the last to cross, can touch down there. False halted, done, or not running.
+   * wheels, the last to cross, can touch down there, and clear of the edge all the way down with
+   * the robot standing. False halted, done, or not running.
    */
   bool can_finish_in_place() const;
   /**
@@ -1091,6 +1123,30 @@ public:
    */
   bool finish_in_place(const std::string &why);
   bool is_finishing_in_place() const { return finish_in_place_; }
+
+  /**
+   * The robot may be sent the other way (turn_about): it stands, levelled in, a wheel has begun to
+   * cross, and every wheel is on the ground or as far up as it goes there. Not once it may finish
+   * where it stands (can_finish_in_place), or has been steered; nor halted or done.
+   */
+  bool can_turn_about() const;
+  /**
+   * From the next tick, the other way: back out of the crossing over the plan's own poses
+   * (back_out.hpp), its rear wheels first, to stand where it came from, Done there in its drive
+   * stance (at kBackOutSpeeds) -- or, going back already, on over the curb again. It is driven with
+   * every check a crossing has, and the stick means what it does going forward (set_operator),
+   * read the other way. False, and why, nothing changed, where can_turn_about is not, where there is
+   * no such way back, or where a wheel that has just landed by the edge would not lift clear of it
+   * again from there, or not with those that are up.
+   *
+   * Going back, what is measured of the robot and what it is sent (tick) are as ever, and so is what
+   * is asked here of its heading, its attitude and its centre wheels; the plan, the wheels' surfaces
+   * and windows, and how far it has come (get_plan, get_input, get_wheels, get_s) are those of the
+   * crossing it is on now: seen from its other end, over the edge the other way.
+   */
+  bool turn_about(std::string &out_why);
+  /** On its way back out. */
+  bool is_going_back() const { return going_back_; }
 
   /**
    * Stop the crossing (an abort, or a fault outside the executor): from the next tick the robot is
@@ -1148,7 +1204,9 @@ public:
   const std::string &get_status() const { return status_; }
   double get_s() const { return s_; }
   /** The plan's fore/aft for the centre wheel on side where the robot is (cm). */
-  double plan_centre_x(int side) const { return between(s_).x[side]; }
+  double plan_centre_x(int side) const {
+    return going_back_ ? -between(s_).x[1 - side] : between(s_).x[side];
+  }
   double get_end_s() const { return s_end_; }
   double get_elapsed() const { return elapsed_; }
   const ExecCounts &get_counts() const { return counts_; }
@@ -1156,7 +1214,9 @@ public:
   const CurbSchedule &get_plan() const { return plan_; }
   const PlannerInput &get_input() const { return in_; }
   /** The planned attitude where the robot is (deg; pitch, roll). */
-  Vec2d get_planned_attitude() const { return planned_attitude_; }
+  Vec2d get_planned_attitude() const {
+    return going_back_ ? planned_attitude_ * -1.0 : planned_attitude_;
+  }
   /** The chassis origin's commanded world height (cm). */
   double get_base_command() const { return b_cmd_; }
   const std::vector<ExecWheel> &get_wheels() const { return wheels_; }
@@ -1181,6 +1241,8 @@ public:
   bool has_crossing_begun() const;
 
 private:
+  /** tick, in the frame of the way it goes (is_going_back). */
+  void tick_ahead(const ExecMeasure &measure, LevelState &level, ExecCommand &out);
   /**
    * The plan's values between its samples at travel SAt: chassis height, attitude, centre fore/aft
    * by side. Past a planned stop the robot leaves from where it re-posed to.
@@ -1300,6 +1362,8 @@ private:
    * its drop, then the profile 0.3 s ahead and the far surface's support.
    */
   double swing_world_z(int leg, const ExecMeasure &measure, double v) const;
+  /** That, not let down while the stick is let go (ExecWheel::kept_z). */
+  double kept_world_z(int leg, const ExecMeasure &measure, double world_z);
   /** Clamped to the leg's reach at fore/aft x (cm, chassis frame). */
   double clamp_to_reach(int leg, double x, double z) const;
   /**
@@ -1523,14 +1587,29 @@ private:
   /**
    * A landing wheel's target (chassis z, cm): its contact press_cm into the far surface from the
    * chassis as measured (moved on a servo lag along the plan's height) -- it carries nothing, so
-   * the height the chassis rides at on the others' preloads does not move it.
+   * the height the chassis rides at on the others' preloads does not move it. While the edge is
+   * still under its rim (the robot let go, or creeping, as it began to land) it is kept
+   * kLandingRimCm over it, and out_waits: it goes down as the robot goes on.
    */
   double planting_target(int leg, const ExecMeasure &measure, double ahead_cm, const Vec2d &bias,
-                         double press_cm) const;
+                         double press_cm, bool *out_waits = nullptr) const;
+  /**
+   * How far (cm) the rim of a wheel over the far surface, its centre at centre (world), is over the
+   * edge; none where the edge is not under it.
+   */
+  std::optional<double> rim_over_edge(int leg, const Vec3d &centre) const;
+  /** Lowered from where it is with the robot standing, its rim goes past the edge all the way. */
+  bool lands_clear(int leg) const;
 
   PlannerInput in_;
   std::unique_ptr<PlanModel> m_;
   CurbSchedule plan_;
+  /** Going back, and the crossing it went back from: what it was planned from, and its plan. */
+  bool going_back_ = false;
+  /** The level-in was done as of the last tick. */
+  bool levelled_ = false;
+  PlannerInput in_ahead_;
+  CurbSchedule plan_ahead_;
   /**
    * The seat's commanded pivot fore/aft (cm), from where it was measured
    * as the run began, stepped toward the plan's.
@@ -1836,6 +1915,9 @@ struct ExecDryRunResult {
    */
   double can_steer_at = -1.0;
   double turned_deg = 0.0;
+  /** How often it was sent the other way (turn_about_at_cm), and why it last was not. */
+  int turned_about = 0;
+  std::string turn_refused;
   double final_yaw_rate_deg_s = 0.0;
   double held_heading_off_deg = 0.0;
   double min_far_edge_room_cm = std::numeric_limits<double>::max();
@@ -1876,11 +1958,12 @@ struct ExecDryRunResult {
   /**
    * Paused by the stick (ExecDryRunOptions::pause_at_travel_cm): lifts and level-ins begun
    * meanwhile, how far (cm) the robot went on from where it was let go, and how long (s) it then
-   * stood at rest (under 0.5 cm/s).
+   * stood at rest (under 0.5 cm/s). And the most a wheel in the air came down meanwhile (cm).
    */
   int begun_while_paused = 0;
   double paused_travel_cm = 0.0;
   double paused_rest_seconds = 0.0;
+  double let_down_cm = 0.0;
   /**
    * Let go for good (ExecDryRunOptions::finish_in_place_at_travel_cm): where along the plan (cm)
    * the stick was let go (-1 never), where the executor took up finishing in place (-1 never), and
@@ -2116,6 +2199,12 @@ struct ExecDryRunOptions {
   double yaw_drift_deg_s = 0.0;
   /** The stick's share of the plan's speed once the robot can steer (less than 0: stick_scale). */
   double stick_scale_steering = -1.0;
+  /**
+   * The robot sent the other way (Executor::turn_about): the stick let go once it is this far along
+   * the plan (cm), and the robot, at rest, sent back; let go again this far along the way back (its
+   * own S), and sent on over the curb; and so on.
+   */
+  std::vector<double> turn_about_at_cm;
   /**
    * The stick let go for good once the robot has gone this far along the plan (cm; the largest
    * double never), as the controller's stick then has it (rammp::curb::decide_stick): paused until

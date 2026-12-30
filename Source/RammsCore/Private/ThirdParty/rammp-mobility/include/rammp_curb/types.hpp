@@ -303,7 +303,9 @@ struct SeatSpec {
  * pushed to the side for release_seconds cancels the crossing and hands the robot back to its
  * drive mode; levelled in with no wheel yet lifted, held back for
  * cancel_hold_seconds at rest does the same, the legs taken back to the drive
- * stance; once a wheel has begun to cross, nothing but forward moves it.
+ * stance; once a wheel has begun to cross, that backs out of the crossing (back_out) -- a few cm/s,
+ * for as long as the stick is held back, forward again going on over the curb -- and nothing else
+ * but forward moves it.
  *
  * Once it is far enough on that the rear wheels
  * can touch down on the far surface (nothing left of it needs the robot to travel), the stick out
@@ -354,6 +356,13 @@ struct StickSpec {
    * with the robot at rest cancels the crossing.
    */
   float cancel_hold_seconds = 0.75f;
+
+  /**
+   * With a wheel that has begun to cross, the stick held back for cancel_hold_seconds, the robot at
+   * rest, backs out of the crossing the way it came (Executor::turn_about; a per-wheel crossing
+   * only). Nothing here sees what is behind the robot. False: it stays paused.
+   */
+  bool back_out = true;
 
   /**
    * Past where the rear wheels can touch down: the stick out of

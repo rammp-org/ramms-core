@@ -229,9 +229,25 @@ namespace RammsCurb
  * crossing; levelled in with no wheel yet lifted, held back for
  * Stick.CancelHoldSeconds, the robot at rest, does -- either way handing
  * the robot back to the drive mode it came from (phase Aborted), which
- * takes the legs back to its stance. Once a wheel has begun to cross,
- * nothing but forward moves the robot along the plan: it is laid along one
- * heading and cannot be backed out of.
+ * takes the legs back to its stance: once the legs have moved, only as the
+ * stick is let go ("Cancelled -- release the stick to drive"), or that mode
+ * would reverse the robot at its own speed at once.
+ *
+ * Backing out (Stick.bBackOut, on by default): once a wheel has begun to
+ * cross, the stick held back for Stick.CancelHoldSeconds, the robot at rest,
+ * sends it back the way it came (rammp::curb::Executor::turn_about): over
+ * the plan's own poses, last first, as a crossing the other way that starts
+ * in the middle, with every check a crossing has, at 10 cm/s at the most, for
+ * as long as the stick is held back. Let go, it pauses, as ever; held forward
+ * for Stick.ReleaseSeconds from there, it goes on over the curb again. Clear
+ * of the edge where it came from, it rests there ("Finished -- release the
+ * stick to drive") until the stick, still back, has come to centre, and is
+ * Done ("backed out of the crossing", DidBackOut). From a few places there is
+ * no way back that every check passes, or a wheel that has just landed by the
+ * edge does not lift clear of it again from where it stands: then it says so
+ * and stays paused, and forward goes on. And
+ * nothing here looks at what is behind the robot. Nothing else but forward
+ * moves it then, to either side only as the crossing ends (CanSteer).
  *
  * Finishing in place: once the crossing (up or down) is far enough on that
  * the rear wheels can touch down on the far surface -- nothing left of it
@@ -515,6 +531,15 @@ public:
 	 *  side or up and clear on its way there. */
 	UFUNCTION(BlueprintPure, Category = "Ramms|Curb")
 	bool CanSteer() const;
+
+	/** Whether the robot is on its way back out of a crossing (Stick.bBackOut). */
+	UFUNCTION(BlueprintPure, Category = "Ramms|Curb")
+	bool IsBackingOut() const;
+
+	/** Whether the last crossing ended where it began, backed out of: Done all the same, the robot in its drive
+	 *  stance clear of the curb. */
+	UFUNCTION(BlueprintPure, Category = "Ramms|Curb")
+	bool DidBackOut() const { return bBackedOut; }
 
 	/** Whether the last crossing's hand-back put the rider's own seat back
 	 *  (Seat.bRestoreRiderSeat: the mode handed back to took the seat's
@@ -1350,6 +1375,11 @@ private:
 	 *  and the line kept to, are where the robot is now -- and stay there once
 	 *  it goes straight again. */
 	void FollowSteering();
+	/** Which way the robot goes along its heading: 1, or -1 on its way back out of a crossing. */
+	double Way() const;
+	/** The crossing the other way (rammp::curb::Executor::turn_about): back out of it, or on again. False, and why in
+	 *  TurnRefused, where it cannot. */
+	bool TurnAbout(const FString& Why);
 	/** The rider has cancelled the crossing with the stick: handed back to
 	 *  the drive mode it came from. */
 	void CancelByRider(const FString& Why);
@@ -1944,6 +1974,9 @@ private:
 	double	StickPausedSeconds = 0.0;
 	double	PausedStillSeconds = 0.0;
 	FString StickWhy;
+	/** Cancelled by the stick held back once the legs had moved for the curb: handed back as it is let go (why, for
+	 *  the log). */
+	FString CancelledWhy;
 	/** Done, but the hand-back held while the stick reads back
 	 *  (rammp::curb::hand_back_waits; logged once). */
 	bool bHandBackWaiting = false;
@@ -1961,6 +1994,11 @@ private:
 	 *  kRunawayLagSeconds), or rolling back faster than kRollBackCmS. */
 	double RunawaySeconds = 0.0;
 	double RunawayCommand = 0.0;
+	/** Backed out of its last crossing; why it could not turn about, while the stick still asks for that; and when it
+	 *  last did (s of the crossing, its pauses left out). */
+	bool	bBackedOut = false;
+	FString TurnRefused;
+	double	TurnedAtSeconds = 0.0;
 	/** The per-wheel crossing's speed trim (cm/s): an integral of the chassis
 	 *  speed's shortfall against its command (as the chassis can follow it),
 	 *  added to what the carrying driven wheels are asked -- the wheels' own

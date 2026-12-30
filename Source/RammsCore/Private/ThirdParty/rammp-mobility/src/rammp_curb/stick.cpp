@@ -35,11 +35,12 @@ void StickGate::reset() {
   out_seconds_ = 0.0;
   seconds_ = 0.0;
   off_seconds_ = 0.0;
+  back_rest_seconds_ = 0.0;
   turn_ = 0.0;
 }
 
 StickIntent StickGate::step(const StickSpec &settings, double forward, double turn, double strafe,
-                            double dt, bool steering) {
+                            double dt, bool steering, bool at_rest) {
   dt = max(0.0, dt);
   const double release = clamp(static_cast<double>(settings.release_fraction), 0.0, 1.0);
   const double engage = clamp(static_cast<double>(settings.engage_fraction), release, 1.0);
@@ -69,6 +70,7 @@ StickIntent StickGate::step(const StickSpec &settings, double forward, double tu
       // Held forward still -- or wavering, on at the share it had.
       seconds_ += dt;
       off_seconds_ = 0.0;
+      back_rest_seconds_ = 0.0;
       return intent_;
     }
   }
@@ -86,6 +88,8 @@ StickIntent StickGate::step(const StickSpec &settings, double forward, double tu
   // Out of forward: counted on through let go, sideways and back alike.
   off_seconds_ = now == StickIntent::FORWARD ? 0.0 : off_seconds_ + dt;
   intent_ = now;
+  back_rest_seconds_ =
+      now == StickIntent::BACK && at_rest && size >= engage ? back_rest_seconds_ + dt : 0.0;
   return intent_;
 }
 
@@ -119,7 +123,10 @@ StickDecision decide_stick(const StickSpec &settings, const StickGate &gate,
       return out;
     }
     out.why =
-        "Paused: let go, the crossing finishes where the robot stands -- push forward to go on";
+        stage.going_back
+            ? "Paused: let go, it ends where the robot stands -- pull back to go on back"
+            : "Paused: let go, the crossing finishes where the robot stands -- push forward to "
+              "go on";
     return out;
   }
   const bool back = intent == StickIntent::BACK;
@@ -155,7 +162,31 @@ StickDecision decide_stick(const StickSpec &settings, const StickGate &gate,
     return out;
   }
   if (back) {
-    out.why = "Paused: a wheel has begun to cross, so it cannot back out -- push forward to finish";
+    // A wheel has begun to cross: the other way, once the robot stands with every wheel down or up.
+    // (Forward again, the way it set out, needs no second thought: no longer than letting go does.)
+    if (!settings.back_out && !stage.going_back) {
+      out.why = "Paused: a wheel has begun to cross -- push forward to finish";
+      return out;
+    }
+    const double hold = stage.going_back ? settings.release_seconds : settings.cancel_hold_seconds;
+    const double held = gate.get_back_at_rest_seconds();
+    if (stage.at_rest && stage.can_turn_about && held >= hold) {
+      out.action = StickAction::TURN_ABOUT;
+      out.why = stage.going_back ? "the rider pushed the stick forward: on over the curb again"
+                                 : "the rider held the stick back: back out of the crossing";
+      return out;
+    }
+    out.why = stage.going_back
+                  ? std::string("Paused: held forward -- it goes on over the curb once "
+                                "the robot is at rest")
+              : stage.at_rest && stage.can_turn_about
+                  ? text("Paused: hold the stick back %.1f s more to back out of the crossing",
+                         max(0.0, hold - held))
+                  : std::string(
+                        "Paused: held back -- it backs out of the crossing once the robot stands, "
+                        "every wheel down or carried");
+  } else if (stage.going_back) {
+    out.why = "Paused: pull the stick back to go on back, or push it forward to cross after all";
   } else if (intent == StickIntent::SIDEWAYS) {
     out.why = stage.can_steer
                   ? "Paused: push forward to go on, and to one side as well to turn"
@@ -167,6 +198,10 @@ StickDecision decide_stick(const StickSpec &settings, const StickGate &gate,
 }
 
 bool hand_back_waits(const StickGate &gate) { return gate.get_intent() == StickIntent::BACK; }
+
+bool hand_back_waits(const StickGate &gate, bool going_back, double forward, double centre_band) {
+  return hand_back_waits(gate) || (going_back && hand_back_needs_centre(forward, centre_band));
+}
 
 bool hand_back_needs_centre(double forward, double centre_band) { return forward < -centre_band; }
 

@@ -120,6 +120,25 @@ void FiveBarGrid::build(const std::function<bool(double x, double z)> &reachable
   }
 }
 
+FourBarTable FourBarTable::turned_about() const {
+  FourBarTable out = *this;
+  for (double &x : out.x_cm_) {
+    x = -x;
+  }
+  return out;
+}
+
+FiveBarGrid FiveBarGrid::turned_about() const {
+  FiveBarGrid out = *this;
+  for (int j = 0; j < num_z_; ++j) {
+    for (int i = 0; i < num_x_; ++i) {
+      out.cells_[j * num_x_ + i] = cell(num_x_ - 1 - i, j);
+    }
+  }
+  out.origin_[0] = -(origin_.x() + (num_x_ - 1) * x_step_);
+  return out;
+}
+
 bool FiveBarGrid::contains(double x, double z) const {
   if (!is_valid()) {
     return false;

@@ -69,7 +69,7 @@ namespace RammsCurbLibraryTests
 		X(ForeSlowDownCmS, fore_slow_down_cm_s) X(ShiftAccelCmS2, shift_accel_cm_s2)
 	#define RAMMS_CURB_STICK(X) \
 		X(bRequired, required) X(EngageFraction, engage_fraction) X(ReleaseFraction, release_fraction) X(ReleaseSeconds, release_seconds) \
-		X(ForwardSectorDeg, forward_sector_deg) X(CancelHoldSeconds, cancel_hold_seconds) \
+		X(ForwardSectorDeg, forward_sector_deg) X(CancelHoldSeconds, cancel_hold_seconds) X(bBackOut, back_out) \
 		X(FinishInPlaceConfirmSeconds, finish_in_place_confirm_seconds)
 	#define RAMMS_CURB_PROFILE(X) \
 		X(StepHeightCm, step_height_cm) X(EdgeDistanceCm, edge_distance_cm) X(EdgeSkewCm, edge_skew_cm) X(ApproachAngleDeg, approach_angle_deg) \

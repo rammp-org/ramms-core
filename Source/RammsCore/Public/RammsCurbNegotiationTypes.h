@@ -311,8 +311,11 @@ struct RAMMSCORE_API FRammsCurbSeat
  * pushed forward again. Before any leg has moved for the curb, pulled back or
  * pushed to the side for ReleaseSeconds cancels the crossing and hands the robot back to its
  * drive mode; levelled in with no wheel yet lifted, held back for
- * CancelHoldSeconds at rest does the same, the legs taken back to the drive
- * stance; once a wheel has begun to cross, nothing but forward moves it.
+ * CancelHoldSeconds at rest does the same as soon as the stick is let go
+ * (that mode would reverse the robot at once), the legs taken back to the drive
+ * stance; once a wheel has begun to cross, it backs out of the crossing (bBackOut; RAMMP Gen2 only),
+ * for as long as the stick is held back, and forward again goes on over the curb. Nothing else but
+ * forward moves it then.
  *
  * As it comes off the curb -- every wheel down on the far side, or up and clear on its way there --
  * the stick held forward and to one side as well turns the robot (Tuning.SteerOutDegPerSec): the
@@ -369,6 +372,14 @@ struct RAMMSCORE_API FRammsCurbStick
 	 *  with the robot at rest cancels the crossing. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stick", meta = (ClampMin = "0.0"))
 	float CancelHoldSeconds = 0.75f;
+
+	/** A RAMMP Gen2 per-wheel crossing, a wheel having begun to cross: the
+	 *  stick held back for CancelHoldSeconds, the robot at rest, backs out of
+	 *  the crossing the way it came, at 10 cm/s at the most, as long as the
+	 *  stick is held back. Nothing here looks at what is behind the robot.
+	 *  Off: it stays paused. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stick")
+	bool bBackOut = true;
 
 	/** A RAMMP Gen2 per-wheel crossing, past where the rear wheels can touch
 	 *  down: the stick out of forward (let go, sideways or back, once it has

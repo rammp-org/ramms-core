@@ -688,11 +688,13 @@ TArray<FRammsCurbWheelStatus> URammsCurbNegotiationController::GetWheelStatus() 
 			{
 				const rammp::curb::ExecWheel& E = Executor->get_wheels()[i];
 				W.State = RammsCurb::FromLib(E.state);
-				W.Plane = E.plane;
+				const bool					  bBack = Executor->is_going_back();
+				const rammp::curb::WheelPlan& P = Executor->get_plan().wheels[i];
+				W.Plane = bBack ? 1 - E.plane : E.plane;
 				W.LoadShareN = static_cast<float>(E.load_share_n);
 				W.LoadCapN = static_cast<float>(E.load_cap_n);
-				W.WindowLo = static_cast<float>(Executor->get_plan().wheels[i].d_up);
-				W.WindowHi = static_cast<float>(Executor->get_plan().wheels[i].d_down);
+				W.WindowLo = static_cast<float>(bBack ? -P.d_down : P.d_up);
+				W.WindowHi = static_cast<float>(bBack ? -P.d_up : P.d_down);
 			}
 			else
 			{
@@ -4294,6 +4296,7 @@ void URammsCurbNegotiationController::StartCrossingCommon(const FRammsCurbProfil
 	StickPausedSeconds = 0.0;
 	PausedStillSeconds = 0.0;
 	StickWhy.Reset();
+	CancelledWhy.Reset();
 	bHandBackWaiting = false;
 	bRetryPending = false;
 	bRetryable = false;
@@ -4376,6 +4379,9 @@ void URammsCurbNegotiationController::StartCrossingCommon(const FRammsCurbProfil
 	HoldSeconds = 0.0;
 	RunawaySeconds = 0.0;
 	RunawayCommand = DriveSpeed;
+	TurnedAtSeconds = 0.0;
+	TurnRefused.Reset();
+	bBackedOut = false;
 	// The command as the chassis follows it starts at the chassis' signed speed:
 	// a robot rolling back (DriveSpeed is never below 0) is coming out of that,
 	// and a follower started at the command would read its whole recovery as a
@@ -4505,6 +4511,12 @@ bool URammsCurbNegotiationController::StepStick(float DeltaTime, double& OutScal
 	OutScale = 1.0;
 	OutTurn = 0.0;
 	bOutPaused = false;
+	if (!CancelledWhy.IsEmpty() && !Stick.bRequired)
+	{
+		// (No longer driven by the stick, there is none to wait for: it does not go on over the curb instead.)
+		CancelByRider(CancelledWhy);
+		return false;
+	}
 	if (!Stick.bRequired || !bPerWheelCrossing || !Drive)
 	{
 		return true;
@@ -4518,15 +4530,32 @@ bool URammsCurbNegotiationController::StepStick(float DeltaTime, double& OutScal
 	// and whether it may turn.
 	const bool				bRunning = !bAwaitingPlan && Executor && Executor->is_running();
 	const bool				bCanSteer = CanSteer();
-	Gate.step(RammsCurb::ToLib(Stick), StickInput.X, StickInput.Y, StickInput.Z, DeltaTime, bCanSteer);
+	const bool				bAtRest =
+		Way() * DriveSpeed <= 0.0 && Telemetry && Telemetry->motion.is_full() && FMath::Abs(Telemetry->motion.get_speed()) < rammp::curb::kStopSpeedCmS;
+	// (On its way back out, the stick is read the other way round.)
+	Gate.step(RammsCurb::ToLib(Stick), Way() * StickInput.X, StickInput.Y, StickInput.Z, DeltaTime, bCanSteer, bAtRest);
 	rammp::curb::StickStage Stage;
 	Stage.legs_moved = bRunning && Executor->has_level_in_begun();
 	Stage.crossing = bRunning && (Executor->has_crossing_begun() || Executor->get_phase() == rammp::curb::ExecPhase::SETTLE);
 	Stage.levelled = Level && Level->levelled;
-	Stage.at_rest = DriveSpeed <= 0.0f && Telemetry && Telemetry->motion.is_full() && FMath::Abs(Telemetry->motion.get_speed()) < rammp::curb::kStopSpeedCmS;
+	Stage.at_rest = bAtRest;
 	Stage.rear_can_land = bRunning && Executor->can_finish_in_place();
 	Stage.finishing_in_place = bRunning && Executor->is_finishing_in_place();
 	Stage.can_steer = bCanSteer;
+	Stage.going_back = IsBackingOut();
+	Stage.can_turn_about = bRunning && !bReplanning && Executor->can_turn_about();
+	if (!CancelledWhy.IsEmpty())
+	{
+		// Cancelled with the stick held back (below): held here until it is let go.
+		if (!rammp::curb::hand_back_waits(Gate, /*going_back=*/true, StickInput.X, RammsControlInput::CentreBand))
+		{
+			CancelByRider(CancelledWhy);
+			return false;
+		}
+		bOutPaused = true;
+		StickPausedSeconds += DeltaTime;
+		return true;
+	}
 	const rammp::curb::StickDecision Decision = rammp::curb::decide_stick(RammsCurb::ToLib(Stick), Gate, Stage);
 	OutTurn = Decision.turn;
 	switch (Decision.action)
@@ -4534,8 +4563,22 @@ bool URammsCurbNegotiationController::StepStick(float DeltaTime, double& OutScal
 		case rammp::curb::StickAction::GO:
 			OutScale = Decision.scale;
 			StickWhy.Reset();
+			TurnRefused.Reset();
 			return true;
 		case rammp::curb::StickAction::CANCEL:
+			if (Stage.legs_moved)
+			{
+				// (Only the stick held back cancels it by now: the drive mode handed back to would reverse the robot
+				// at its own speed at once, its legs still on their way to that mode's stance.)
+				CancelledWhy = RammsCurb::FromLib(Decision.why);
+				StickWhy = TEXT("Cancelled -- release the stick to drive");
+				const FString Line = FString::Printf(TEXT("t=%5.2fs cancelled (%s): handed back once the stick is let go"), Elapsed, *CancelledWhy);
+				StepLog.Add(Line);
+				UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *Line);
+				bOutPaused = true;
+				StickPausedSeconds += DeltaTime;
+				return true;
+			}
 			CancelByRider(RammsCurb::FromLib(Decision.why));
 			return false;
 		case rammp::curb::StickAction::FINISH_IN_PLACE:
@@ -4562,12 +4605,59 @@ bool URammsCurbNegotiationController::StepStick(float DeltaTime, double& OutScal
 			StickPausedSeconds += DeltaTime;
 			StickWhy = TEXT("Paused: push the stick forward to go on");
 			return true;
+		case rammp::curb::StickAction::TURN_ABOUT:
+			// (Paused for this tick still: the way it then goes begins at rest.)
+			bOutPaused = true;
+			StickPausedSeconds += DeltaTime;
+			if (TurnRefused.IsEmpty() && !TurnAbout(RammsCurb::FromLib(Decision.why)))
+			{
+				StickWhy = TurnRefused;
+			}
+			return true;
 		default:
 			break;
 	}
 	bOutPaused = true;
 	StickPausedSeconds += DeltaTime;
-	StickWhy = RammsCurb::FromLib(Decision.why);
+	// (Refused the way back, it says why for as long as the stick asks for it.)
+	TurnRefused = Gate.get_intent() == rammp::curb::StickIntent::BACK ? TurnRefused : FString();
+	StickWhy = TurnRefused.IsEmpty() ? RammsCurb::FromLib(Decision.why) : TurnRefused;
+	return true;
+}
+
+bool URammsCurbNegotiationController::IsBackingOut() const
+{
+	return bPerWheelCrossing && Executor && Executor->is_running() && Executor->is_going_back();
+}
+
+double URammsCurbNegotiationController::Way() const
+{
+	return IsBackingOut() ? -1.0 : 1.0;
+}
+
+bool URammsCurbNegotiationController::TurnAbout(const FString& Why)
+{
+	FString Refused;
+	if (!Executor->turn_about(RammsCurb::LibOut(Refused)))
+	{
+		TurnRefused = FString::Printf(TEXT("Paused: it cannot go %s from here (%s)"), IsBackingOut() ? TEXT("on") : TEXT("back"), *Refused);
+		const FString Line = FString::Printf(TEXT("t=%5.2fs %s"), Elapsed, *TurnRefused);
+		StepLog.Add(Line);
+		UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *Line);
+		return false;
+	}
+	// The stick is read afresh, the other way round (Way); what is learnt and watched of the speed begins again from
+	// rest; and the crossing has its time again from here.
+	Drive->stick.reset();
+	Drive->stall.reset();
+	TrimFollowA = TrimFollowB = SpeedTrim = 0.0;
+	RunawaySeconds = RunawayCommand = 0.0;
+	DriveSpeed = 0.0f;
+	TurnedAtSeconds = Elapsed - StickPausedSeconds;
+	StickWhy = FString::Printf(TEXT("Paused: %s"), *Why);
+	const FString Line = FString::Printf(TEXT("t=%5.2fs %s"), Elapsed, *Why);
+	StepLog.Add(Line);
+	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *Line);
 	return true;
 }
 
@@ -4848,7 +4938,7 @@ void URammsCurbNegotiationController::Finish(ERammsCurbPhase EndPhase, const FSt
 	bRefusedAtRest = false;
 	bRetryable = EndPhase != ERammsCurbPhase::Done && !bBegun && !bFaultSafety;
 	bRetryPending = EndPhase == ERammsCurbPhase::Faulted && bRetryable && bRetryOnceAfterFault && !bFaultSafety && !bRetriedOnce && !bTerrainGiven
-		&& !bRefusal;
+		&& !bRefusal && CancelledWhy.IsEmpty();
 	if (EndPhase == ERammsCurbPhase::Done)
 	{
 		bRetriedOnce = false;
@@ -5189,7 +5279,8 @@ void URammsCurbNegotiationController::StepStopping(float DeltaTime)
 	// once.
 	if (Telemetry && Telemetry->motion.is_full())
 	{
-		const rammp::curb::Runaway Runaway = rammp::curb::runaway_step(RunawayCommand, RunawaySeconds, DriveSpeed, Moving, true, true, DeltaTime);
+		const rammp::curb::Runaway Runaway =
+			rammp::curb::runaway_step(RunawayCommand, RunawaySeconds, Way() * DriveSpeed, Way() * Moving, true, true, DeltaTime);
 		if (Runaway != rammp::curb::Runaway::NONE)
 		{
 			EndStopping(FString::Printf(TEXT("%s at %.1f cm/s for %.1f s while braking to rest (commanded %.1f cm/s): every wheel braked at once"),
@@ -6099,7 +6190,10 @@ float URammsCurbNegotiationController::PerWheelSteering(float DeltaTime, double 
 	// can follow it (the command through the chassis' lag and the speed
 	// window's).
 	const bool	 bValid = Telemetry && Telemetry->motion.is_full();
-	const double Followed = rammp::curb::speed_follow_step(TrimFollowA, TrimFollowB, DriveSpeed, DeltaTime);
+	// (In the way the robot goes: backing out, all of it with its sign changed.)
+	const double Going = Way(), Commanded = Going * DriveSpeed;
+	SpeedTrim *= Going;
+	const double Followed = rammp::curb::speed_follow_step(TrimFollowA, TrimFollowB, Commanded, DeltaTime);
 	// On a grade only: the surface under any of the wheels (the steepest), along
 	// the heading -- the wheels that drive may stand on one surface while the
 	// chassis origin is over the other.
@@ -6120,12 +6214,12 @@ float URammsCurbNegotiationController::PerWheelSteering(float DeltaTime, double 
 	bSlopedDrive = Any > Steep && CVarRammsCurbSlopeFallbackDrive.GetValueOnGameThread() != 0;
 	if (CVarRammsCurbSpeedTrim.GetValueOnGameThread() != 0)
 	{
-		const double Measured = bValid ? Telemetry->motion.get_speed() : 0.0;
+		const double Measured = bValid ? Going * Telemetry->motion.get_speed() : 0.0;
 		// (Development, ramms.Curb.SpeedTrimLevel: on level ground too, where the
 		// chassis also runs short of its command at low speeds; bounded there,
 		// a larger trim from a grade fading down to the bound.)
 		const bool bTrimLevel = CVarRammsCurbSpeedTrimLevel.GetValueOnGameThread() != 0;
-		SpeedTrim = rammp::curb::speed_trim_step(SpeedTrim, DriveSpeed, Followed, Measured, bValid, bOnGrade || bTrimLevel, DeltaTime);
+		SpeedTrim = rammp::curb::speed_trim_step(SpeedTrim, Commanded, Followed, Measured, bValid, bOnGrade || bTrimLevel, DeltaTime);
 		if (bTrimLevel && !bOnGrade && FMath::Abs(SpeedTrim) > rammp::curb::kSpeedTrimLevelMaxCmS)
 		{
 			SpeedTrim = FMath::Sign(SpeedTrim)
@@ -6136,13 +6230,14 @@ float URammsCurbNegotiationController::PerWheelSteering(float DeltaTime, double 
 		// forward goes.
 		if (bValid)
 		{
-			SpeedTrim = rammp::curb::speed_trim_under_cap(SpeedTrim, Measured, DriveSpeed, TrimCapCmS);
+			SpeedTrim = rammp::curb::speed_trim_under_cap(SpeedTrim, Measured, Commanded, TrimCapCmS);
 		}
 	}
 	else
 	{
 		SpeedTrim = 0.0;
 	}
+	SpeedTrim *= Going;
 	// The cross-track correction: the heading held turned back towards the line
 	// the crossing began on, by how far the chassis has drifted off it sideways.
 	// Sideways is square to the line (the heading held), on the side of the
@@ -6155,7 +6250,8 @@ float URammsCurbNegotiationController::PerWheelSteering(float DeltaTime, double 
 		Side = -Side;
 	}
 	CrossTrackCm = FVector2D::DotProduct(ChassisOriginXY - CrossTrackOrigin, Side);
-	CrossTrackSteerRad = rammp::curb::cross_track_steer(CrossTrackCm, Tuning.CrossTrackGainDegPerCm, Tuning.MaxCrossTrackSteerDeg);
+	// (Rolling backward the heading takes it back to the line the other way round.)
+	CrossTrackSteerRad = Going * rammp::curb::cross_track_steer(CrossTrackCm, Tuning.CrossTrackGainDegPerCm, Tuning.MaxCrossTrackSteerDeg);
 	// And, where the robot has wheels that roll it sideways (bLateralDriven,
 	// as of the last tick's drive roles), a sideways speed back onto the line.
 	LateralCmd = Tuning.CrossTrackGainDegPerCm > 0.0f && CVarRammsCurbSideways.GetValueOnGameThread() != 0
@@ -7187,7 +7283,8 @@ void URammsCurbNegotiationController::GatherExecMeasure(float DeltaTime, rammp::
 		{
 			rammp::curb::TerrainProbe& P = Out.probes.emplace_back();
 			P.leg = i;
-			P.ahead_cm = rammp::curb::kProbeAheadCm[k];
+			// (Ahead the way it goes: on its way back out, behind the wheel.)
+			P.ahead_cm = Way() * rammp::curb::kProbeAheadCm[k];
 			P.xy = RammsCurb::ToLib(FVector2D(State.WheelWorld.X, State.WheelWorld.Y) + Forward * P.ahead_cm);
 			P.above_z = State.WheelWorld.Z + ProbeAboveCm;
 			P.below_z = State.WheelWorld.Z - ProbeBelowCm;
@@ -7490,8 +7587,8 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	// are this mode's then, braked short of every window, and a chassis that
 	// goes on faster than that is not held by them.
 	const float				   Moving = Telemetry && Telemetry->motion.is_full() ? Telemetry->motion.get_speed() : 0.0f;
-	const rammp::curb::Runaway Runaway = rammp::curb::runaway_step(RunawayCommand, RunawaySeconds, DriveSpeed, Moving, bLevelling || bAwaitingPlan,
-		bCrossingUp, DeltaTime);
+	const rammp::curb::Runaway Runaway = rammp::curb::runaway_step(RunawayCommand, RunawaySeconds, Way() * DriveSpeed, Way() * Moving,
+		bLevelling || bAwaitingPlan, bCrossingUp, DeltaTime);
 	if (Runaway != rammp::curb::Runaway::NONE)
 	{
 		// The wheels this crossing drives do not hold the robot: braking it to
@@ -7510,15 +7607,16 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	}
 	if (Executor && Executor->is_running())
 	{
-		const double Limit = Tuning.ApproachTimeout + 2.0 * Schedule->planned_crossing_seconds + 10.0;
-		if (Active > Limit)
+		// (Sent the other way, the time it takes from there.)
+		const double Limit = Tuning.ApproachTimeout + 2.0 * Executor->get_plan().planned_crossing_seconds + 10.0;
+		if (Active - TurnedAtSeconds > Limit)
 		{
 			Finish(ERammsCurbPhase::Faulted, FString::Printf(TEXT("the crossing took longer than %.0f s (%s)"), Limit, *Status));
 			return;
 		}
 	}
 	if (Drive && Telemetry
-		&& Drive->stall.tick(DriveSpeed, Telemetry->motion.get_speed(), Telemetry->motion.is_full(), DeltaTime, Tuning.StallSeconds))
+		&& Drive->stall.tick(Way() * DriveSpeed, Way() * Telemetry->motion.get_speed(), Telemetry->motion.is_full(), DeltaTime, Tuning.StallSeconds))
 	{
 		Finish(ERammsCurbPhase::Faulted,
 			FString::Printf(TEXT("stalled during %s: commanded %.1f cm/s, but the chassis moved at %.1f cm/s for %.1f s "
@@ -7536,6 +7634,17 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	{
 		return;
 	}
+	// Done with the stick pulled back: not handed back -- the mode handed back
+	// to would reverse the robot at once, over the curb it has just crossed --
+	// but held here, at rest, until the stick leaves back (below). So too where
+	// it has backed out, which ends with the stick held back: that mode would
+	// reverse it on, at its own speed.
+	const auto IsHandBackWaiting = [this]() {
+		return Executor && Executor->get_phase() == rammp::curb::ExecPhase::DONE && Stick.bRequired && Drive
+			&& rammp::curb::hand_back_waits(Drive->stick, IsBackingOut(), StickInput.X, RammsControlInput::CentreBand);
+	};
+	const bool bPausedByStick = bStickPaused;
+	bStickPaused = bStickPaused || IsHandBackWaiting();
 	const TCHAR* Planning = bPlanningAtRest ? TEXT("planning at rest") : TEXT("planning on the move");
 
 	// The plan of a crossing begun on the move.
@@ -7631,8 +7740,9 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 
 	// Before any wheel has begun to cross: look at the terrain again every
 	// kRedetectEveryCm, and re-plan off the game thread when it has moved; for as
-	// long as the far side is unconfirmed, too.
-	if (bTerrainDetected && (!Executor->has_crossing_begun() || bFarDepthPending))
+	// long as the far side is unconfirmed, too. (Not once it is cancelled, only the stick to be let go: StepStick.)
+	const bool bCancelled = !CancelledWhy.IsEmpty();
+	if (bTerrainDetected && !bCancelled && !IsBackingOut() && (!Executor->has_crossing_begun() || bFarDepthPending))
 	{
 		LookAgain(false);
 		if (!IsNegotiating())
@@ -7640,7 +7750,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 			return;
 		}
 	}
-	if (bReplanning && ReplanTask && ReplanTask->is_ready())
+	if (bReplanning && !bCancelled && ReplanTask && ReplanTask->is_ready())
 	{
 		TakePerWheelReplan();
 		if (!IsNegotiating())
@@ -7652,7 +7762,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	// little short of the first lift, looks once more there, and refuses if it
 	// still has not seen enough.
 	double CommitCap = TNumericLimits<double>::Max();
-	if (bFarDepthPending)
+	if (bFarDepthPending && !bCancelled && !IsBackingOut())
 	{
 		const double SNow = Executor->get_s();
 		CommitCap = rammp::curb::braking_speed(
@@ -7735,7 +7845,9 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 		State.GoalZ = static_cast<float>(Wheels[i].target_z);
 		State.AttitudeDz = static_cast<float>(Wheels[i].attitude_dz);
 		State.WheelBottom = static_cast<float>(Wheels[i].bottom_cm);
-		State.bOnFar = Wheels[i].plane == 1 || (Wheels[i].state != rammp::curb::WheelState::PLANTED && Wheels[i].past_edge_cm >= 0.0);
+		// (Backing out, the surface it is on its way to is the near one.)
+		const bool bAcross = Wheels[i].plane == 1 || (Wheels[i].state != rammp::curb::WheelState::PLANTED && Wheels[i].past_edge_cm >= 0.0);
+		State.bOnFar = bAcross != IsBackingOut();
 	}
 	// The chassis height over the surface under its origin, measured and
 	// commanded (GetBaseHeight).
@@ -7793,10 +7905,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	{
 		Status = StickWhy;
 	}
-	// Done with the stick pulled back: not handed back -- the mode handed back
-	// to would reverse the robot at once, over the curb it has just crossed --
-	// but held here, at rest, until the stick leaves back (below).
-	const bool bHandBackWait = Executor->get_phase() == rammp::curb::ExecPhase::DONE && Stick.bRequired && Drive && rammp::curb::hand_back_waits(Drive->stick);
+	const bool bHandBackWait = IsHandBackWaiting();
 	if (bHandBackWait)
 	{
 		Status = RammsCurb::FromLib(rammp::curb::hand_back_wait_why());
@@ -7830,7 +7939,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	float	   WheelSpeed = DriveSpeed;
 	const auto ExecPhase = Executor->get_phase();
 	const bool bStickStopped = bStickPaused || bFinishingInPlace || bHandBackWait;
-	const bool bStill = CVarRammsCurbRestHold.GetValueOnGameThread() != 0 && Telemetry && Telemetry->motion.has_sample() && Cmd.drive_speed <= 0.0
+	const bool bStill = CVarRammsCurbRestHold.GetValueOnGameThread() != 0 && Telemetry && Telemetry->motion.has_sample() && Way() * Cmd.drive_speed <= 0.0
 		&& (ExecPhase == rammp::curb::ExecPhase::PREPARE || ExecPhase == rammp::curb::ExecPhase::CROSS || ExecPhase == rammp::curb::ExecPhase::HOLD
 			|| (bStickStopped
 				&& (ExecPhase == rammp::curb::ExecPhase::APPROACH || ExecPhase == rammp::curb::ExecPhase::SETTLE || ExecPhase == rammp::curb::ExecPhase::DONE)));
@@ -7842,7 +7951,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 		// drive lag past that, and held there it would be rolled back after every
 		// pause. Followed forward only: rolling back, it is brought back to where
 		// it stopped.
-		const bool bSettling = bStickStopped && Telemetry->motion.is_full() && Telemetry->motion.get_speed() >= rammp::curb::kStopSpeedCmS;
+		const bool bSettling = bStickStopped && Telemetry->motion.is_full() && Way() * Telemetry->motion.get_speed() >= rammp::curb::kStopSpeedCmS;
 		if (!bRestHold || bSettling)
 		{
 			bRestHold = true;
@@ -7893,7 +8002,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 		if (bHandBackWait)
 		{
 			// Waiting on the rider, not on the crossing: no part of its timeout.
-			if (!bStickPaused)
+			if (!bPausedByStick)
 			{
 				StickPausedSeconds += DeltaTime;
 			}
@@ -7904,6 +8013,12 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 				StepLog.Add(Line);
 				UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *Line);
 			}
+			return;
+		}
+		if (IsBackingOut())
+		{
+			bBackedOut = true;
+			Finish(ERammsCurbPhase::Done, FString::Printf(TEXT("backed out of the crossing, in %.1f s"), Elapsed));
 			return;
 		}
 		Finish(ERammsCurbPhase::Done, FString::Printf(TEXT("%s %.1f cm in %.1f s%s"), ActiveTerrain.StepHeightCm > 0.0f ? TEXT("climbed") : TEXT("descended"), FMath::Abs(ActiveTerrain.StepHeightCm), Elapsed, bFinishingInPlace ? TEXT(", finished in place") : TEXT("")));
@@ -8799,8 +8914,9 @@ void URammsCurbNegotiationController::RecordRunTick(float DeltaTime, float LegEr
 	rammp::curb::RunTick T;
 	T.delta_seconds = DeltaTime;
 	T.elapsed = Elapsed;
-	T.commanded_speed = DriveSpeed;
-	T.measured_speed = Telemetry->motion.get_speed();
+	// (The way it goes: backing out is no standing still.)
+	T.commanded_speed = Way() * DriveSpeed;
+	T.measured_speed = Way() * Telemetry->motion.get_speed();
 	T.measured_speed_valid = Telemetry->motion.is_full();
 	T.pitch_deg = MeasuredPitchDeg;
 	T.roll_deg = MeasuredRollDeg;
@@ -9517,7 +9633,7 @@ FString URammsCurbNegotiationController::GetStatusLine(ERammsControlTextSeverity
 		{
 			OutSeverity = ESeverity::Attention;
 			const FString& Why = StickWhy.IsEmpty() ? Status : StickWhy;
-			return Why.StartsWith(TEXT("Paused")) ? Why : TEXT("Paused: ") + Why; // the stick's reason may say so itself
+			return Why.StartsWith(TEXT("Paused")) || !CancelledWhy.IsEmpty() ? Why : TEXT("Paused: ") + Why; // the stick's reason may say so itself
 		}
 		if (Phase == ERammsCurbPhase::Hold)
 		{
@@ -10248,6 +10364,7 @@ void URammsCurbNegotiationController::OnRobotPowerRestored()
 	Status.Reset();
 	EndStatus.Reset();
 	StickWhy.Reset();
+	CancelledWhy.Reset();
 	bRetryPending = bRetryable = bRetriedOnce = false;
 	bStopping = false;
 	bHoldingWheels = false;

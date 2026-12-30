@@ -178,6 +178,7 @@ namespace RammsCurb
 		Out.release_seconds = From.ReleaseSeconds;
 		Out.forward_sector_deg = From.ForwardSectorDeg;
 		Out.cancel_hold_seconds = From.CancelHoldSeconds;
+		Out.back_out = From.bBackOut;
 		Out.finish_in_place_confirm_seconds = From.FinishInPlaceConfirmSeconds;
 		return Out;
 	}
