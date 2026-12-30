@@ -370,6 +370,11 @@ constexpr double kReachDropExtraCm = 0.3;
  * no faster than this (cm/s).
  */
 constexpr double kReachReleaseCmS = 2.0;
+/**
+ * ...and where it cannot come down far enough inside leg_range_margin, the robot at rest waiting
+ * for the landing, the legs go this near (cm) the ends of their travel.
+ */
+constexpr double kLegMarginLeastCm = 0.1;
 /** A swing leg looks this far ahead (s) along its clearance profile. */
 constexpr double kSwingAheadSeconds = 0.3;
 /**
@@ -950,6 +955,8 @@ struct ExecDiag {
   /** The term that set Target. */
   ExecTerm target_by = ExecTerm::PLAN;
   double command = 0.0;
+  /** How far from its ends each leg stays (cm; leg_range_margin, or less: kLegMarginLeastCm). */
+  double leg_margin = 0.0;
   /** The chassis off its commanded height (cm, the steady offset taken out). */
   double chassis_off_cm = 0.0;
   /**
@@ -1497,7 +1504,7 @@ private:
   double walk_ahead(int leg, const ExecMeasure &measure, double ahead_cm) const;
   /**
    * The highest the chassis origin may be commanded (world, cm) for support leg leg to still reach
-   * its wheel's ground with its preload, leg_range_margin kept, in the attitude ahead; the largest
+   * its wheel's ground with its preload, leg_margin_ kept, in the attitude ahead; the largest
    * double when its reach is unknown.
    */
   double support_ceiling(int leg, const ExecMeasure &measure, const PlanAt &ahead, double ahead_cm,
@@ -1516,7 +1523,7 @@ private:
   double reach_gate(int leg) const;
   /**
    * How far (cm) the chassis may come down below the plan's height here, every leg still reaching
-   * (the plan's corridor, leg_range_margin kept); and the most a landing leg is short of its target
+   * (the plan's corridor, leg_margin_ kept); and the most a landing leg is short of its target
    * at its reach (cm, as of the last tick).
    */
   double reach_room() const;
@@ -1687,6 +1694,11 @@ private:
   double v_hat_ = 0.0;
   double v_cmd_ = 0.0;
   /**
+   * It is speeding up again in the middle of the crossing, from a rest or let go by the rider
+   * meanwhile (Curb.SetOffShare).
+   */
+  bool setting_off_ = false;
+  /**
    * The commanded chassis origin height (world, cm); that command through the servo lag model; and
    * how far the chassis stood off it when the level-in was done (cm: the preloads and the servos'
    * sag).
@@ -1773,6 +1785,8 @@ private:
   /** The chassis brought down below the plan to a landing leg at its reach. */
   bool reach_lowering_ = false;
   double reach_lower_cm_ = 0.0;
+  /** How far from its ends each leg stays (cm): leg_range_margin, or less (kLegMarginLeastCm). */
+  double leg_margin_ = 0.0;
   double external_cap_ = std::numeric_limits<double>::max();
   /** The rider's stick (set_operator). */
   double operator_scale_ = 1.0;
@@ -1791,8 +1805,8 @@ private:
   Vec2d yaw_was_ = Vec2d{};
   double yaw_was_at_ = 0.0;
   /**
-   * The most it may still turn by what it was told (rad/s), clockwise and counter-clockwise; and it
-   * turned by more than that.
+   * The most it may still turn by what it was told (rad/s), to the left and to the right; and it
+   * turned by more than that (what it is told is then 0 at once).
    */
   Vec2d yaw_told_ = Vec2d{};
   bool turns_on_its_own_ = false;

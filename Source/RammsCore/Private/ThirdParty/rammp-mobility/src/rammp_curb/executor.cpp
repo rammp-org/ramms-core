@@ -231,6 +231,25 @@ double speed_ease_seconds() {
  */
 constexpr double kSpeedEaseMinShare = 0.15;
 
+rammp::Setting<float> setting_set_off_share(
+    "Curb.SetOffShare", 0.5f,
+    "Speeding up again in the middle of a crossing after the rider let go of the stick, or from "
+    "rest (a wheel waited for), the robot does so at this share of Acceleration until it has the "
+    "speed it is to have: there it may stand on few wheels, with little to spare behind it, and "
+    "lift one as it sets off. 1: at Acceleration, as before (development A/B runs).");
+
+rammp::Setting<int> setting_seat_waits_forward(
+    "Curb.SeatWaitsForward", 1,
+    "1 (the default): while the rider pauses in the middle of a crossing, and as the robot sets "
+    "off again, the seat is led as far forward as with the robot going at the plan's speed. The "
+    "lead is as long as the robot is fast: standing, the seat came back to where the plan has it "
+    "at the very start of the next lift, and the robot lifted, and set off, with that much less "
+    "behind it. 0: as before (development A/B runs).");
+
+double set_off_share() {
+  return clamp(static_cast<double>(setting_set_off_share.get()), kSpeedEaseMinShare, 1.0);
+}
+
 rammp::Setting<int> setting_take_over_held_legs(
     "Curb.TakeOverHeldLegs", 1,
     "Development: 1 (the default) a crossing begins with each leg's command where the controller "
@@ -691,7 +710,9 @@ bool Executor::begin(const PlannerInput &in_input, const CurbSchedule &in_plan,
   centres_held_ = false;
   reach_lowering_ = false;
   support_ceiling_ = false;
+  setting_off_ = false;
   reach_lower_cm_ = 0.0;
+  leg_margin_ = in_.tuning.leg_range_margin;
   slow_by_.clear();
   slow_at_ = -1.0;
   latest_axle_ = Axle::FRONT;
@@ -1230,6 +1251,7 @@ bool Executor::turn_about(std::string &out_why) {
   const auto cadence = tick_cadence_;
   const double elapsed = elapsed_, tick_dt = tick_dt_, cap = external_cap_;
   const double b_cmd = b_cmd_, b_cmd_lag = b_cmd_lag_, b_offset = b_offset_;
+  const double leg_margin = leg_margin_;
   const bool seat_cmd = seat_cmd_;
   const double seat_cmd_x = seat_cmd_x_;
   std::vector<std::string> said = std::move(pending_);
@@ -1250,6 +1272,7 @@ bool Executor::turn_about(std::string &out_why) {
   b_cmd_ = b_cmd;
   b_cmd_lag_ = b_cmd_lag;
   b_offset_ = b_offset;
+  leg_margin_ = leg_margin;
   seat_cmd_ = seat_cmd;
   seat_cmd_x_ = -seat_cmd_x;
   level_in_begun_ = lowered_down_ = levelled_ = true;
@@ -1448,7 +1471,7 @@ void Executor::step_stance_lift(const ExecMeasure &measure, double dt) {
       double most = f.centre_x;
       for (double x = f.centre_x; x <= f.centre_x + 40.0; x += 1.0) {
         const Vec2d r = m_->reach(c, x);
-        const double m = t.leg_range_margin;
+        const double m = leg_margin_;
         if (r.x() > r.y() || wheels_[c].cmd_z < r.x() + m || wheels_[c].cmd_z > r.y() - m) {
           break;
         }
@@ -1947,13 +1970,13 @@ void Executor::prepare() {
 
 double Executor::reach_room() const {
   // The chassis may come down below the plan's height as far as the plan's corridor here lets every
-  // leg still reach (BLo, leg_range_margin kept). (The plan has no corridor before its level-in
+  // leg still reach (BLo, leg_margin_ kept). (The plan has no corridor before its level-in
   // ends.)
   const ScheduleSample *sm = plan_.sample_at(s_);
   if (!sm || dwelling_ || s_ < plan_.level_from_s) {
     return 0.0;
   }
-  return max(0.0, between(s_).b - (sm->b_lo + turned_rise(s_) + in_.tuning.leg_range_margin));
+  return max(0.0, between(s_).b - (sm->b_lo + turned_rise(s_) + leg_margin_));
 }
 
 double Executor::reach_drop() const {
@@ -2082,7 +2105,7 @@ void Executor::set_state(int leg, WheelState new_state, const std::string &why) 
 }
 
 double Executor::clamp_to_reach(int leg, double x, double z) const {
-  const double m = in_.tuning.leg_range_margin;
+  const double m = leg_margin_;
   const Vec2d r = m_->reach(leg, x);
   if (r.x() > r.y()) {
     return z;
@@ -2876,8 +2899,7 @@ double Executor::support_ceiling(int leg, const ExecMeasure &measure, const Plan
     return std::numeric_limits<double>::max();
   }
   // The leg's support target is linear in the chassis height (its slope the attitude's): at BCmd,
-  // and the chassis height at which it comes down to the bottom of its reach, leg_range_margin
-  // kept.
+  // and the chassis height at which it comes down to the bottom of its reach, leg_margin_ kept.
   const ExecWheel &w = wheels_[leg];
   const bool far_side = w.plane == 1;
   const Vec2d xy = Vec2d(l.wheel_world.x(), l.wheel_world.y()) + measure.forward * ahead_cm;
@@ -2890,7 +2912,7 @@ double Executor::support_ceiling(int leg, const ExecMeasure &measure, const Plan
   if (per_cm <= 1e-6) {
     return std::numeric_limits<double>::max();
   }
-  return b_cmd_ + (z0 - (r.x() + in_.tuning.leg_range_margin)) / per_cm;
+  return b_cmd_ + (z0 - (r.x() + leg_margin_)) / per_cm;
 }
 
 double Executor::touch_distance(int leg, const ExecMeasure &measure) const {
@@ -3544,7 +3566,6 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
     for (const ExecWheel &w : wheels_) {
       landing = landing || w.state == WheelState::PLANTING || w.state == WheelState::LOADING;
     }
-    const double room = reach_room();
     const bool held_back =
         v_cmd_ <= kHoldSpeedCmS + 1.0 && (holding_ || diag_.target_by == ExecTerm::DEADLINE ||
                                           diag_.target_by == ExecTerm::OPERATOR);
@@ -3554,6 +3575,23 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
     } else if (reach_drop() > 0.0 && held_back && !finish_in_place_) {
       reach_lower_cm_ = max(reach_lower_cm_, reach_drop() + kReachDropExtraCm);
     }
+    // Where that is not enough (the far side lower than it was found, on a step near the most the
+    // robot goes down), every leg goes nearer its end than planned while the wheel lands.
+    const double kept = t.leg_range_margin;
+    if (!landing) {
+      leg_margin_ = min(kept, leg_margin_ + kReachReleaseCmS * dt);
+    } else if (reach_drop() > 0.0 && held_back && !finish_in_place_ &&
+               reach_lower_cm_ > reach_room() + 0.05 &&
+               leg_margin_ > min(kept, kLegMarginLeastCm)) {
+      if (leg_margin_ == kept) {
+        log(text(
+            "a landing leg %.2f cm short at its reach, the chassis as low as the legs up there "
+            "let it: each may go to %.1f cm of its end",
+            reach_drop(), kLegMarginLeastCm));
+      }
+      leg_margin_ = max(min(kept, kLegMarginLeastCm), leg_margin_ - kReachReleaseCmS * dt);
+    }
+    const double room = reach_room();
     // Finishing in place, none: the chassis comes down to the plan's end height, where every leg
     // reaches its ground (the plan's corridor there), and a landing leg at its reach waits on that
     // as it would on the plan's own travel.
@@ -4023,10 +4061,16 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
       }
       break;
     }
-    case WheelState::LOADING:
-      // Loaded once it has pressed down for kLoadSeconds: not while its leg
-      // is at its reach, unable to.
-      w.loading += w.reach_clamped || overloaded(i, measure, /*count_cap=*/false) ? 0.0 : dt;
+    case WheelState::LOADING: {
+      const bool is_at_its_end =
+          leg_margin_ <= min(static_cast<double>(t.leg_range_margin), kLegMarginLeastCm) + 1e-6;
+      // Loaded once it has pressed down for kLoadSeconds: not while its leg is at its reach, unable
+      // to -- but where it goes no further, and stands on the ground there, the rest of its press
+      // comes with the chassis' coming down along the way.
+      w.loading += (w.reach_clamped && !(is_at_its_end && w.bottom_cm <= kTouchCm)) ||
+                           overloaded(i, measure, /*count_cap=*/false)
+                       ? 0.0
+                       : dt;
       if (w.loading >= kLoadSeconds) {
         const std::string check = abs(w.bottom_cm) > t.swing_clearance * 0.6
                                       ? text("landed %+.2f cm off the plane", w.bottom_cm)
@@ -4034,6 +4078,7 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
         set_state(i, WheelState::PLANTED, check);
       }
       break;
+    }
     default:
       break;
     }
@@ -4203,7 +4248,7 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
           const Vec2d r = m_->reach(i, x);
           return r.x() <= r.y() &&
                  m_->leg_z_for_world_z(i, x, top, b_cmd_, ahead.pitch, ahead.roll) <=
-                     r.y() - t.leg_range_margin + (w.stood_inside ? kClearToleranceCm : 1e-6);
+                     r.y() - leg_margin_ + (w.stood_inside ? kClearToleranceCm : 1e-6);
         };
         if (!reaches(to)) {
           for (double at = s_ + ahead_cm; at <= wp.s_land + 1e-6; at += max(0.5, plan_.sample_cm)) {
@@ -4441,7 +4486,13 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
         // The most forward the plan has it over that much more travel, not only at its end: a seat
         // whose plan peaks at a rear corner's lift and comes back after it (the centre wheels held
         // on the ground) is led there too, not sent for its way back.
-        const double span = max(0.0, measure.speed_cm_s) * lead;
+        // (Standing, or setting off, as far as at the plan's speed: Curb.SeatWaitsForward. Not on the
+        // way back, whose forward is the robot's rear: sent on over the curb after all, it would
+        // have to come all the way from there.)
+        const bool waits = setting_seat_waits_forward.get() != 0 && !going_back_ &&
+                           (operator_paused_ || setting_off_);
+        const double speed = max(static_cast<double>(measure.speed_cm_s), waits ? here.v : 0.0);
+        const double span = max(0.0, speed) * lead;
         const int steps = clamp(ceil_to_int(span / max(0.1, plan_.sample_cm)), 1, 64);
         for (int j = 1; j <= steps; ++j) {
           const double at = seat_ahead + span * j / steps;
@@ -4974,14 +5025,25 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
           ? 2.0f * decel
           : (gentle_term ? static_cast<float>(kMarginHoldDecelShare) * t.deceleration : decel);
   const double goal = max(0.0, min(v_target, braking));
-  double accel_use = t.acceleration, decel_use = decel_now;
+  // From rest, or let go by the rider meanwhile, with a wheel across or on its way (not one carried
+  // there from the drive stance): gently, until it has the speed it is to have.
+  bool under_way = false;
+  for (int i = 0; i < n; ++i) {
+    const WheelState st = wheels_[i].state;
+    under_way = under_way || wheels_[i].plane == 1 ||
+                ((st == WheelState::LIFTING || st == WheelState::CLEAR) &&
+                 !plan_.wheels[i].held_from_start);
+  }
+  setting_off_ =
+      under_way && (operator_paused_ || v_cmd_ <= 1e-6 || (setting_off_ && v_cmd_ < goal));
+  const double accel = (setting_off_ ? set_off_share() : 1.0) * t.acceleration;
+  double accel_use = accel, decel_use = decel_now;
   // Closing on a speed the plan sets (not a braking cap, a deadline, a hold or
   // a stop), its rate tapering over the last speed_ease_seconds.
   const double ease = speed_ease_seconds();
   if (ease > 0.0 && (by == ExecTerm::PLAN || by == ExecTerm::TRACK) && goal <= braking &&
       over <= 0.0) {
-    accel_use = clamp((goal - v_cmd_) / ease, kSpeedEaseMinShare * t.acceleration,
-                      static_cast<double>(t.acceleration));
+    accel_use = clamp((goal - v_cmd_) / ease, kSpeedEaseMinShare * t.acceleration, accel);
     decel_use = clamp((v_cmd_ - goal) / ease, kSpeedEaseMinShare * decel_now,
                       static_cast<double>(decel_now));
   }
@@ -5010,6 +5072,7 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
     counts_.deadline_legs |= 1u << deadline_leg;
   }
   diag_.command = v_cmd_;
+  diag_.leg_margin = leg_margin_;
   // What holds the robot under the plan's speed (or to a stop): the braking
   // cap where it binds, else the term that set the target.
   auto leg_named = [&](int l) {
@@ -5488,6 +5551,7 @@ void Executor::tick_halted(const ExecMeasure &measure, LevelState &level, ExecCo
   diag_.braking_leg = braking_leg;
   diag_.target = 0.0;
   diag_.command = v_cmd_;
+  diag_.leg_margin = leg_margin_;
   live_margin_cm_ = margin_without(measure, 0);
   diag_.live_margin_cm = live_margin_cm_;
   // Stopped once at rest with every leg on its target: a halt that ended as the chassis came to
