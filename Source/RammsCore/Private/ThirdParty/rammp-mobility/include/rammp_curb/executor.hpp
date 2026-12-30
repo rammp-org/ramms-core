@@ -130,8 +130,12 @@
  *    A probe further than terrain_mismatch_cm off its surface faults ("terrain
  *    not as detected"); a surface the probes find off its plane, while too
  *    few wheels stand on it to say, is taken up by its bias (within
- *    kMaxPlaneBiasCm); before any wheel has begun to cross, one more than
- *    kReplanTerrainCm off asks for a re-fit and a re-plan (take_replan_ask).
+ *    kMaxPlaneBiasCm), and where the trace under a wheel finds the far one
+ *    lower still, that wheel is set down there and stands there (bias_under).
+ *    What the traces are off themselves, a wheel says that carries the robot
+ *    there (ground_under);
+ *    before any wheel has begun to cross, a surface more than kReplanTerrainCm
+ *    off asks for a re-fit and a re-plan (take_replan_ask).
  *    Once a wheel has begun to cross (too late to re-plan), a surface further
  *    off than a bias takes up (kMaxPlaneBiasCm, if under terrain_mismatch_cm)
  *    faults.
@@ -197,6 +201,21 @@ constexpr double kClearToleranceCm = 0.3;
  * touchdown or a fault.
  */
 constexpr double kTouchCm = 0.3;
+/**
+ * The far surface under a wheel is where the trace there finds it, over this time (s), once that is
+ * more than this (cm) under its plane and bias. What the traces are off, by the wheels that carry
+ * the robot there, is taken over the same time.
+ */
+constexpr double kGroundSeconds = 0.1;
+constexpr double kGroundLowerCm = 0.1;
+/** Under a wheel that stands there it changes by no more than this for each cm the wheel moves. */
+constexpr double kGroundSlope = 0.5;
+/**
+ * What a wheel's traces found where it has rolled is kept this often (cm), as far as its tyre
+ * reaches: about so many of them.
+ */
+constexpr double kTracedEveryCm = 0.5;
+constexpr int kTracedMost = 16;
 /**
  * A centre wheel in the air at its landing is walked aft no further than
  * keeps it this far (cm) past the end of its window until it sets down.
@@ -648,6 +667,30 @@ struct ExecWheel {
   double past_edge_cm = 0.0;
   double bottom_cm = 0.0;
   double raw_bottom_cm = 0.0;
+  /**
+   * Set down on the far surface, or on its way down: how far off its plane (cm, positive higher)
+   * the trace under it finds that, over kGroundSeconds; and whether one has. Where that is lower
+   * than the plane and its bias, this wheel's surface is there (Executor::bias_under), and
+   * bottom_cm is over it.
+   */
+  double ground_off_cm = 0.0;
+  bool ground_seen = false;
+  /**
+   * What that is taken from: the trace itself, over kGroundSeconds, and what it was where the wheel
+   * has just rolled (x, y, off). A tyre stands on the highest of the ground it reaches: it bridges
+   * a joint its trace falls into, and leaves the end of a strip as it rolls off it.
+   */
+  double trace_off_cm = 0.0;
+  SmallVector<Vec3d, kTracedMost> traced;
+  Vec2d ground_xy = Vec2d{};
+  /**
+   * Planted there, how far over what is traced under it its bottom stands (cm), over
+   * kGroundSeconds, while it carries more than Curb.LoadTouchN; and whether it has.
+   */
+  double over_trace_cm = 0.0;
+  bool on_trace = false;
+  /** Its bottom is measured from the far surface. */
+  bool over_far = false;
   /**
    * Its centre's distance past the edge once set down on the far plane (cm): a corner's fore/aft
    * moves with its leg's height, as the plan's landing position has it.
@@ -1345,6 +1388,28 @@ private:
    */
   double unload_left(int leg) const;
   /**
+   * The surfaces' biases (cm: near, far) for wheel leg: the far one no higher than the ground
+   * traced under the wheel. The bias is one height for a whole surface, from what the traces and
+   * the wheels on it have in common, and slow to be sure of; a wheel set down by it over ground a
+   * few millimetres lower (kTouchCm and its preload under it) would be counted down in the air, and
+   * the robot dropped onto it as the next wheel lifts.
+   */
+  Vec2d bias_under(int leg, const Vec2d &bias) const;
+  /**
+   * How far off its plane (cm, positive higher) the far surface is under wheel leg: as traced
+   * there, and as much higher as all traces are low.
+   */
+  double ground_under(int leg) const;
+  /**
+   * How much lower than it is the ground is traced (cm; 0 or more): all wheels that carry the robot
+   * on the far surface, two at least, stand that much over what is traced under them. A wheel is
+   * pressed in no further for it, but not counted down by it. A camera a centimetre off
+   * has the surface and every trace on it wrong alike; a wheel with load on it stands on the
+   * ground, as one counted down in the air does not. (A robot that does not measure its legs' loads
+   * has only the traces: 0.)
+   */
+  double traces_low_cm() const;
+  /**
    * A landing wheel's target (chassis z, cm): its contact press_cm into the far surface from the
    * chassis as measured (moved on a servo lag along the plan's height) -- it carries nothing, so
    * the height the chassis rides at on the others' preloads does not move it.
@@ -1674,8 +1739,8 @@ struct ExecDryRunResult {
   /** The least measured dynamic margin over the run (cm). */
   double min_margin_cm = std::numeric_limits<double>::max();
   /**
-   * The margin after the run's first tick (cm), in the stance the robot is in; and the least once it
-   * has been levelled in: the plan's own. (Under 0 too where no wheel carried it.)
+   * The margin after the run's first tick (cm), in the stance the robot is in; and the least once
+   * it has been levelled in: the plan's own. (Under 0 too where no wheel carried it.)
    */
   double first_margin_cm = 0.0;
   double min_margin_level_cm = std::numeric_limits<double>::max();
@@ -1836,6 +1901,8 @@ struct ExecDryRunOptions {
    * executor plans and acts on the plan's terrain.
    */
   Vec2d true_offset_cm = Vec2d{};
+  /** ...and the far one slopes by so much more (rise over run, world xy), about the edge point. */
+  Vec2d true_far_gradient = Vec2d{};
   double ridge_height_cm = 0.0;
   double ridge_past_edge_cm = 0.0;
   double ridge_width_cm = 4.0;
