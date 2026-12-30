@@ -123,6 +123,20 @@
  * (logged). The runtime checks run on throughout; no lift, hold or planned stop is made, and the
  * stick no longer moves the robot (set_operator).
  *
+ * Steering out (Executor::can_steer): once every wheel is down on the far side, or up and clear on
+ * its way there, the robot no longer has to keep the heading it was planned at, and turns as the
+ * rider's stick asks (set_operator's turn; steer_out_deg_per_sec). What is left of the plan goes
+ * along with it: from then on its travel is what the robot travels along its own heading, the
+ * wheels still up land where their windows end for that heading, and the plan's poses wait for the
+ * last of them -- turned, one side's wheel comes over the edge later than the other's. With every
+ * wheel down they go on by the time too while it turns, at the plan's speed: a robot turning on the
+ * spot is done as soon as one that rolls on. The turn is held back where it would bring a wheel
+ * that stands on the far side, or is about to, back to its window by the edge (kSteerEdgeRoomCm),
+ * where the robot would come to travel more along the edge than over it with a wheel still up
+ * (kSteerMostDeg), or back over it (kSteerMostDownDeg), and to what its margin sideways leaves
+ * (kSteerSideAccelCmS2). A pause, a hold or a fault takes it to rest. The stick straight again, and
+ * the robot no longer seen to turn, it holds the heading it then has.
+ *
  * The runtime checks (safety.hpp), every tick once the crossing runs:
  *
  *  - the terrain monitor: traces ahead of and under each wheel
@@ -181,6 +195,54 @@ namespace rammp::curb {
 
 class CurbPlanner;
 
+/**
+ * Steering out: a wheel that stands on the far side stays this much (cm) clear of its window, and
+ * comes as near no sooner than in kSteerEdgeSeconds at the rate the robot turns.
+ */
+constexpr double kSteerEdgeRoomCm = 1.0;
+constexpr double kSteerEdgeSeconds = 0.35;
+/**
+ * Steering out: the most the heading turns from square to the edge (deg), with a wheel still up,
+ * and once all are down -- short of heading back over the edge.
+ */
+constexpr double kSteerMostDeg = 60.0;
+constexpr double kSteerMostDownDeg = 85.0;
+/** Steering out: the most the robot is pushed sideways, its speed times its turn (cm/s^2). */
+constexpr double kSteerSideAccelCmS2 = 15.0;
+/**
+ * Turned, and at the plan's end pose with a wheel's trailing side not finish_clearance past the
+ * edge yet (it rolls along the edge, or turns on the spot): the crossing goes on for so long (s)
+ * for it.
+ */
+constexpr double kSteerFinishSeconds = 1.5;
+/**
+ * The stick straight again, the robot turns on for a while, as its drive comes to it: its heading
+ * is held from so long (s) on, once it is seen to turn no faster than kSteerStillDegS (deg/s), and
+ * in any case from kSteerSettleMostSeconds.
+ */
+constexpr double kSteerSettleSeconds = 0.4;
+constexpr double kSteerStillDegS = 1.5;
+constexpr double kSteerSettleMostSeconds = 3.0;
+/**
+ * How fast the robot is seen to turn: its heading over so long (s), averaged over
+ * kSteerSeenSeconds.
+ */
+constexpr double kSteerLookSeconds = 0.2;
+constexpr double kSteerSeenSeconds = 0.1;
+/**
+ * A robot that turns faster than kSteerOwnDegS (deg/s) over kSteerOwnShare times what it was told
+ * that way, which falls off over kSteerOwnSeconds as it is told less, turns on its own: steering out
+ * is over, and its heading held (kReplanYawDeg off it is a fault).
+ */
+constexpr double kSteerOwnShare = 2.0;
+constexpr double kSteerOwnDegS = 4.0;
+constexpr double kSteerOwnSeconds = 0.5;
+/**
+ * Steering out, the plan's poses go no more than this (cm of travel) past the last landing still to
+ * be made, and back, as a turn puts that off, no faster than this (cm/s).
+ */
+constexpr double kSteerAheadCm = 0.5;
+constexpr double kSteerBackCmS = 30.0;
 /** A hold lasting longer than this (s) faults the crossing. */
 constexpr double kHoldTimeoutSeconds = 5.0;
 /** The lift's permits: the centre wheels within this (cm) of their planned fore/aft. */
@@ -633,6 +695,13 @@ struct ExecCommand {
   /** The drive speed (cm/s). */
   double drive_speed = 0.0;
   /**
+   * How fast to turn (rad/s, positive toward +Y, the robot's right), and whether the robot is
+   * steering out: while it is, its heading is its own to change; else the heading to hold, and the
+   * line to keep to, are Executor::get_heading and get_line_origin.
+   */
+  double yaw_rate = 0.0;
+  bool steering = false;
+  /**
    * The seat's pivot fore/aft (cm, chassis frame) to hold it at, toward
    * the plan's; meaningful on a robot whose seat shifts.
    */
@@ -733,6 +802,11 @@ struct ExecWheel {
    */
   double z_top = 0.0;
   double s_drop = 0.0;
+  /**
+   * Where the plan as it was made lands it (S): the plan's own WheelPlan::s_land moves as the robot
+   * steers out.
+   */
+  double s_land_planned = 0.0;
   /** Its lift is blocked, and why (logged once per reason). */
   bool blocked = false;
   std::string blocked_why;
@@ -983,10 +1057,24 @@ public:
    * rest at Deceleration -- the rate every planned pose keeps its margin under -- with no lift and
    * no level-in begun (fewer wheels are never up than the plan has), those under way finished, and
    * no hold made or timed: the robot is not waiting on the crossing. Scale 1, not paused (as Begin
-   * leaves it): the plan's own. Finishing in place, the stick no longer matters: ignored.
+   * leaves it): the plan's own. turn: how far the stick is to the side (-1..1, positive to the
+   * right), which turns the robot where can_steer has it, and nowhere else. Finishing in place,
+   * only the turn matters.
    */
-  void set_operator(double scale, bool paused);
+  void set_operator(double scale, bool paused, double turn = 0.0);
   bool is_operator_paused() const { return operator_paused_; }
+
+  /**
+   * The robot may turn: every wheel is on the far side (planted, loading or being set down there)
+   * or up and clear on its way over; finishing in place, once every wheel is down. False halted,
+   * done, not running, or with steer_out_deg_per_sec 0.
+   */
+  bool can_steer() const;
+  /** Turning, or turned too shortly ago for its heading to be held (ExecCommand::steering). */
+  bool is_steering() const { return steering_; }
+  /** The heading to hold (world, unit), and a point of the line along it the robot keeps to. */
+  const Vec2d &get_heading() const { return plan_.heading; }
+  const Vec2d &get_line_origin() const { return plan_.origin; }
 
   /**
    * Nothing left of the crossing needs the robot to travel: every wheel is on the far side
@@ -1106,6 +1194,29 @@ private:
     double seat_x = 0.0;
   };
   PlanAt between(double s_at) const;
+
+  /**
+   * Where the robot is along the plan (s_), as this tick measures it -- steering out, with the plan
+   * turned after it (follow_heading).
+   */
+  void find_place(const ExecMeasure &measure);
+  /**
+   * The rest of the plan along the heading the robot has now: its travel from here on is what the
+   * robot travels along that heading, the windows of the wheels still up are what they are for it,
+   * and s_ goes no further than the last of those wheels' landing lets it.
+   */
+  void follow_heading(const ExecMeasure &measure);
+  /**
+   * How much higher (cm) the chassis is at travel s_at of the turned plan than the plan had it: by
+   * the far surface's own slope between the two places.
+   */
+  double turned_rise(double s_at) const;
+  /** The turn the robot is sent at (yaw_cmd_), one tick of dt on toward what the stick asks. */
+  void step_steer(const ExecMeasure &measure, double dt);
+  /** Turned, the crossing may end: clear of the edge, or long enough at the end pose. */
+  bool is_clear_of_edge();
+  /** The least and the most it may turn at where it stands (rad/s; X at most 0, Y at least 0). */
+  Vec2d steer_room(const ExecMeasure &measure) const;
   /**
    * Finishing in place, the pose the legs and the seat are taken to this tick, dt (s) on from the
    * last: the plan's at its end (SEnd) -- the chassis as high over the far surface where the robot
@@ -1587,6 +1698,31 @@ private:
   /** The rider's stick (set_operator). */
   double operator_scale_ = 1.0;
   bool operator_paused_ = false;
+  double operator_turn_ = 0.0;
+  /**
+   * Steering out: the turn commanded (rad/s), whether the robot turns or has only just stopped
+   * turning, and for how long (s) the command has been at rest; where the robot was the tick before
+   * (world xy); and, once it has turned at all, the line the plan was made along.
+   */
+  double yaw_cmd_ = 0.0;
+  bool steering_ = false;
+  double yaw_asked_at_ = 0.0;
+  /** Its heading as seen (kSteerSeenSeconds), that so long ago (kSteerLookSeconds), and when. */
+  Vec2d yaw_seen_ = Vec2d{};
+  Vec2d yaw_was_ = Vec2d{};
+  double yaw_was_at_ = 0.0;
+  /**
+   * The most it may still turn by what it was told (rad/s), clockwise and counter-clockwise; and it
+   * turned by more than that.
+   */
+  Vec2d yaw_told_ = Vec2d{};
+  bool turns_on_its_own_ = false;
+  /** Turned, when (s since begin) the robot came to the plan's end pose; -1 not yet. */
+  double turned_end_at_ = -1.0;
+  Vec2d was_xy_ = Vec2d{};
+  bool turned_ = false;
+  Vec2d planned_origin_ = Vec2d{};
+  Vec2d planned_heading_ = Vec2d(1.0, 0.0);
   /** The level-in said to be waiting for the seat's height (ExecMeasure::seat_to_height). */
   bool seat_height_wait_said_ = false;
   /**
@@ -1691,6 +1827,27 @@ struct ExecDryRunResult {
   double min_swing_clearance_cm = std::numeric_limits<double>::max();
   int keep_off_violations = 0;
   int into_terrain = 0;
+  /**
+   * Steering out (Executor::can_steer, ExecDryRunOptions::stick_turn): when the robot could first
+   * turn (s; -1 never), how far it turned (deg, positive to its right), how fast it still turned at
+   * the end (deg/s) and how far off the heading held it then was (deg); the least room a wheel that
+   * stood on the far side had to the edge (cm: past it by half its width, and, down a curb, by its
+   * rim); and the least margin sideways, pushed by its speed and its turn (cm).
+   */
+  double can_steer_at = -1.0;
+  double turned_deg = 0.0;
+  double final_yaw_rate_deg_s = 0.0;
+  double held_heading_off_deg = 0.0;
+  double min_far_edge_room_cm = std::numeric_limits<double>::max();
+  double min_turn_margin_cm = std::numeric_limits<double>::max();
+  /**
+   * What the base is told of a turn: the most its rate changed (deg/s^2), the most it pushes the
+   * robot sideways at the speed it is told (cm/s^2), and the most it is with the robot at rest, the
+   * stick let go (deg/s).
+   */
+  double max_yaw_accel_deg_s2 = 0.0;
+  double max_turn_push_cm_s2 = 0.0;
+  double yaw_paused_deg_s = 0.0;
   /**
    * The hardest a centre wheel's fore/aft command changed its rate from one tick to the next
    * (cm/s^2), and the most one stood off the plan's fore/aft where the robot was (cm), from the
@@ -1945,6 +2102,20 @@ struct ExecDryRunOptions {
   double pause_at_travel_cm = std::numeric_limits<double>::max();
   double pause_seconds = 0.0;
   double stick_scale = 1.0;
+  /**
+   * How far the stick is to the side at time (s) (-1..1, positive to the right; none: straight), as
+   * StickGate::get_turn has it; and how much of the turn it is told to the robot makes (its wheels
+   * slip).
+   */
+  std::function<double(double time, const Executor &executor)> stick_turn;
+  double yaw_share = 1.0;
+  /**
+   * How fast (deg/s) the base turns on its own on top of that, wherever its heading is not held
+   * (ExecCommand::steering), from the first turn it is told on: its wheels slip, a drive fails.
+   */
+  double yaw_drift_deg_s = 0.0;
+  /** The stick's share of the plan's speed once the robot can steer (less than 0: stick_scale). */
+  double stick_scale_steering = -1.0;
   /**
    * The stick let go for good once the robot has gone this far along the plan (cm; the largest
    * double never), as the controller's stick then has it (rammp::curb::decide_stick): paused until

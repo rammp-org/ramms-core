@@ -314,6 +314,10 @@ struct RAMMSCORE_API FRammsCurbSeat
  * CancelHoldSeconds at rest does the same, the legs taken back to the drive
  * stance; once a wheel has begun to cross, nothing but forward moves it.
  *
+ * As it comes off the curb -- every wheel down on the far side, or up and clear on its way there --
+ * the stick held forward and to one side as well turns the robot (Tuning.SteerOutDegPerSec): the
+ * stick then reads forward as far round as 80 deg. (A RAMMP Gen2 per-wheel crossing only.)
+ *
  * A RAMMP Gen2 per-wheel crossing only (not Gen1): once it is far enough on
  * that the rear wheels can touch down on the far surface (nothing left of it
  * needs the robot to travel), the stick out of forward -- let go, sideways or
@@ -1041,6 +1045,18 @@ struct RAMMSCORE_API FRammsCurbTuning
 	/** Fore/aft speed of the 5-bar wheels. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb|Legs", meta = (ClampMin = "0.1"))
 	float CenterShiftSpeed = 20.0f;
+
+	/** How fast (deg/s) the rider's stick, pushed all the way to one side,
+	 *  turns the robot as it comes off the curb: once every wheel is down on
+	 *  the far side, or up and clear on its way there. Slower where a wheel is
+	 *  near the edge. 0: the heading is held until the crossing is done.
+	 *  (Per-wheel gait, with Stick.bRequired.) */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb|Drive", meta = (ClampMin = "0.0", ClampMax = "90.0"))
+	float SteerOutDegPerSec = 30.0f;
+
+	/** How fast (deg/s^2) that turn changes. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb|Drive", meta = (ClampMin = "1.0"))
+	float SteerOutAccelDegPerSec2 = 90.0f;
 
 	/** A leg is where it was sent when its measured height -- and a 5-bar's
 	 *  fore/aft position -- is within this. */

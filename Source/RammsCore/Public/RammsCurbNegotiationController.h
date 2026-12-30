@@ -510,6 +510,12 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Ramms|Curb")
 	bool IsNegotiating() const;
 
+	/** Whether the rider's stick turns the robot now (Tuning.SteerOutDegPerSec):
+	 *  as a per-wheel crossing comes off the curb, every wheel down on the far
+	 *  side or up and clear on its way there. */
+	UFUNCTION(BlueprintPure, Category = "Ramms|Curb")
+	bool CanSteer() const;
+
 	/** Whether the last crossing's hand-back put the rider's own seat back
 	 *  (Seat.bRestoreRiderSeat: the mode handed back to took the seat's
 	 *  motors to the rider's, GetHandOverStanceTargets) and no crossing has
@@ -1333,11 +1339,17 @@ private:
 	 *  once. */
 	void Finish(ERammsCurbPhase EndPhase, const FString& Why, bool bRampDown = true);
 	/** The rider's stick, one tick of a per-wheel crossing (Stick): the share
-	 *  of the plan's speed it asks (OutScale) and whether it pauses the
+	 *  of the plan's speed it asks (OutScale), how far to the side it asks to
+	 *  turn where the crossing can steer (OutTurn, -1..1, positive to the
+	 *  right) and whether it pauses the
 	 *  crossing -- or has it finish in place, the executor told so
 	 *  (rammp::curb::Executor::FINISH_IN_PLACE; OutScale 0, not paused). False
 	 *  when it has cancelled the crossing (handed back). */
-	bool StepStick(float DeltaTime, double& OutScale, bool& bOutPaused);
+	bool StepStick(float DeltaTime, double& OutScale, double& OutTurn, bool& bOutPaused);
+	/** The executor has turned the robot as the stick asks: the heading held,
+	 *  and the line kept to, are where the robot is now -- and stay there once
+	 *  it goes straight again. */
+	void FollowSteering();
 	/** The rider has cancelled the crossing with the stick: handed back to
 	 *  the drive mode it came from. */
 	void CancelByRider(const FString& Why);

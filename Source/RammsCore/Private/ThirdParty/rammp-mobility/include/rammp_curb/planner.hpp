@@ -715,6 +715,11 @@ public:
   /** The heading's share along the edge normal (cos of the approach). */
   double normal_share() const { return cos_approach_; }
   /**
+   * The robot turned: from here on it travels from origin (world xy) along heading. What was worked
+   * out of the heading as the model was made is worked out again.
+   */
+  void face(const Vec2d &origin, const Vec2d &heading);
+  /**
    * The world height a lifted wheel's centre needs at xy (world):
    * swing_clearance over its clearance profile.
    */
@@ -910,10 +915,9 @@ void carry_touching_centres(const PlanModel &m, InstantQuery &q, std::uint32_t c
  * over_grid_budget of the other's finished valid plan -- and a plan whose
  * work is so over is not kept even where it finished: which grid stopped
  * when depends on the threads' timing, which plan is kept does not.
- * Each grid's plan is put to the tests every planner's is (tested_plan) before it is one: what fails
- * them is refused, saying what is wrong with it.
- * Pure: the same input gives the same plan (its lines may say how far the
- * other grid got).
+ * Each grid's plan is put to the tests every planner's is (tested_plan) before it is one: what
+ * fails them is refused, saying what is wrong with it. Pure: the same input gives the same plan
+ * (its lines may say how far the other grid got).
  *
  * With In.seat_fallback set, the crossing is planned with the seat held at Model.seat's height
  * first and, where no crossing plans there, at the fallback's height and reach: that plan is put

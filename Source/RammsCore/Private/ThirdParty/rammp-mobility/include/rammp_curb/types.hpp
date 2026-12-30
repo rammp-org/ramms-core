@@ -741,6 +741,15 @@ struct Tuning {
   float center_shift_speed = 20.0f;
 
   /**
+   * Per-wheel gait: how fast (deg/s) the rider's stick, pushed all the way to one side, turns the
+   * robot as it comes off the curb -- once every wheel is down on the far side or up, clear, on its
+   * way there -- and how fast (deg/s^2) that changes. Slower where a wheel is near the edge. 0: the
+   * heading is held until the crossing is done.
+   */
+  float steer_out_deg_per_sec = 30.0f;
+  float steer_out_accel_deg_per_sec2 = 90.0f;
+
+  /**
    * A leg is where it was sent when its measured height -- and a 5-bar's
    * fore/aft position -- is within this.
    */

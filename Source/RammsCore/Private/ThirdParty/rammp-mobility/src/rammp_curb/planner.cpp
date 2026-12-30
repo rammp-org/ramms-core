@@ -1310,14 +1310,6 @@ PlanModel::PlanModel(const PlannerInput &in)
     , tuning_(in.tuning)
     , margin_accel_(max(static_cast<double>(in.tuning.acceleration), in.margin_acceleration))
     , margin_decel_(max(static_cast<double>(in.tuning.deceleration), in.margin_deceleration)) {
-  heading_ = unit(in.heading);
-  if (nearly_zero(heading_)) {
-    heading_ = Vec2d(1.0, 0.0);
-  }
-  // +Y is the robot's right.
-  right_ = Vec2d(-heading_.y(), heading_.x());
-  origin_ = in.origin;
-  cos_approach_ = max(1e-3, dot(heading_, terrain_.edge_normal));
   climb_ = terrain_.step_height_cm >= 0.0f;
   dilation_ = climb_ ? tuning_.face_margin : tuning_.edge_margin;
   hand_off_ = centre_hand_off_on(climb_, model_);
@@ -1325,9 +1317,6 @@ PlanModel::PlanModel(const PlannerInput &in)
   seat_enough_over_cm_ = max(0.0, static_cast<double>(setting_seat_enough.get()));
   hand_off_seat_reserve_cm_ =
       hand_off_ ? max(0.0, static_cast<double>(setting_climb_seat_reserve.get())) : 0.0;
-  level_.x = Vec3d(heading_.x(), heading_.y(), 0.0);
-  level_.y = Vec3d(right_.x(), right_.y(), 0.0);
-  level_.z = Vec3d(0.0, 0.0, 1.0);
   const int n = min(count(model_.legs), count(in.legs));
   legs_.resize(n);
   for (int i = 0; i < n; ++i) {
@@ -1342,7 +1331,6 @@ PlanModel::PlanModel(const PlannerInput &in)
     l.tyre = pl.tyre_width_cm;
     l.preload = pl.preload_cm;
     l.roll_local = unit(ml.roll_direction);
-    l.roll_world = unit((heading_ * l.roll_local.x() + right_ * l.roll_local.y()));
     if (l.five_bar) {
       l.grid_x0 = kColumnFromCm;
       l.grid_dx = kColumnStepCm;
@@ -1356,6 +1344,25 @@ PlanModel::PlanModel(const PlannerInput &in)
       l.table = &ml.four_bar;
       l.table_range = ml.four_bar.height_range();
     }
+  }
+  face(in.origin, in.heading);
+}
+
+void PlanModel::face(const Vec2d &origin, const Vec2d &heading) {
+  origin_ = origin;
+  heading_ = unit(heading);
+  if (nearly_zero(heading_)) {
+    heading_ = Vec2d(1.0, 0.0);
+  }
+  // +Y is the robot's right.
+  right_ = Vec2d(-heading_.y(), heading_.x());
+  cos_approach_ = max(1e-3, dot(heading_, terrain_.edge_normal));
+  level_.x = Vec3d(heading_.x(), heading_.y(), 0.0);
+  level_.y = Vec3d(right_.x(), right_.y(), 0.0);
+  level_.z = Vec3d(0.0, 0.0, 1.0);
+  for (int i = 0; i < count(legs_); ++i) {
+    Leg &l = legs_[i];
+    l.roll_world = unit((heading_ * l.roll_local.x() + right_ * l.roll_local.y()));
     for (int far_side = 0; far_side < 2; ++far_side) {
       l.level_offset[far_side] = contact_offset(i, level_, far_side != 0);
     }
