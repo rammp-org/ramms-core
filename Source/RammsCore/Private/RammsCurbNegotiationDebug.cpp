@@ -666,7 +666,8 @@ void URammsCurbNegotiationController::DrawDebugPlan(const UWorld* World) const
 		return;
 	}
 	const rammp::curb::CurbSchedule&		   Plan = Executor->get_plan();
-	const FRammsCurbTerrain					   T = ActiveTerrain.bValid ? ActiveTerrain : RammsCurb::FromLib(Plan.terrain);
+	// (Backing out, the plan's own: its near surface is the one the robot was on its way to.)
+	const FRammsCurbTerrain					   T = ActiveTerrain.bValid && !IsBackingOut() ? ActiveTerrain : RammsCurb::FromLib(Plan.terrain);
 	const double							   SNow = Executor->get_s();
 	const FVector2D							   H = RammsCurb::FromLib(Plan.heading);
 	const std::vector<rammp::curb::ExecWheel>& Wheels = Executor->get_wheels();
@@ -838,7 +839,7 @@ void URammsCurbNegotiationController::DrawDebugRobot(const UWorld* World) const
 		{
 			const rammp::curb::ExecWheel& W = Executor->get_wheels()[i];
 			Colour = StateColour(RammsCurb::FromLib(W.state));
-			Text += FString::Printf(TEXT(" %s  d %+.1f  gap %.1f cm"), *RammsCurb::FromLib(rammp::curb::wheel_state_name(W.state)), W.past_edge_cm, W.bottom_cm);
+			Text += FString::Printf(TEXT(" %s  d %+.1f  gap %.1f cm"), *RammsCurb::FromLib(rammp::curb::wheel_state_name(W.state)), Way() * W.past_edge_cm, W.bottom_cm);
 			if (W.blocked && !W.blocked_why.empty())
 			{
 				Text += FString::Printf(TEXT("\nwaits: %s"), *RammsCurb::FromLib(W.blocked_why));

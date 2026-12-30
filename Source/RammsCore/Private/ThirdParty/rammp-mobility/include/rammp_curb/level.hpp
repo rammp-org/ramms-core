@@ -107,6 +107,13 @@ public:
 
   Vec2d get_correction() const { return correction_; }
   Vec2d get_integral() const { return integral_; }
+  /** The same for a robot whose other end is its front: nose down is nose up. */
+  AttitudeLoop turned_about() const {
+    AttitudeLoop out;
+    out.integral_ = integral_ * -1.0;
+    out.correction_ = correction_ * -1.0;
+    return out;
+  }
 
 private:
   Vec2d integral_ = Vec2d{};
@@ -253,6 +260,8 @@ struct LevelState {
 
   void reset() { *this = LevelState(); }
   Vec2d get_bias() const { return Vec2d(near_bias.get(), far_bias.get()); }
+  /** The same for a robot whose other end is its front, going over the edge the other way. */
+  LevelState turned_about() const;
   /**
    * A re-plan on surfaces re-fitted to what the terrain traces found (cm; X near, Y far; 0 where a
    * surface was not re-fitted) has been adopted: a re-fitted surface's plane is now where the

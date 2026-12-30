@@ -83,6 +83,9 @@ public:
   /** The crank angle (rad) at height, held at an end beyond it. */
   double crank_at(double height) const;
 
+  /** The same leg on a robot whose other end is its front (turned_about). */
+  FourBarTable turned_about() const;
+
   /**
    * Each of its fields, given to each in turn: for writing it to a file and
    * back (a plan's input kept, and planned again elsewhere).
@@ -147,6 +150,9 @@ public:
 
   /** How many cells are reachable. */
   int count_reachable() const;
+
+  /** The same leg on a robot whose other end is its front (turned_about). */
+  FiveBarGrid turned_about() const;
 
   /** Each of its fields, given to each in turn, as the table's. */
   void fields(const auto &each) {

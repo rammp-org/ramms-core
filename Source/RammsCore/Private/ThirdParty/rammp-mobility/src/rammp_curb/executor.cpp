@@ -5,11 +5,13 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "rammp_curb/back_out.hpp"
 #include "rammp_curb/curb_planner.hpp"
 #include "rammp_curb/load_share.hpp"
 #include "rammp_curb/run_stats.hpp"
@@ -604,6 +606,7 @@ bool Executor::begin(const PlannerInput &in_input, const CurbSchedule &in_plan,
     out_why = text("not measured: %s", what);
     return false;
   }
+  going_back_ = levelled_ = false;
   m_.reset();
   in_ = in_input;
   at_plan_origin(in_, in_plan);
@@ -844,7 +847,7 @@ void Executor::set_operator(double scale, bool paused, double turn) {
 }
 
 bool Executor::can_steer() const {
-  if (!running_ || halted_ || phase_ == ExecPhase::DONE || turns_on_its_own_ ||
+  if (!running_ || halted_ || going_back_ || phase_ == ExecPhase::DONE || turns_on_its_own_ ||
       !(in_.tuning.steer_out_deg_per_sec > 0.0f) || count(wheels_) == 0 ||
       (finish_in_place_ && phase_ != ExecPhase::SETTLE)) {
     return false;
@@ -1074,6 +1077,213 @@ void Executor::step_steer(const ExecMeasure &measure, double dt) {
   }
 }
 
+bool Executor::can_turn_about() const {
+  if (!running_ || halted_ || fault_ || phase_ == ExecPhase::DONE || finish_in_place_ ||
+      steering_ || turned_ || dwelling_ || !levelled_ || !has_crossing_begun() ||
+      can_finish_in_place()) {
+    return false;
+  }
+  // (With no speed measured, at rest once it has been told to be for a while.)
+  return v_cmd_ <= 0.0 &&
+         (seen_.speed_valid ? abs(seen_.speed_cm_s) < kStopSpeedCmS
+                            : cmd_still_seconds_ >= kUnmeasuredRestSeconds) &&
+         !any_of(wheels_, [](const ExecWheel &w) {
+           return w.state != WheelState::PLANTED && w.state != WheelState::CLEAR &&
+                  !(w.state == WheelState::HELD && !w.lower) &&
+                  !(w.state == WheelState::LIFTING &&
+                    (w.waits_on_chassis || abs(w.cmd_z - w.target_z) < kClearToleranceCm)) &&
+                  !((w.state == WheelState::PLANTING || w.state == WheelState::LOADING) &&
+                    (w.waits_on_edge || w.reach_clamped));
+         });
+}
+
+/** The sample of plan nearest to s. */
+static const ScheduleSample &sample_at(const CurbSchedule &plan, double s) {
+  return plan.samples[clamp(round_to_int(s / plan.sample_cm), 0, count(plan.samples) - 1)];
+}
+
+/** Whether plan has all of set off the ground together somewhere from s to s_clear. */
+static bool are_up_together(const CurbSchedule &plan, std::uint32_t set, double s, double s_clear) {
+  const int last = count(plan.samples) - 1;
+  const int k0 = clamp(floor_to_int(s / plan.sample_cm) - 2, 0, last);
+  const int k1 = clamp(ceil_to_int(s_clear / plan.sample_cm) + 2, k0, last);
+  for (int k = k0; k <= k1; ++k) {
+    if ((set & ~plan.samples[k].airborne_mask) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * How high wheel i is carried over all of its window of plan, its leg at fore/aft x now: a corner's
+ * leg swings it as it goes up, a centre's is walked.
+ */
+static double height_over_window(const PlanModel &m, const CurbSchedule &plan, int i, double x) {
+  const WheelPlan &p = plan.wheels[i];
+  double top = -std::numeric_limits<double>::max();
+  for (int pass = 0; pass < 3; ++pass) {
+    for (double k = p.s_clear; k <= p.s_land + 1e-6; k += plan.sample_cm) {
+      const ScheduleSample &at = sample_at(plan, k);
+      const double there = m.is_centre(i) ? at.x[m.side(i)]
+                           : pass == 0    ? x
+                                          : m.corner_x(i, top - at.b);
+      top = max(top, m.clearance_z(i, m.wheel_xy(i, k, there)));
+    }
+  }
+  return top;
+}
+
+/**
+ * Whether wheel i, on the ground beside or in its window of plan with the robot standing at s, its
+ * chassis at b, is lifted to height top from where it is, at fore/aft x -- a centre wheel from any
+ * its plan has it at from there on, where it is walked to (Curb.LiftReachWalk).
+ */
+static bool lifts_where_it_stands(const PlanModel &m, const CurbSchedule &plan, double margin,
+                                  int i, double s, double b, double top, double x) {
+  const ScheduleSample &now = sample_at(plan, s);
+  auto reaches = [&](double there) {
+    const Vec2d r = m.reach(i, there);
+    return r.x() <= r.y() && m.leg_z_for_world_z(i, there, top, b, now.pitch_deg, now.roll_deg) <=
+                                 r.y() - margin + kClearToleranceCm;
+  };
+  bool up = reaches(x);
+  for (double k = s; !up && m.is_centre(i) && setting_lift_reach_walk.get() != 0 &&
+                     k <= plan.wheels[i].s_land + 1e-6;
+       k += plan.sample_cm) {
+    up = reaches(sample_at(plan, k).x[m.side(i)]);
+  }
+  return up;
+}
+
+bool Executor::turn_about(std::string &out_why) {
+  if (!can_turn_about()) {
+    out_why = "it does not stand with every wheel on the ground or clear of it";
+    return false;
+  }
+  const bool back = !going_back_;
+  CurbSchedule plan;
+  if (back && !back_out_plan(in_, plan_, plan, out_why)) {
+    return false;
+  }
+  PlannerInput in = back ? turned_about(in_) : in_ahead_;
+  plan = back ? std::move(plan) : plan_ahead_;
+  // A wheel that had just landed past the edge stands in the window it has now, or by it with its
+  // lift due or nearer to it than the plan has it there; one on its way down past the edge is in it.
+  // They are up before the robot moves: their legs have to have them clear of that window from
+  // there, and the robot has to stand with them up beside those only its moving brings down. (One
+  // that has touched down, waiting on the chassis to put its load on it, stands as the planted do.)
+  std::uint32_t by_window = 0;
+  {
+    PlannerInput there = in;
+    there.origin = plan.origin;
+    there.heading = plan.heading;
+    const PlanModel model(there);
+    const double s = dot(seen_.origin_xy - plan.origin, plan.heading);
+    std::uint32_t up = 0;
+    for (int i = 0; i < count(wheels_); ++i) {
+      const ExecWheel &w = wheels_[i];
+      const WheelPlan &p = plan.wheels[i];
+      const double past = -w.past_edge_cm;
+      const bool touches = w.state == WheelState::PLANTED || w.state == WheelState::LOADING;
+      up |= !touches && p.s_land > s ? 1u << i : 0u;
+      if ((w.state == WheelState::PLANTED && w.plane == 0) || past <= p.d_up - kByWindowCm ||
+          past >= p.d_down ||
+          (past <= p.d_up && s < p.s_lift_start &&
+           (!model.is_centre(i) || abs(seen_.legs[i].xz.x() + sample_at(plan, s).x[model.side(i)]) <
+                                       kPermitToleranceCm))) {
+        continue;
+      }
+      // (Raised by what the higher side is found above its plane, which it is whichever way.)
+      const double top = height_over_window(model, plan, i, -seen_.legs[i].xz.x()) + swing_raise_;
+      if (w.state != WheelState::PLANTED &&
+          seen_.legs[i].wheel_world.z() >= top - kClearToleranceCm) {
+        continue;
+      }
+      by_window |= 1u << i;
+      if (!lifts_where_it_stands(model, plan, in.tuning.leg_range_margin, i, s, b_cmd_, top,
+                                 -seen_.legs[i].xz.x())) {
+        out_why =
+            text("'%s' is by the edge, and does not lift clear of it from there", in.legs[i].name);
+        return false;
+      }
+    }
+    for (int i = 0; i < count(wheels_); ++i) {
+      // (One on its way down that is not by the window goes up again well before its lift.)
+      const bool lifted = ((by_window >> i) & 1u) != 0;
+      if ((lifted || wheels_[i].state == WheelState::PLANTING) &&
+          !are_up_together(plan, up | by_window, s, lifted ? max(s, plan.wheels[i].s_clear) : s)) {
+        out_why = text("'%s' is not lifted there with the others that are up", in.legs[i].name);
+        return false;
+      }
+    }
+  }
+  if (back) {
+    in_ahead_ = in_;
+    plan_ahead_ = plan_;
+  }
+  // It is begun as any crossing is, and then where the robot is in it: level, each wheel where it
+  // stands or is carried, the commands where they are.
+  const ExecMeasure now = turned_about(seen_);
+  std::vector<ExecWheel> were = std::move(wheels_);
+  const ExecCounts counts = counts_;
+  const auto cadence = tick_cadence_;
+  const double elapsed = elapsed_, tick_dt = tick_dt_, cap = external_cap_;
+  const double b_cmd = b_cmd_, b_cmd_lag = b_cmd_lag_, b_offset = b_offset_;
+  const bool seat_cmd = seat_cmd_;
+  const double seat_cmd_x = seat_cmd_x_;
+  std::vector<std::string> said = std::move(pending_);
+  if (!begin(in, plan, now, out_why)) {
+    // (It was driven a moment ago as it was.)
+    wheels_ = std::move(were);
+    pending_ = std::move(said);
+    running_ = true;
+    return false;
+  }
+  going_back_ = back;
+  counts_ = counts;
+  tick_cadence_ = cadence;
+  elapsed_ = elapsed;
+  tick_dt_ = tick_dt;
+  external_cap_ = cap;
+  operator_paused_ = true;
+  b_cmd_ = b_cmd;
+  b_cmd_lag_ = b_cmd_lag;
+  b_offset_ = b_offset;
+  seat_cmd_ = seat_cmd;
+  seat_cmd_x_ = -seat_cmd_x;
+  level_in_begun_ = lowered_down_ = levelled_ = true;
+  level_in_from_ = level_ramp_from_ = elapsed_;
+  phase_ = ExecPhase::CROSS;
+  for (int i = 0; i < count(wheels_); ++i) {
+    ExecWheel &w = wheels_[i];
+    const ExecWheel &was = were[i];
+    WheelPlan &p = plan_.wheels[i];
+    // (One in the air has its landing to come, whichever way; and to be up again first, where it
+    // was on its way down.)
+    const bool low =
+        seen_.legs[i].wheel_world.z() < w.z_top - kClearToleranceCm && -was.past_edge_cm < p.d_down;
+    const bool stands = was.state == WheelState::PLANTED ||
+                        (was.state == WheelState::LOADING && ((by_window >> i) & 1u) == 0);
+    w.state = stands ? WheelState::PLANTED : low ? WheelState::LIFTING : WheelState::CLEAR;
+    w.plane = stands ? 1 - was.plane : 0;
+    w.lower = false;
+    w.cmd_z = w.target_z = was.cmd_z;
+    w.cmd_x = -was.cmd_x;
+    w.cmd_vz = was.cmd_vz;
+    w.cmd_vx = -was.cmd_vx;
+    w.since = w.at_aim_at = elapsed_;
+    w.stood_inside = ((by_window >> i) & 1u) != 0;
+    w.down_first = w.state == WheelState::CLEAR && p.s_land <= s_;
+    // (Held up from the drive stance the first time, it stands now, and is lifted as the others.)
+    p.held_from_start = p.held_from_start && w.state != WheelState::PLANTED;
+  }
+  pending_.insert(pending_.begin(), std::make_move_iterator(said.begin()),
+                  std::make_move_iterator(said.end()));
+  log(back ? "going back out of the crossing" : "going on over the curb again");
+  return true;
+}
+
 bool Executor::can_finish_in_place() const {
   // (Done already: nothing left to finish.)
   if (!running_ || halted_ || phase_ == ExecPhase::DONE || count(wheels_) == 0 ||
@@ -1084,6 +1294,12 @@ bool Executor::can_finish_in_place() const {
     const ExecWheel &w = wheels_[i];
     // Across: planted on the far surface, taking load there, or being set
     // down on it.
+    if (w.plane == 1 && w.state != WheelState::PLANTING) {
+      continue;
+    }
+    if (!lands_clear(i)) {
+      return false;
+    }
     if (w.plane == 1) {
       continue;
     }
@@ -1218,7 +1434,9 @@ void Executor::step_stance_lift(const ExecMeasure &measure, double dt) {
   // 5-bars reach where they stand -- that has the robot kSeatHoldMarginCm more than it needs inside
   // them with those wheels up: as the seat comes back aft it falls, and the centre wheels come back
   // to the stance's with it.
-  if (f.has_centre_x && finish_centre_lead_on() && lifts != 0) {
+  // (Not on the way back out: forward of the stance is aft of it there, and the seat comes back
+  // the other way.)
+  if (f.has_centre_x && finish_centre_lead_on() && !going_back_ && lifts != 0) {
     double hi = std::numeric_limits<double>::max(), now = -std::numeric_limits<double>::max();
     for (int side = 0; side < 2; ++side) {
       const int c = centre_[side];
@@ -1601,6 +1819,7 @@ double Executor::predicted_margin(int leg, const ExecMeasure &measure, double &o
 }
 
 void Executor::set_commanded(int leg, double x, double z) {
+  x = going_back_ ? -x : x;
   if (has(wheels_, leg)) {
     if (!nearly_equal(wheels_[leg].cmd_x, x, 1e-4)) {
       // (Not where it was sent: its walk begins again from rest there.)
@@ -1908,7 +2127,8 @@ double Executor::chassis_rise_to_window(int leg) const {
   // is the plan's own wait: dropping the rise there would change the deadline the hold waits on,
   // and the hold flap. The lift watchdog judges a lift by the height it is aimed at, so one waiting
   // on the rise does not fault.)
-  if (!lift_at_window_height_on() || operator_paused_ || finish_in_place_) {
+  if (!lift_at_window_height_on() || operator_paused_ || finish_in_place_ ||
+      wheels_[leg].stood_inside) { // (nor while the robot waits for this one to be up)
     return 0.0;
   }
   // How much higher the chassis will stand when this wheel reaches its window: the plan's height
@@ -1957,6 +2177,26 @@ double Executor::swing_world_z(int leg, const ExecMeasure &measure, double v) co
     z = max(z, m_->clearance_z(leg, at) + swing_raise_);
   }
   return z;
+}
+
+double Executor::kept_world_z(int leg, const ExecMeasure &measure, double world_z) {
+  ExecWheel &w = wheels_[leg];
+  if (w.state != WheelState::CLEAR) {
+    w.kept_z.reset();
+    return world_z;
+  }
+  if (operator_paused_) {
+    if (!w.kept_z) {
+      w.kept_z = measure.legs[leg].wheel_world.z();
+    }
+    w.kept_s = s_;
+  }
+  if (!w.kept_z) {
+    return world_z;
+  }
+  const double left = plan_.wheels[leg].s_land - w.kept_s;
+  const double share = left > 0.0 ? clamp((s_ - w.kept_s) / left, 0.0, 1.0) : 1.0;
+  return max(world_z, lerp(*w.kept_z, world_z, share));
 }
 
 void Executor::measured_wheels(const ExecMeasure &measure, std::uint32_t without,
@@ -2228,14 +2468,7 @@ bool Executor::lift_permit(int leg, const ExecMeasure &measure, const LevelState
   }
   // The plan has these off the ground together somewhere between here and
   // the wheel's window.
-  const double ds = plan_.sample_cm;
-  const int k0 = clamp(floor_to_int(s_ / ds) - 2, 0, count(plan_.samples) - 1);
-  const int k1 = clamp(ceil_to_int(p.s_clear / ds) + 2, k0, count(plan_.samples) - 1);
-  bool planned = false;
-  for (int k = k0; k <= k1 && !planned; ++k) {
-    planned = (set & ~plan_.samples[k].airborne_mask) == 0;
-  }
-  if (!planned) {
+  if (!are_up_together(plan_, set, s_, p.s_clear)) {
     out_why = text("the plan never has these off the ground together here (mask %x)", set);
     return false;
   }
@@ -2443,15 +2676,56 @@ double Executor::crank_rise_cm_s(int leg, double z, double crank_rate_rad_s) con
   return turn > 1e-6 ? crank_rate_rad_s / turn : std::numeric_limits<double>::max();
 }
 
+std::optional<double> Executor::rim_over_edge(int leg, const Vec3d &centre) const {
+  const Terrain &t = m_->get_terrain();
+  const Vec2d xy(centre.x(), centre.y());
+  // (Of the higher side alone: over its own surface it is where that has it.)
+  const double reach = m_->radius(leg) + 0.5 * m_->tyre_width(leg);
+  if (t.distance_past_edge(xy) >= reach) {
+    return std::nullopt;
+  }
+  const double rim =
+      clearance_height(t, xy, m_->roll_direction(leg), m_->radius(leg), m_->tyre_width(leg), 0.0);
+  const double stands = m_->contact_centre_z(leg, xy, true, 0.0, 0.0);
+  return rim > stands + kTouchCm ? std::optional<double>(centre.z() - rim) : std::nullopt;
+}
+
+bool Executor::lands_clear(int leg) const {
+  const ExecLeg &l = seen_.legs[leg];
+  const Vec2d xy(l.wheel_world.x(), l.wheel_world.y());
+  const double down = l.wheel_world.z() - m_->contact_centre_z(leg, xy, true, 0.0, 0.0);
+  const bool centre = m_->is_centre(leg);
+  const double x = centre ? 0.0 : m_->corner_x(leg, l.xz.y());
+  constexpr double kStep = 0.5;
+  for (double by = 0.0; by <= down; by += kStep) {
+    // (A corner's 4-bar swings it fore or aft as it goes down.)
+    const Vec2d at =
+        centre ? xy : xy + unit(seen_.forward) * (m_->corner_x(leg, l.xz.y() - by) - x);
+    const auto over = rim_over_edge(leg, Vec3d(at.x(), at.y(), l.wheel_world.z() - by));
+    if (over && *over < 0.0) {
+      return false;
+    }
+  }
+  return true;
+}
+
 double Executor::planting_target(int leg, const ExecMeasure &measure, double ahead_cm,
-                                 const Vec2d &bias, double press_cm) const {
+                                 const Vec2d &bias, double press_cm, bool *out_waits) const {
   const ExecWheel &w = wheels_[leg];
   const ExecLeg &l = measure.legs[leg];
   const bool far_side = w.plane == 1;
   const Vec2d xy = Vec2d(l.wheel_world.x(), l.wheel_world.y()) + measure.forward * ahead_cm;
-  const double world_z =
+  double world_z =
       m_->contact_centre_z(leg, xy, far_side, measure.attitude_deg.x(), measure.attitude_deg.y()) +
       (far_side ? bias.y() : bias.x()) - press_cm;
+  if (const auto over =
+          far_side ? rim_over_edge(leg, Vec3d(xy.x(), xy.y(), world_z)) : std::optional<double>();
+      over && *over < kLandingRimCm) {
+    world_z += kLandingRimCm - *over;
+    if (out_waits) {
+      *out_waits = true;
+    }
+  }
   const ChassisFrame &f = measure.frame;
   // From the chassis as it will be a servo lag on, as the leg will: where it is, moved by what the
   // lag model has still to follow of the plan's height (a chassis coming down would otherwise have
@@ -2877,6 +3151,18 @@ void Executor::watch_measuring(const char *lost, double dt) {
 }
 
 void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand &out) {
+  if (going_back_) {
+    LevelState back = level.turned_about();
+    tick_ahead(turned_about(measured), back, out);
+    level = back.turned_about();
+    out = turned_about(out);
+  } else {
+    tick_ahead(measured, level, out);
+  }
+  levelled_ = level.levelled;
+}
+
+void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCommand &out) {
   const int n = count(wheels_);
   out.leg_z.resize(n);
   out.leg_x.resize(n);
@@ -3450,10 +3736,12 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
       const bool on_time = level.levelled && v_hat_ > 1.0 && seconds_to(s_ + to_window) <= p.t_lift;
       // Or the robot stands, braked to wait for this very lift, a little short of the plan's
       // position (kHeldShortCm): it comes no nearer with the wheel down, so the lift would wait on
-      // the travel and the travel on the lift.
+      // the travel and the travel on the lift. (Nor does it move with this one by its window, sent
+      // the other way.)
       const bool held_short =
-          holding_ &&
-          is_held_short_of_lift(s_, p.s_lift_start, diag_.braking_leg == i, diag_.braking);
+          w.stood_inside ||
+          (holding_ &&
+           is_held_short_of_lift(s_, p.s_lift_start, diag_.braking_leg == i, diag_.braking));
       if (!on_position && !on_tick && !on_time && !held_short) {
         break;
       }
@@ -3505,10 +3793,18 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
       // Up at the height it is aimed at (aimed over the rise to come, waiting on the chassis to
       // rise to its window): lifted, as far as the lift watchdog is concerned, which times it from
       // the last tick it stood there.
-      if (l.wheel_world.z() >= w.z_top + swing_raise_ - w.target_rise_cm - kClearToleranceCm) {
+      // Or as high as its leg goes, the chassis to rise on the way to its window: that takes as long
+      // as the robot does to get there, and short of the window it waits for the wheel.
+      w.waits_on_chassis =
+          l.xz.y() >=
+          clamp_to_reach(i, l.xz.x(), std::numeric_limits<float>::max()) - kClearToleranceCm;
+      if (w.waits_on_chassis ||
+          l.wheel_world.z() >= w.z_top + swing_raise_ - w.target_rise_cm - kClearToleranceCm) {
         w.at_aim_at = elapsed_;
       }
-      if (l.wheel_world.z() >= w.z_top + swing_raise_ - kClearToleranceCm) {
+      if (l.wheel_world.z() >= w.z_top +
+                                   (w.stood_inside && w.waits_on_chassis ? 0.0 : swing_raise_) -
+                                   (w.stood_inside ? kByWindowToleranceCm : kClearToleranceCm)) {
         // Up and clear: a climb's lift that took kLateActionSeconds longer
         // than planned is logged late.
         const double took = elapsed_ - w.since;
@@ -3662,7 +3958,7 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
       }
       // Planting too long (its time at its reach, waiting on the chassis, left out):
       // kActionTimeoutFactor times its planned plant plus kActionTimeoutExtraSeconds.
-      w.planting_for += w.reach_clamped ? 0.0 : dt;
+      w.planting_for += w.reach_clamped || w.waits_on_edge ? 0.0 : dt;
       if (is_overdue(w.planting_for, p.t_plant)) {
         w.land_fault = true;
         fault(text("'%s' (planting) took %.1f s and did not touch down, more than %.0f x its "
@@ -3907,7 +4203,7 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
           const Vec2d r = m_->reach(i, x);
           return r.x() <= r.y() &&
                  m_->leg_z_for_world_z(i, x, top, b_cmd_, ahead.pitch, ahead.roll) <=
-                     r.y() - t.leg_range_margin + 1e-6;
+                     r.y() - t.leg_range_margin + (w.stood_inside ? kClearToleranceCm : 1e-6);
         };
         if (!reaches(to)) {
           for (double at = s_ + ahead_cm; at <= wp.s_land + 1e-6; at += max(0.5, plan_.sample_cm)) {
@@ -4067,8 +4363,9 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
       }
       break;
     case WheelState::PLANTING:
+      w.waits_on_edge = false;
       target = planting_target(i, measure, ahead_cm, bias_under(i, bias),
-                               min(m_->preload(i), kPlantProbeCm));
+                               min(m_->preload(i), kPlantProbeCm), &w.waits_on_edge);
       break;
     default: // Lifting, Clear, Held up
       if (w.stance_up) {
@@ -4076,7 +4373,11 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
         target = in_.finish.lift_z[i];
       } else if (!stage1) {
         rise = chassis_rise_to_window(i);
-        target = swing_target(i, measure, ahead, swing_world_z(i, measure, v), rise);
+        // (One the robot stands and waits for is to be clear of all of its window, however late in
+        // it: not on its way down to its landing yet.)
+        const double z = w.stood_inside ? w.z_top + swing_raise_
+                                        : kept_world_z(i, measure, swing_world_z(i, measure, v));
+        target = swing_target(i, measure, ahead, z, rise);
       }
       break;
     }
@@ -4636,6 +4937,25 @@ void Executor::tick(const ExecMeasure &measured, LevelState &level, ExecCommand 
   }
   if (swing_stop_) {
     limit(0.0, ExecTerm::SWING);
+  }
+  // Sent the other way with a wheel standing in the window it now has, or by it (it had just landed
+  // past it): the robot waits for that one to be up -- or clear of its window, as a corner's leg
+  // swings it, and then it is a lift like any other.
+  for (int i = 0; i < n; ++i) {
+    ExecWheel &w = wheels_[i];
+    w.stood_inside = w.stood_inside && w.plane == 0 &&
+                     (w.state == WheelState::PLANTED || w.state == WheelState::LIFTING) &&
+                     w.past_edge_cm > plan_.wheels[i].d_up - kByWindowCm;
+    // And one in the air where the plan has it down is set down first, as soon as it is past its
+    // window: the plan's next poses, the seat's and the centre wheels', have the robot stand on it.
+    const bool comes_down = w.state == WheelState::PLANTING || w.state == WheelState::LOADING;
+    w.down_first = w.down_first && (comes_down || w.state == WheelState::CLEAR);
+    // (Waiting on the edge, or on the chassis to come down with its leg at the end of its reach, it
+    // is the robot's going on that it waits for.)
+    if (w.stood_inside || (w.down_first && comes_down && !w.waits_on_edge && !w.reach_clamped)) {
+      limit(0.0, ExecTerm::DEADLINE);
+      diag_.deadline_leg = deadline_leg = i;
+    }
   }
   // The hard braking caps: a limit on top of the ramp. Within kEmergencyOverCmS of one the command
   // is clamped to it; further over (a cap that has fallen fast: a stall, a wheel late), it brakes
@@ -5235,9 +5555,16 @@ double seat_rest_at(double x, double rate, double accel, double dt) {
 static constexpr double kCarryWithinCm = 0.6;
 static constexpr double kFineTickSeconds = 0.034;
 
-ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
+/** Sent the other way, how far (cm) the robot may go with a wheel still down that stood inside its
+ * window. */
+static constexpr double kTurnedSlackCm = 0.5;
+
+ExecDryRunResult exec_dry_run(const PlannerInput &from_in, const CurbSchedule &from_plan,
                               const ExecDryRunOptions &options) {
   ExecDryRunResult out;
+  // (Sent the other way, all of it is turned about: turn_world below.)
+  PlannerInput in = from_in;
+  CurbSchedule plan = from_plan;
   if (!plan.is_valid() || count(plan.wheels) != count(in.legs)) {
     out.notes.push_back("no plan to run");
     return out;
@@ -5269,7 +5596,8 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
     far_side.gradient += options.true_far_gradient;
   }
   const Terrain &true_t = in_true.terrain;
-  PlanModel m(in_true);
+  std::optional<PlanModel> model(in_true);
+  PlanModel &m = *model;
   const Tuning &t = in.tuning;
   const int n = count(in.legs);
   const double dt = max(1e-4, options.dt);
@@ -5284,10 +5612,10 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
   // centre is over XY (its rim meeting the ridge's near or far side, or its top under the wheel's
   // bottom).
   const bool ridge = options.ridge_height_cm != 0.0 && options.ridge_width_cm > 0.0;
+  double ridge_from = options.ridge_past_edge_cm;
   auto ridge_at = [&](const Vec2d &xy) {
     const double d = true_t.distance_past_edge(xy);
-    return ridge && d >= options.ridge_past_edge_cm &&
-                   d <= options.ridge_past_edge_cm + options.ridge_width_cm
+    return ridge && d >= ridge_from && d <= ridge_from + options.ridge_width_cm
                ? options.ridge_height_cm
                : 0.0;
   };
@@ -5298,8 +5626,8 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
     const double r = m.radius(i);
     const double c = max(0.1, abs(dot(m.roll_direction(i), true_t.edge_normal)));
     const double d = true_t.distance_past_edge(xy);
-    const double u_lo = (options.ridge_past_edge_cm - d) / c;
-    const double u_hi = (options.ridge_past_edge_cm + options.ridge_width_cm - d) / c;
+    const double u_lo = (ridge_from - d) / c;
+    const double u_hi = (ridge_from + options.ridge_width_cm - d) / c;
     const double u = clamp(0.0, min(u_lo, u_hi), max(u_lo, u_hi));
     if (abs(u) >= r) {
       return 0.0;
@@ -5373,6 +5701,8 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
   double seat_sim_x =
       seat && count(plan.samples) > 0 ? plan.samples[0].seat_x + options.seat_start_off_cm : 0.0;
   double seat_first_cmd_x = seat_sim_x;
+  double way = 1.0; // (-1: seen from its other end)
+  RobotModel true_model = options.true_model ? *options.true_model : in.model;
   auto measure_now = [&]() {
     meas.origin_xy = at;
     meas.origin_z = origin_z;
@@ -5387,7 +5717,7 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
     meas.speed_valid = true;
     meas.seat.valid = seat;
     meas.seat.pivot = Vec2d(seat_sim_x, in.model.seat.height_cm);
-    meas.seat.pitch_rad = deg_to_rad(options.seat_pitch_off_deg);
+    meas.seat.pitch_rad = way * deg_to_rad(options.seat_pitch_off_deg);
     meas.seat_to_height = seat && time < options.seat_to_height_seconds;
     meas.legs.resize(n);
     meas.probes.clear();
@@ -5408,7 +5738,7 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
             false_load_for[i] <= options.false_load_seconds ? options.false_load_n : l.load_n;
       }
       if (m.is_centre(i)) {
-        l.hip_turn_per_cm_x = options.centre_hip_turn_per_cm_x;
+        l.hip_turn_per_cm_x = options.centre_hip_turn_per_cm_x * way;
         l.hip_max_accel = options.centre_hip_max_accel;
       }
       // The terrain as it is, traced along the heading from the wheel's
@@ -5435,6 +5765,46 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
     out.notes.push_back(why);
     return out;
   }
+  // The robot sent the other way (Executor::turn_about): everything here seen from its other end;
+  // and how far past the edge each wheel then stood, until it is lifted (cm).
+  std::vector<double> stood_at(n, -std::numeric_limits<double>::max());
+  auto turn_world = [&]() {
+    way = -way;
+    in = turned_about(in);
+    in_true = turned_about(in_true);
+    true_model = turned_about(true_model);
+    plan = e.get_plan();
+    h = h * -1.0;
+    from = at;
+    travel = 0.0;
+    speed = -speed;
+    yaw_rate = 0.0;
+    attitude = attitude * -1.0;
+    ridge_from = -(ridge_from + options.ridge_width_cm);
+    for (int i = 0; i < n; ++i) {
+      leg[i][0] = -leg[i].x();
+      walk_seen[i] = 0;
+    }
+    seat_sim_x = -seat_sim_x;
+    in_true.origin = at;
+    in_true.heading = h;
+    model.emplace(in_true);
+    const ChassisFrame f = frame_of(origin_z, attitude);
+    for (int i = 0; i < n; ++i) {
+      const Vec3d w = wheel_world(f, i);
+      stood_at[i] = true_t.distance_past_edge(Vec2d(w.x(), w.y()));
+    }
+    for (int side = 0; side < 2; ++side) {
+      walk_span[side] =
+          Vec2d(std::numeric_limits<double>::max(), -std::numeric_limits<double>::max());
+      for (const ScheduleSample &sm : plan.samples) {
+        walk_span[side][0] = min(walk_span[side].x(), sm.x[side]);
+        walk_span[side][1] = max(walk_span[side].y(), sm.x[side]);
+      }
+    }
+    measure_now();
+  };
+  int turns = 0; // (of ExecDryRunOptions::turn_about_at_cm)
   bool moved = speed >= 5.0, risen = speed >= floor, rising = !risen;
   bool first_margin = true;
   double peak = speed, stop_for = 0.0;
@@ -5458,6 +5828,7 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
   // Let go for good (finish_in_place_at_travel_cm): when (s; < 0 not yet), and
   // when the executor took up finishing in place.
   double let_go_from = -1.0, in_place_from = -1.0;
+  std::vector<double> up_at_pause;
   // How long the hold under way has lasted (s; step_hold_seconds).
   double hold_for = 0.0;
   // A re-plan made, waiting replan_delay_seconds to be adopted (as one made in the background
@@ -5494,7 +5865,19 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
     }
     const bool in_place = in_place_from >= 0.0;
     const bool pause_asked = paused_from >= 0.0 && time < paused_from + options.pause_seconds;
-    const bool paused = pause_asked || (let_go_from >= 0.0 && !in_place);
+    bool to_turn = has(options.turn_about_at_cm, turns) &&
+                   e.get_s() >= options.turn_about_at_cm[turns] && e.has_crossing_begun();
+    if (to_turn && (e.can_finish_in_place() || (e.can_turn_about() && !e.turn_about(why)))) {
+      out.turn_refused = e.can_finish_in_place() ? "it may finish where it stands" : why;
+      ++turns;
+      to_turn = false;
+    } else if (to_turn && e.is_going_back() != (way < 0.0)) {
+      turn_world();
+      ++turns;
+      ++out.turned_about;
+      to_turn = false;
+    }
+    const bool paused = pause_asked || to_turn || (let_go_from >= 0.0 && !in_place);
     // Finishing in place, the stick held forward again: the executor keeps
     // to the finish (set_operator ignored).
     const double scale = options.stick_scale_steering >= 0.0 && e.can_steer()
@@ -5511,10 +5894,11 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
       if (options.mismeasure) {
         ExecMeasure off = meas;
         options.mismeasure(off, e, time);
-        e.tick(off, level, cmd);
+        e.tick(way < 0.0 ? turned_about(off) : off, level, cmd);
       } else {
-        e.tick(meas, level, cmd);
+        e.tick(way < 0.0 ? turned_about(meas) : meas, level, cmd);
       }
+      cmd = way < 0.0 ? turned_about(cmd) : cmd;
       // How hard the centre walks' commands changed their rates, and how far
       // they stood off the plan's own walk (crossing; not the walk home).
       if (e.get_phase() == ExecPhase::CROSS && count(cmd.leg_x) == n) {
@@ -5528,7 +5912,8 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
                 max(out.max_centre_walk_accel_cm_s2, abs(rate - walk_rate_was[i]) / dt);
           }
           out.max_centre_walk_off_cm =
-              max(out.max_centre_walk_off_cm, abs(cmd.leg_x[i] - e.plan_centre_x(m.side(i))));
+              max(out.max_centre_walk_off_cm,
+                  abs(cmd.leg_x[i] - way * e.plan_centre_x(way < 0.0 ? 1 - m.side(i) : m.side(i))));
           out.max_centre_walk_past_cm =
               max(out.max_centre_walk_past_cm, max(cmd.leg_x[i] - walk_span[m.side(i)].y(),
                                                    walk_span[m.side(i)].x() - cmd.leg_x[i]));
@@ -5844,8 +6229,8 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
     if (e.get_phase() != ExecPhase::APPROACH && e.get_phase() != ExecPhase::PREPARE &&
         e.get_phase() != ExecPhase::HALTED) {
       out.max_tilt_deg =
-          max(out.max_tilt_deg, max(abs(attitude.x() - e.get_planned_attitude().x()),
-                                    abs(attitude.y() - e.get_planned_attitude().y())));
+          max(out.max_tilt_deg, max(abs(attitude.x() - way * e.get_planned_attitude().x()),
+                                    abs(attitude.y() - way * e.get_planned_attitude().y())));
     }
     // How fast the base turns while levelling in, over 0.3 s.
     if (e.get_phase() == ExecPhase::PREPARE) {
@@ -5885,7 +6270,10 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
       if (loaded) {
         out.max_near_carry_past_edge_cm[i] = max(out.max_near_carry_past_edge_cm[i], d);
       }
-      if (loaded && d > p.d_up + 1e-3 && d < p.d_down - 1e-3) {
+      // (Sent the other way, a wheel may stand a little inside the window it now has: it is up before
+      // the robot has gone on with it.)
+      stood_at[i] = loaded ? stood_at[i] : -std::numeric_limits<double>::max();
+      if (loaded && d > max(p.d_up, stood_at[i] + kTurnedSlackCm) + 1e-3 && d < p.d_down - 1e-3) {
         ++out.keep_off_violations;
         note(text("%.2f s: '%s' on the ground %.1f cm past the edge, inside %.1f..%.1f", time,
                   in.legs[i].name, d, p.d_up, p.d_down));
@@ -5916,9 +6304,8 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
         w.support = e.is_support(i) && ((carry >> i) & 1u);
         w.gradient = (e.get_wheels()[i].plane == 1 ? true_t.far_side : true_t.near_side).gradient;
       }
-      const PoseMargin r =
-          measured_margin(options.true_model ? *options.true_model : in.model, meas.frame, xz, ws,
-                          meas.seat, h, margin_accel_of(in), margin_decel_of(in));
+      const PoseMargin r = measured_margin(true_model, meas.frame, xz, ws, meas.seat, h,
+                                           margin_accel_of(in), margin_decel_of(in));
       if (r.support >= 3) {
         out.min_margin_cm = min(out.min_margin_cm, r.dynamic_cm);
       } else if (r.support > 0) // on two it has for down, or one: as far outside them as it is
@@ -5928,10 +6315,9 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
       if (yaw_rate != 0.0 && r.support >= 3) {
         const double push = abs(speed * yaw_rate);
         out.min_turn_margin_cm =
-            min(out.min_turn_margin_cm,
-                measured_margin(options.true_model ? *options.true_model : in.model, meas.frame, xz,
-                                ws, meas.seat, Vec2d(-h.y(), h.x()), push, push)
-                    .dynamic_cm);
+            min(out.min_turn_margin_cm, measured_margin(true_model, meas.frame, xz, ws, meas.seat,
+                                                        Vec2d(-h.y(), h.x()), push, push)
+                                            .dynamic_cm);
       }
       const double margin = r.support >= 3  ? r.dynamic_cm
                             : r.support > 0 ? min(0.0, r.dynamic_cm)
@@ -5953,6 +6339,14 @@ ExecDryRunResult exec_dry_run(const PlannerInput &in, const CurbSchedule &plan,
     if (pause_asked) {
       out.paused_travel_cm = max(out.paused_travel_cm, e.get_s() - paused_at_s);
       out.paused_rest_seconds += abs(speed) < 0.5 ? dt : 0.0;
+      up_at_pause.resize(n, -std::numeric_limits<double>::max());
+      for (int i = 0; i < n; ++i) {
+        const double z = meas.legs[i].wheel_world.z();
+        up_at_pause[i] = e.get_wheels()[i].state == WheelState::CLEAR
+                             ? max(z, up_at_pause[i])
+                             : -std::numeric_limits<double>::max();
+        out.let_down_cm = max(out.let_down_cm, up_at_pause[i] - z);
+      }
     }
     if (in_place) {
       out.in_place_travel_cm = max(out.in_place_travel_cm, e.get_s() - out.in_place_at_cm);

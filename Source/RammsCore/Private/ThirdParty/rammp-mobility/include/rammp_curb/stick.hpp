@@ -51,10 +51,11 @@ public:
    * One tick of dt (s): Forward, turn and strafe as the drive controls
    * carry them, each -1..1 (forward, turning right, to the right). steering: the crossing can steer
    * now (StickStage::can_steer): forward is then as far round as kSteeringSectorDeg, and how far
-   * the stick is to the side is a turn (get_turn).
+   * the stick is to the side is a turn (get_turn). at_rest: the robot stands
+   * (StickStage::at_rest; get_back_at_rest_seconds).
    */
   StickIntent step(const StickSpec &settings, double forward, double turn, double strafe, double dt,
-                   bool steering = false);
+                   bool steering = false, bool at_rest = false);
 
   StickIntent get_intent() const { return intent_; }
   /** Held forward, how far (0..1): the share of the plan's speed asked for; else 0. */
@@ -68,6 +69,12 @@ public:
   double get_seconds() const { return seconds_; }
   /** How long (s) the stick has read back without a break; 0 when it does not. */
   double get_back_seconds() const { return intent_ == StickIntent::BACK ? seconds_ : 0.0; }
+  /**
+   * How long (s) it has been held back as far as going forward takes (engage_fraction), the robot
+   * at rest: what backs out of a crossing. Pulled back to stop, the robot does not set off backward
+   * the moment it stands.
+   */
+  double get_back_at_rest_seconds() const { return back_rest_seconds_; }
   /**
    * How long (s) the stick has read anything but forward -- let go, sideways or back, whichever,
    * changing among them -- without a break; 0 while it reads forward (through a waver shorter than
@@ -83,6 +90,7 @@ private:
   double out_seconds_ = 0.0;
   double seconds_ = 0.0;
   double off_seconds_ = 0.0;
+  double back_rest_seconds_ = 0.0;
 };
 
 /** Where a crossing is, for what the stick does to it. */
@@ -112,6 +120,13 @@ struct StickStage {
    * (Executor::can_steer; a per-wheel crossing only).
    */
   bool can_steer = false;
+  /**
+   * On its way back out of the crossing (Executor::is_going_back): the stick is read the other way
+   * round, StickGate given its forward with the sign changed, so that forward here is pulled back.
+   */
+  bool going_back = false;
+  /** It may be sent the other way (Executor::can_turn_about; a per-wheel crossing only). */
+  bool can_turn_about = false;
 };
 
 /** What the stick does to a crossing on a tick. */
@@ -130,6 +145,13 @@ enum class StickAction : std::uint8_t {
    * have left would pull them back to it.
    */
   FINISH_IN_PLACE,
+  /**
+   * The other way (Executor::turn_about): back out of the crossing, or, going back, on over the curb
+   * again. The stick is read the other way round from then on (StickStage::going_back), afresh
+   * (StickGate::reset). Asked each tick for as long as the stick is held so: where there is no way
+   * back, that is found out once and kept to until the stick leaves back.
+   */
+  TURN_ABOUT,
 };
 
 struct StickDecision {
@@ -160,8 +182,9 @@ const char *finishing_in_place_why();
  * release_seconds cancels. Where the crossing can steer, the stick to one side turns the robot:
  * held forward as well it goes on turning; to the side alone it pauses, or finishes in place, as
  * above. Levelled in with no wheel yet lifted, back read for cancel_hold_seconds with the robot at
- * rest cancels. Anything else -- let go, or any direction once a wheel has begun to cross --
- * pauses.
+ * rest cancels; with one, it sends the robot back out of the crossing, where it can go
+ * (can_turn_about) -- and there, read the other way round, forward for release_seconds sends it on
+ * again. Anything else pauses.
  */
 StickDecision decide_stick(const StickSpec &settings, const StickGate &gate,
                            const StickStage &stage);
@@ -174,6 +197,13 @@ StickDecision decide_stick(const StickSpec &settings, const StickGate &gate,
  * back.
  */
 bool hand_back_waits(const StickGate &gate);
+/**
+ * The same after a way back out of a crossing (StickStage::going_back), which ends with the stick
+ * held back: it is not handed on either, until the stick is at centre or forward of it (forward: how
+ * far the stick itself is pushed forward, centre_band: hand_back_needs_centre). The robot is to be
+ * braked to rest meanwhile (Executor::set_operator, paused).
+ */
+bool hand_back_waits(const StickGate &gate, bool going_back, double forward, double centre_band);
 /** The status line meanwhile. */
 const char *hand_back_wait_why();
 
