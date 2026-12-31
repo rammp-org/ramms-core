@@ -73,18 +73,22 @@ constexpr double tick_seconds(double dt) {
 /**
  * How long (s) a condition has held: tick adds dt while it holds and
  * starts again from 0 when it does not; true once it has held for need.
- *
- * Of the first tick it holds on no more than kUnknownTickSeconds counts, however long that is: it
- * was not so at the one before, and one reading that is off is not one that stays so. (Slow ticks,
- * 16 to 20 a second, took a single trace for a fault.)
  */
 struct Persist {
   double seconds = 0.0;
 
   bool tick(bool holds, double dt, double need) {
-    const double t = tick_seconds(dt);
-    seconds = !holds ? 0.0 : seconds > 0.0 ? seconds + t : min(t, kUnknownTickSeconds);
+    seconds = holds ? seconds + tick_seconds(dt) : 0.0;
     return holds && seconds >= need;
+  }
+  /**
+   * The same for what is a fault: of the first tick it holds on no more than kUnknownTickSeconds
+   * counts, however long that is. It was not so at the one before, and one reading that is off is
+   * not one that stays so. (Slow ticks, 16 to 20 a second, took a single trace for a fault.) Not for
+   * what the robot goes on by, a touch say: that would come a slow tick late.
+   */
+  bool tick_fault(bool holds, double dt, double need) {
+    return tick(holds, seconds > 0.0 ? dt : min(tick_seconds(dt), kUnknownTickSeconds), need);
   }
   void reset() { seconds = 0.0; }
 };
@@ -105,7 +109,7 @@ struct TerrainWatch {
    */
   Verdict tick(const TerrainCheck &check, double allowed_cm, double dt) {
     const bool is_off = check.any && is_over(abs(check.worst_cm), allowed_cm + kTerrainToleranceCm);
-    return off.tick(is_off, dt, kTerrainMismatchSeconds) ? Verdict::FAULT : Verdict::OK;
+    return off.tick_fault(is_off, dt, kTerrainMismatchSeconds) ? Verdict::FAULT : Verdict::OK;
   }
   void reset() { off.reset(); }
 };
@@ -146,7 +150,7 @@ struct AttitudeWatch {
    * slows: a knock is not to slow the robot. FAULT, SLOW or OK.
    */
   Verdict tick(double error_deg, double filtered_error_deg, double fault_deg, double dt) {
-    if (off.tick(is_over(abs(error_deg), fault_deg), dt, kAttitudeFaultSeconds)) {
+    if (off.tick_fault(is_over(abs(error_deg), fault_deg), dt, kAttitudeFaultSeconds)) {
       return Verdict::FAULT;
     }
     const double filtered = abs(filtered_error_deg);
@@ -176,7 +180,7 @@ struct MarginWatch {
 
   /** min_live_cm: the least margin (cm) the robot goes on with. FAULT, HOLD or OK. */
   Verdict tick(double margin_cm, double min_live_cm, double dt) {
-    if (low.tick(is_under(margin_cm, kMarginFaultCm), dt, kMarginFaultSeconds)) {
+    if (low.tick_fault(is_under(margin_cm, kMarginFaultCm), dt, kMarginFaultSeconds)) {
       return Verdict::FAULT;
     }
     if (!hold && is_under(margin_cm, min_live_cm)) {

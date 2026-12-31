@@ -4146,7 +4146,7 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
       const bool x_behind = l.lag_x_known && abs(l.xz.x() - l.lag_x) >= kXBehindCm;
       const bool held_up = begun && leg_stopped && l.xz.y() - l.lag_z >= kStallCm &&
                            w.cmd_z < l.xz.y() && above && !x_behind;
-      if (w.land_high.tick(held_up, dt, kTouchdownFaultSeconds) || (pressing && above)) {
+      if (w.land_high.tick_fault(held_up, dt, kTouchdownFaultSeconds) || (pressing && above)) {
         w.land_fault = true;
         fault(text(
             "'%s' (planting) set down %.1f cm above where it was to land %.1f cm past the edge (on "
@@ -4171,8 +4171,8 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
       // landing_tolerance_cm lower than it is set down to (or nothing at all) -- before it touches,
       // for kTouchdownFaultSeconds. Lifted clear again, and a fault.
       {
-        if (w.no_ground.tick(seen && lower > t.landing_tolerance_cm + kTerrainToleranceCm, dt,
-                             kTouchdownFaultSeconds)) {
+        if (w.no_ground.tick_fault(seen && lower > t.landing_tolerance_cm + kTerrainToleranceCm, dt,
+                                   kTouchdownFaultSeconds)) {
           w.relift = true;
           fault(text("'%s' (planting) found no ground where it was to land %.1f cm past the edge: "
                      "the surface under it %s%.1f cm lower than planned, more than "
