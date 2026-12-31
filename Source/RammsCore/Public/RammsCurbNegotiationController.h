@@ -22,6 +22,7 @@ class UCanvas;
  *  public call reaches without a whole crossing run in a simulator. Defined only in the plugin's own tests. */
 struct FRammsCurbControllerTestAccess;
 class APlayerController;
+struct FCollisionQueryParams;
 // The curb planner and executor are a library's, rammp-mobility (Private/Curb/RammsCurbLibrary.h).
 namespace rammp::curb
 {
@@ -42,6 +43,10 @@ namespace rammp::curb
 	class Executor;
 	class PlanTask;
 } // namespace rammp::curb
+namespace rammp::monitor
+{
+	struct ReadingWatch;
+} // namespace rammp::monitor
 namespace rammp::stability
 {
 	struct MeasuredSeat;
@@ -1779,6 +1784,12 @@ private:
 	 *  the level-in is done (Private/Curb). */
 	TPimplPtr<rammp::curb::LevelState> Level;
 
+	/** The robot not measured on a tick or two (MeasureThisTick), and the time since it was (s). */
+	TPimplPtr<rammp::monitor::ReadingWatch> MeasureWatch;
+	float									UnmeasuredSeconds = 0.0f;
+	/** What the batch of traces under way passes through (RammsCurb::FSurfaceTraceBatch); null outside one. */
+	mutable const FCollisionQueryParams* SurfaceTraceParams = nullptr;
+
 	/** The robot model: each 4-bar's table, the centre of mass and the legs'
 	 *  moving masses, the belly (Private/Curb); built with the legs. */
 	TPimplPtr<rammp::curb::RobotModel> Model;
@@ -2058,6 +2069,8 @@ private:
 	 *  the largest of them (cm): enough of them, and the terrain is not as
 	 *  detected. */
 	int32  LookMismatches = 0;
+	/** Those in a row that found nothing to use. */
+	int32  LookFailures = 0;
 	double LookMismatchCm = 0.0;
 	/** What a runtime trigger's re-plan under way changed as it was launched:
 	 *  the re-fit (cm; X near, Y far) moved into ActiveTerrain -- once the
@@ -2089,8 +2102,17 @@ private:
 	/** The planner's input from the robot as measured now and ActiveTerrain
 	 *  (PreparePerWheel's last part, without its checks and resets). */
 	void FillPlannerInput(rammp::curb::PlannerInput& Out);
+	/** Where the plan's first lift is, less 5 cm: PerWheelCommitS. */
+	void SetPerWheelCommit();
 	/** One tick of the per-wheel crossing. */
 	void StepPerWheel(float DeltaTime);
+	/** Measure, with a reading or two lost ridden out (MeasureWatch): then true, DeltaTime -1 -- nothing to go by this
+	 *  tick, the commands stand -- and the next one measured is given the time since the last. False: lost for too
+	 *  long, and why. */
+	bool MeasureThisTick(float& DeltaTime, FString& OutUnmeasured);
+	/** Whether the rider's stick, required (Stick.bRequired), keeps the per-axle gait, which does not read it, from
+	 *  being begun: with no one holding it, it would cross. */
+	bool StickBarsPerAxle(FString& OutReason) const;
 	/** The executor's measurement from the controller's. */
 	void GatherExecMeasure(float DeltaTime, rammp::curb::ExecMeasure& Out) const;
 	/** While the plan of a crossing begun on the move is being made: each

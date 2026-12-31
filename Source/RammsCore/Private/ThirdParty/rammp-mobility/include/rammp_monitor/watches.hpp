@@ -73,12 +73,17 @@ constexpr double tick_seconds(double dt) {
 /**
  * How long (s) a condition has held: tick adds dt while it holds and
  * starts again from 0 when it does not; true once it has held for need.
+ *
+ * Of the first tick it holds on no more than kUnknownTickSeconds counts, however long that is: it
+ * was not so at the one before, and one reading that is off is not one that stays so. (Slow ticks,
+ * 16 to 20 a second, took a single trace for a fault.)
  */
 struct Persist {
   double seconds = 0.0;
 
   bool tick(bool holds, double dt, double need) {
-    seconds = holds ? seconds + tick_seconds(dt) : 0.0;
+    const double t = tick_seconds(dt);
+    seconds = !holds ? 0.0 : seconds > 0.0 ? seconds + t : min(t, kUnknownTickSeconds);
     return holds && seconds >= need;
   }
   void reset() { seconds = 0.0; }

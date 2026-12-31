@@ -6,22 +6,22 @@
 
 namespace RammsRammpGen1Curb
 {
-	bool FSupportTable::IsValid() const
+	bool FSupportTableView::IsValid() const
 	{
 		return AngleRad.Num() >= 2 && AngleRad.Num() == HeightCm.Num();
 	}
 
-	float FSupportTable::MinHeight() const
+	float FSupportTableView::MinHeight() const
 	{
 		return IsValid() ? FMath::Min(HeightCm[0], HeightCm.Last()) : 0.0f;
 	}
 
-	float FSupportTable::MaxHeight() const
+	float FSupportTableView::MaxHeight() const
 	{
 		return IsValid() ? FMath::Max(HeightCm[0], HeightCm.Last()) : 0.0f;
 	}
 
-	bool FSupportTable::AngleFor(float Height, float& OutAngleRad) const
+	bool FSupportTableView::AngleFor(float Height, float& OutAngleRad) const
 	{
 		if (!IsValid())
 		{
@@ -40,7 +40,7 @@ namespace RammsRammpGen1Curb
 		return false;
 	}
 
-	float FSupportTable::HeightAt(float Angle) const
+	float FSupportTableView::HeightAt(float Angle) const
 	{
 		if (!IsValid())
 		{
@@ -50,32 +50,36 @@ namespace RammsRammpGen1Curb
 		{
 			return HeightCm[0];
 		}
-		for (int32 i = 1; i < AngleRad.Num(); ++i)
+		if (!(Angle <= AngleRad.Last()))
 		{
-			if (Angle <= AngleRad[i])
-			{
-				const float Span = AngleRad[i] - AngleRad[i - 1];
-				return FMath::Lerp(HeightCm[i - 1], HeightCm[i], Span > 0.0f ? (Angle - AngleRad[i - 1]) / Span : 0.0f);
-			}
+			return HeightCm.Last();
 		}
-		return HeightCm.Last();
+		// The first entry at or past it, the angles rising through the table.
+		int32 Below = 0, i = AngleRad.Num() - 1;
+		while (i - Below > 1)
+		{
+			const int32 Mid = (Below + i) / 2;
+			(Angle <= AngleRad[Mid] ? i : Below) = Mid;
+		}
+		const float Span = AngleRad[i] - AngleRad[i - 1];
+		return FMath::Lerp(HeightCm[i - 1], HeightCm[i], Span > 0.0f ? (Angle - AngleRad[i - 1]) / Span : 0.0f);
 	}
 
-	bool CrossingHeight(TConstArrayView<const FSupportTable*> Supports, float StepCm, float ClearanceCm, float BellyCm,
+	bool CrossingHeight(TConstArrayView<FSupportTableView> Supports, float StepCm, float ClearanceCm, float BellyCm,
 		float FrameMarginCm, float& OutHeightCm, FString& OutReason)
 	{
 		const float Step = FMath::Abs(StepCm);
 		float		Lo = Step + FrameMarginCm - BellyCm;
 		float		Hi = TNumericLimits<float>::Max();
-		for (const FSupportTable* S : Supports)
+		for (const FSupportTableView& S : Supports)
 		{
-			if (!S || !S->IsValid())
+			if (!S.IsValid())
 			{
 				OutReason = TEXT("a support has no height table");
 				return false;
 			}
-			Hi = FMath::Min(Hi, -S->MinHeight());					  // reaches the lower level
-			Lo = FMath::Max(Lo, Step + ClearanceCm - S->MaxHeight()); // lifted, clears the upper one
+			Hi = FMath::Min(Hi, -S.MinHeight());					 // reaches the lower level
+			Lo = FMath::Max(Lo, Step + ClearanceCm - S.MaxHeight()); // lifted, clears the upper one
 		}
 		if (Lo > Hi)
 		{

@@ -41,14 +41,15 @@ ExecMeasure turned_about(const ExecMeasure &measure);
 ExecCommand turned_about(const ExecCommand &command);
 
 /**
- * plan, made from in and followed to some place in it, the other way: a plan for turned_about(in),
+ * plan, made from in and followed to come_cm of its travel (S), the other way: a plan for turned_about(in),
  * its S = 0 where plan ends and its end where plan's robot was first level, short of the first
  * wheel's window. Each wheel leaves the ground where plan has it loaded and is down again where
  * plan lifts it (or as soon as it has the time to be, past its window); the poses are plan's.
  * False, and why, where it does not pass what any plan is put to (check_plan, but for how a
- * crossing begins).
+ * crossing begins). Of what plan has further on than come_cm nothing is asked: the robot has not
+ * been there, and does not come by there.
  */
-bool back_out_plan(const PlannerInput &in, const CurbSchedule &plan, CurbSchedule &out,
-                   std::string &out_why);
+bool back_out_plan(const PlannerInput &in, const CurbSchedule &plan, double come_cm,
+                   CurbSchedule &out, std::string &out_why);
 
 } // namespace rammp::curb

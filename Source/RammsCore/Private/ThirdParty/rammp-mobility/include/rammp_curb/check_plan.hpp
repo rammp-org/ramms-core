@@ -71,10 +71,11 @@ enum class PlanFrom {
 /**
  * Holds plan to all of the above for the crossing in asks for. A refusal is no plan to drive, and
  * is not ok. Whatever is in a plan that is damaged, it says so: it does not fail on it, nor take
- * long.
+ * long. Taken up midway, from_s is the travel (S, cm) it is taken up at: how the robot would have
+ * stood short of there, and what it would have lifted, is not looked at.
  */
 PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan,
-                     PlanFrom from = PlanFrom::START);
+                     PlanFrom from = PlanFrom::START, double from_s = 0.0);
 
 /**
  * Drives plan once in the model, with the executor that would drive the robot by it, round a robot

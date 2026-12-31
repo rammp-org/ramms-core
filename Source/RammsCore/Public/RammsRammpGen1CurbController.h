@@ -16,6 +16,7 @@ class URammsRobotBaseComponent;
 class USceneComponent;
 class UCanvas;
 class APlayerController;
+struct FCollisionQueryParams;
 /** The automation tests' way to the controller's private steps (a crossing committed, begun and ended), which no
  *  public call reaches without a whole crossing run in a simulator. Defined only in the plugin's own tests. */
 struct FRammsRammpGen1CurbTestAccess;
@@ -214,9 +215,11 @@ struct RAMMSCORE_API FRammsRammpGen1CurbConfig
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb|Crossing", meta = (ClampMin = "10.0"))
 	float ScanAheadCm = 150.0f;
 	/** The most the curb's edge may be off square to the heading (deg). Each pair of wheels goes over it together, so
-	 *  the further off square, the further the leading wheel of a pair has gone before the other reaches it. */
+	 *  the further off square, the further the leading wheel of a pair has gone before the other reaches it: from 8 deg on
+	 *  the front omni wheels are not yet far enough over a low curb to be set down when the drive wheels must stop for
+	 *  it. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb|Crossing", meta = (ClampMin = "0.0", ClampMax = "45.0"))
-	float MaxApproachDeg = 10.0f;
+	float MaxApproachDeg = 7.0f;
 	/** The sprung rear's lift is trimmed against the chassis's pitch while its wheels are down (rad/s per
 	 *  rad of pitch), no faster than RearLiftSpeedDegS. It has to level the chassis while the translators
 	 *  re-centre after a climb, or the rear sags as the drive wheels move forward and the frame meets the curb. */
@@ -592,6 +595,8 @@ private:
 
 	// The rider's stick (Stick) and curb assist (Assist).
 	bool  StepStick(float Dt, bool& bOutPaused); // false: the rider cancelled the crossing
+	/** Slowing to rest (bSteppedSlowing): a tick of it, the wheels held once it is there. */
+	void  StepSlowing(float Dt);
 	void  PauseCrossing();
 	void  ResumeCrossing();
 	void  CancelByRider(const FString& Why);
@@ -620,6 +625,8 @@ private:
 	USceneComponent*				   Body(FName Name) const;
 	FVector							   BodyPos(FName Name) const;
 	bool							   SurfaceZ(const FVector& At, float& OutZ) const;
+	/** What the batch of traces under way passes through (RammsCurb::FSurfaceTraceBatch); null outside one. */
+	mutable const FCollisionQueryParams* SurfaceTraceParams = nullptr;
 	float							   Along(const FVector& P) const;  // past the edge, square to it (cm, negative before it)
 	float							   LaggingAlong(ESupport S) const; // the pair's hub further back
 	float							   LeadingAlong(ESupport S) const; // the pair's hub further on
@@ -834,7 +841,8 @@ private:
 	// the chassis' lag (Config.DriveLagSeconds); ChassisRunCmS is the chassis' own speed, tick to tick (cm/s).
 	bool  bBlendSeeded = false;
 	bool  bBlendOnTheMove = false; // begun on the move: its stops are rolled through where their waits will be over in time
-	// A stepped crossing begun on the move: slowing to rest at what the robot stops at (the speed now, cm/s), not yet still.
+	// A stepped crossing begun on the move, or one let go of on the move: slowing to rest at what the robot stops at (the
+	// speed now, cm/s), not yet still.
 	bool  bSteppedSlowing = false;
 	float SteppedSlowCmS = 0.0f;
 	float BlendBrakeCmS2 = 0.0f;

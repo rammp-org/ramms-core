@@ -68,6 +68,13 @@ bool solve_rocker(const FourBarSpec &spec, double crank, double &out_rocker) {
   }
   return false;
 }
+
+/** solve_crank_for_height: a height this near one end of the leg's (cm) is that end's. */
+constexpr double kHeightRoundingCm = 1e-4;
+/** ...and this near the one asked for (cm), it is found. */
+constexpr double kHeightFoundCm = 1e-7;
+/** ...by this many secants at most, and halving from there. */
+constexpr int kSecants = 24;
 } // namespace
 
 Vec2d compute_wheel_center(const FourBarSpec &spec, float crank_angle, bool &valid) {
@@ -97,7 +104,10 @@ float solve_crank_for_height(const FourBarSpec &spec, float z, bool &reachable,
 
   // Height is monotonic in the crank across the authored range, so this is a
   // bracketed root find. Which end is higher depends on how the leg is hung.
-  if (z < min(z_lo, z_hi) || z > max(z_lo, z_hi)) {
+  // (Heights are floats to those who ask: an end's own, rounded, is that end.)
+  const double lowest = min(z_lo, z_hi), highest = max(z_lo, z_hi);
+  const double wanted = clamp(static_cast<double>(z), lowest, highest);
+  if (abs(wanted - z) > kHeightRoundingCm) {
     const bool near_lo = abs(z - z_lo) < abs(z - z_hi);
     const double end = near_lo ? lo : hi;
     bool valid = false;
@@ -105,21 +115,34 @@ float solve_crank_for_height(const FourBarSpec &spec, float z, bool &reachable,
         static_cast<float>(compute_wheel_center(spec, static_cast<float>(end), valid).x());
     return static_cast<float>(end);
   }
-  for (int i = 0; i < 48; ++i) {
-    const double mid = 0.5 * (lo + hi);
+  // Where the line between the two ends has the height (the end that stays twice over weighed half,
+  // so that neither does: the "Illinois" regula falsi): a height is smooth in the crank, and some
+  // six steps find what halving took 30 for. Halving after kSecants, should one not be.
+  double f_lo = z_lo - wanted, f_hi = z_hi - wanted;
+  int stayed = 0;
+  for (int i = 0;
+       i < 48 && hi - lo > 1e-9 && abs(f_lo) > kHeightFoundCm && abs(f_hi) > kHeightFoundCm; ++i) {
+    const double mid = i < kSecants ? (lo * f_hi - hi * f_lo) / (f_hi - f_lo) : 0.5 * (lo + hi);
     bool valid = false;
-    const double z_mid = compute_wheel_center(spec, static_cast<float>(mid), valid).y();
+    const double f = compute_wheel_center(spec, static_cast<float>(mid), valid).y() - wanted;
     if (!valid) {
       return static_cast<float>(mid);
     }
-    if ((z_mid - z) * (z_lo - z) > 0.0) {
+    if (f * f_lo > 0.0) {
       lo = mid;
-      z_lo = z_mid;
+      f_lo = f;
+      f_hi *= stayed == 1 ? 0.5 : 1.0;
+      stayed = 1;
     } else {
       hi = mid;
+      f_hi = f;
+      f_lo *= stayed == -1 ? 0.5 : 1.0;
+      stayed = -1;
     }
   }
-  const double crank = 0.5 * (lo + hi);
+  const double crank = abs(f_lo) <= kHeightFoundCm   ? lo
+                       : abs(f_hi) <= kHeightFoundCm ? hi
+                                                     : (lo * f_hi - hi * f_lo) / (f_hi - f_lo);
   bool valid = false;
   out_wheel_x =
       static_cast<float>(compute_wheel_center(spec, static_cast<float>(crank), valid).x());

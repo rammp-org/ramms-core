@@ -129,12 +129,12 @@ Vec2 slope_deg(const Vec2 &slope) {
 /** The mean rise of the plane over the support legs (over every leg
  *  when none stands; 0 with no legs): what is taken off every leg so
  *  the stance keeps its ride height. */
-Real mean_rise(std::span<const LegReach> legs, const Vec2 &plane_deg) {
+Real mean_rise(std::span<const LegReach> legs, const PlaneRise &rise_of) {
   Real support_sum = 0.0;
   Real all_sum = 0.0;
   int support_count = 0;
   for (const LegReach &leg : legs) {
-    const Real rise = plane_rise(leg.xy, leg.roll, plane_deg);
+    const Real rise = rise_of(leg.xy, leg.roll);
     all_sum += rise;
     if (leg.support) {
       support_sum += rise;
@@ -158,12 +158,28 @@ Real support_high(const LegReach &leg, Real margin_cm) {
   return max(0.0, leg.max_z - margin_cm - leg.base_z);
 }
 
+/** The clearance a lifted leg is to keep: the tuning's, or its stance's own
+ *  where that is less. */
+Real lifted_clearance(const LegReach &leg, Real min_lifted_clearance_cm) {
+  return min(min_lifted_clearance_cm, leg.baseline_clearance_cm);
+}
+
 /** The most a lifted leg may be asked to rise: its travel, and what of
- *  its stance's clearance it may lose (the constraint set's U_i). */
+ *  its stance's clearance it may lose (the constraint set's U_i) -- less
+ *  what of its travel it needs, the ground under it higher than that. */
 Real lifted_high(const LegReach &leg, Real min_lifted_clearance_cm) {
-  return max(0.0, leg.max_z - leg.base_z) +
-         max(0.0,
-             leg.baseline_clearance_cm - max(0.0, leg.ground_rise_cm) - min_lifted_clearance_cm);
+  return max(0.0, max(0.0, leg.max_z - leg.base_z) + leg.baseline_clearance_cm -
+                      max(0.0, leg.ground_rise_cm) -
+                      lifted_clearance(leg, min_lifted_clearance_cm));
+}
+
+/** How far a lifted leg is drawn up over its plane, for the ground under it
+ *  to be left the clearance it is to keep (cm, 0 or more). */
+Real lifted_up(const LegReach &leg, Real min_lifted_clearance_cm) {
+  return leg.support ? 0.0
+                     : max(0.0, max(0.0, leg.ground_rise_cm) +
+                                    lifted_clearance(leg, min_lifted_clearance_cm) -
+                                    leg.baseline_clearance_cm);
 }
 
 /** One search's fixed part: the legs, the points, the whole plane
@@ -215,8 +231,9 @@ Problem make_problem(std::span<const LegReach> legs, std::span<const ClearancePo
   Real ground_height_cm = 0.0;
   if (count(points) > 0 && fit_plane(bottom_xy, bottoms, stands, std::span<const bool>(),
                                      ground_deg, ground_height_cm)) {
+    const PlaneRise rise_of(ground_deg);
     for (const ClearancePoint &point : points) {
-      const Real ground_z = ground_height_cm + plane_rise(point.xy, true, ground_deg);
+      const Real ground_z = ground_height_cm + rise_of(point.xy, true);
       problem.point_cap.push_back(max(0.0, point.underside_z - ground_z - point.min_cm));
     }
   }
@@ -224,13 +241,13 @@ Problem make_problem(std::span<const LegReach> legs, std::span<const ClearancePo
 }
 
 RideSpan span_at(const Problem &problem, Real share) {
-  const Vec2 plane_deg = problem.full_deg * share;
-  const Real mean = mean_rise(problem.legs, plane_deg);
+  const PlaneRise rise_of(problem.full_deg * share);
+  const Real mean = mean_rise(problem.legs, rise_of);
 
   RideSpan span;
   for (int leg_index = 0; leg_index < count(problem.legs); ++leg_index) {
     const LegReach &leg = problem.legs[leg_index];
-    const Real rise = plane_rise(leg.xy, leg.roll, plane_deg) - mean;
+    const Real rise = rise_of(leg.xy, leg.roll) - mean;
 
     Real high = 0.0;
     if (leg.support) {
@@ -255,8 +272,8 @@ RideSpan span_at(const Problem &problem, Real share) {
     }
   }
   for (int point_index = 0; point_index < count(problem.point_cap); ++point_index) {
-    const Real need_lo = plane_rise(problem.points[point_index].xy, true, plane_deg) - mean -
-                         problem.point_cap[point_index];
+    const Real need_lo =
+        rise_of(problem.points[point_index].xy, true) - mean - problem.point_cap[point_index];
     if (need_lo > span.lo) {
       span.lo = need_lo;
       span.lo_leg = kNone;
@@ -610,10 +627,11 @@ Real standing_span_cm(std::span<const LegReach> legs) {
 }
 
 void rigid_offsets(std::span<const LegReach> legs, const Vec2 &deg, LegValues &out) {
-  const Real mean = AllocateImpl::mean_rise(legs, deg);
+  const PlaneRise rise_of(deg);
+  const Real mean = AllocateImpl::mean_rise(legs, rise_of);
   out.clear();
   for (const LegReach &leg : legs) {
-    out.push_back(plane_rise(leg.xy, leg.roll, deg) - mean);
+    out.push_back(rise_of(leg.xy, leg.roll) - mean);
   }
 }
 
@@ -675,9 +693,11 @@ Allocation allocate(std::span<const LegReach> legs, std::span<const ClearancePoi
     out.height_cm = clamp(0.0, fit_lo, fit_hi);
   }
 
-  const Real mean = AllocateImpl::mean_rise(legs, out.applied_deg);
+  const PlaneRise rise_of(out.applied_deg);
+  const Real mean = AllocateImpl::mean_rise(legs, rise_of);
   for (const LegReach &leg : legs) {
-    const Real want_cm = plane_rise(leg.xy, leg.roll, out.applied_deg) - mean - out.height_cm;
+    const Real want_cm = rise_of(leg.xy, leg.roll) - mean - out.height_cm +
+                         AllocateImpl::lifted_up(leg, problem.min_lifted_clearance_cm);
     // The last resort, and a lifted leg's quiet stop: never past the
     // travel, never pulled back from where the baseline already is.
     out.dz.push_back(
@@ -728,7 +748,7 @@ Allocation allocate(std::span<const LegReach> legs, std::span<const ClearancePoi
     // What the plane asks of a leg carried off the ground, whatever its
     // travel then lets it do: the part it cannot follow comes off its
     // clearance.
-    const Real want_cm = plane_rise(leg.xy, leg.roll, out.applied_deg) - mean - out.height_cm;
+    const Real want_cm = rise_of(leg.xy, leg.roll) - mean - out.height_cm;
     if (leg.support || want_cm <= kTravelMarginMinMoveCm) {
       continue;
     }
@@ -736,8 +756,7 @@ Allocation allocate(std::span<const LegReach> legs, std::span<const ClearancePoi
     take(want_cm, most_cm, most_cm - want_cm, ReachLimit::LIFTED_CLEARANCE);
   }
   for (int point_index = 0; point_index < count(problem.point_cap); ++point_index) {
-    const Real rise_cm =
-        plane_rise(points[point_index].xy, true, out.applied_deg) - mean - out.height_cm;
+    const Real rise_cm = rise_of(points[point_index].xy, true) - mean - out.height_cm;
     if (rise_cm <= kTravelMarginMinMoveCm) {
       continue;
     }
@@ -861,9 +880,10 @@ bool plan_adoption(std::span<const LegReach> legs, std::span<const Real> stance_
   Legs trial;
   LegValues dz;
   trial.append(legs.first(num));
-  const Real stance_mean = AllocateImpl::mean_rise(stance, plane_deg);
+  const PlaneRise rise_of(plane_deg);
+  const Real stance_mean = AllocateImpl::mean_rise(stance, rise_of);
   for (int index = 0; index < num; ++index) {
-    dz.push_back(plane_rise(legs[index].xy, legs[index].roll, plane_deg) - stance_mean);
+    dz.push_back(rise_of(legs[index].xy, legs[index].roll) - stance_mean);
   }
   const auto place = [&]() {
     for (int index = 0; index < num; ++index) {

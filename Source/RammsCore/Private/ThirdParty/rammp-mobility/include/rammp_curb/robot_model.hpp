@@ -97,12 +97,60 @@ public:
   }
 
 private:
+  friend class FourBarLookup;
   double interpolate(const std::vector<double> &values, double height) const;
 
   /** By height, rising. */
   std::vector<double> z_cm_;
   std::vector<double> x_cm_;
   std::vector<double> crank_;
+};
+
+/**
+ * A FourBarTable's x_at, or its crank_at, the same to the last bit, for one who asks it a million
+ * times a plan: the span a height lies in is reckoned from the height, not searched for.
+ */
+class FourBarLookup {
+public:
+  FourBarLookup() = default;
+  static FourBarLookup x_of(const FourBarTable &table) { return {table, table.x_cm_}; }
+  static FourBarLookup crank_of(const FourBarTable &table) { return {table, table.crank_}; }
+
+  /** The height is one it knows: between the table's ends, neither among them. (None is, of a table
+   *  whose heights fall anywhere, if only by rounding.) */
+  bool covers(double height) const { return height > z_least_ && height < z_most_; }
+
+  /** The wheel's fore/aft position (cm), or the crank's angle (rad), at a height it covers. */
+  double at(double height) const {
+    int i = first_[static_cast<int>((height - z_least_) * per_cm_)];
+    while (spans_[i + 1].z <= height) {
+      ++i;
+    }
+    while (spans_[i].z > height) {
+      --i;
+    }
+    const Span &span = spans_[i];
+    const double t = span.rise > 1e-12 ? (height - span.z) / span.rise : 0.0;
+    return span.value + t * span.run;
+  }
+
+private:
+  FourBarLookup(const FourBarTable &table, const std::vector<double> &values);
+
+  /** From one of the table's heights to the next. */
+  struct Span {
+    double z = 0.0;
+    double value = 0.0;
+    double rise = 0.0;
+    double run = 0.0;
+  };
+  /** (With the table's last height as one more, of no length.) */
+  std::vector<Span> spans_;
+  /** The span each of as many equal parts of the height begins in, per_cm_ parts to a cm. */
+  std::vector<std::uint16_t> first_;
+  double z_least_ = 1.0;
+  double z_most_ = 0.0;
+  double per_cm_ = 0.0;
 };
 
 /**

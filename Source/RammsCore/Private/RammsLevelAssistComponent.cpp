@@ -46,10 +46,15 @@ namespace
 
 namespace RammsLevel
 {
-	/** The robot moved further than this (cm) between two ticks: it was put
-	 *  somewhere else by hand (a reset, a teleport), and what was being
-	 *  corrected is gone. */
+	/** The robot moved further than this (cm) between two ticks, over twice as
+	 *  far as it would have gone at its speed (a frame that hangs is not a
+	 *  jump): it was put somewhere else by hand (a reset, a teleport), and what
+	 *  was being corrected is gone. */
 	constexpr double PoseJumpCm = 50.0;
+	/** Switched off, and with nothing of its own on the robot, it reads the
+	 *  base this often (s): for what its readout says, and what it goes on
+	 *  from when it is switched on. */
+	constexpr double IdleStepSeconds = 0.1;
 	/** The rider's stick counts as off centre past this share of its travel. */
 	constexpr float StickMovedFraction = 0.05f;
 	/** A hand-back's plane is taken out of the legs' commands in this many
@@ -89,6 +94,8 @@ namespace RammsLevel
 
 		/** level.assist, and the rider's preferred tilt (deg). */
 		bool	  bSwitch = false;
+		/** The time since the last step it was not worth taking (switched off; s). */
+		double	  IdleSeconds = 0.0;
 		FVector2D PreferenceDeg = FVector2D::ZeroVector;
 		/** This component holds the base's command offset layer. */
 		bool bClaimed = false;
@@ -443,6 +450,14 @@ void URammsLevelAssistComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	{
 		R.LastSimTime = -1.0;
 	}
+	Dt += R.IdleSeconds;
+	R.IdleSeconds = 0.0;
+	if (R.TickSeconds > 0.0 && !R.bSwitch && !R.bClaimed && !R.bColdReset && !R.Taker.IsValid() && Dt < RammsLevel::IdleStepSeconds)
+	{
+		// Off: most of what a step costs is measuring legs it does nothing with.
+		R.IdleSeconds = Dt;
+		return;
+	}
 	StepLaw(FMath::Clamp(Dt, 0.0, rammp::level::kMaxStepSeconds), false, false);
 	// A taker that was yielded to has had this tick to become the active mode.
 	if (R.Taker.IsValid())
@@ -489,10 +504,11 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 				R.bMotionStamped = bStamped;
 			}
 			const bool	 bHadReading = R.Motion.has_reading();
+			const double SpeedBefore = R.Motion.get_speed_cm_s();
 			const double Since = R.Motion.tick(ToLaw(Attitude.Position), ToLaw(Attitude.Heading), bStamped ? Attitude.TimeSeconds : R.TickSeconds);
 			// Readings whose time ran backwards are of a simulation that was
 			// reset; a robot far from where it was, of one put elsewhere.
-			R.bColdReset |= R.Motion.ran_backwards() || R.Motion.moved_cm() > PoseJumpCm;
+			R.bColdReset |= R.Motion.ran_backwards() || R.Motion.moved_cm() > PoseJumpCm + 2.0 * SpeedBefore * FMath::Max(0.0, Since);
 			// (After a step that had no reading the law has already been
 			// stepped through the clock's time meanwhile: this one is too.)
 			if (bStamped && bHadReading && R.bReadLastStep && ClockDt > 0.0)

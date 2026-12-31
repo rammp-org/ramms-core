@@ -74,6 +74,13 @@ constexpr float kFarPastEdgeCm = 4.0f;
 constexpr float kMaxFaceWidthCm = 3.0f;
 constexpr float kFaceOnPlaneCm = 0.5f;
 /**
+ * Of the lanes between the outermost tyre tracks one may miss the edge the others make -- a chip, a
+ * drain -- unless what is there stands higher than this (cm): the robot would drive into it.
+ */
+constexpr float kPassedOverCm = 4.0f;
+/** The far side's slope along a lane is taken from no fewer samples than this. */
+constexpr double kFarSlopeSamples = 5.0;
+/**
  * The edge line needs this many lanes' edges, the lanes along both outermost tyre tracks among
  * them; it may drop one lane that does not fit.
  */
@@ -273,6 +280,38 @@ double wheel_centre_height(double radius_cm, double contact_width_cm, const Vec2
  */
 double clearance_height(const Terrain &terrain, const Vec2d &centre, const Vec2d &roll_direction,
                         double radius_cm, double tyre_width_cm, double dilation_cm);
+
+/** clearance_height of one wheel over one terrain, for one who asks it at many places: what does not
+ *  turn on the place is worked out once. */
+class WheelClearance {
+public:
+  WheelClearance() = default;
+  WheelClearance(const Terrain &terrain, const Vec2d &roll_direction, double radius_cm,
+                 double tyre_width_cm, double dilation_cm);
+  /** The same to the last bit, with its centre at centre (world xy); terrain is that it was made
+   *  for. */
+  double at(const Terrain &terrain, const Vec2d &centre) const;
+
+private:
+  double over_line(const Terrain &terrain, const Vec2d &line) const;
+
+  Vec2d fw_ = Vec2d(1.0, 0.0);
+  /** Its lines of points, from the middle one: how many, and where. */
+  int across_ = 1;
+  Vec2d lines_[3];
+  double r_ = 0.0;
+  /** The rim's height over the wheel's bottom in its middle. */
+  double middle_ = 0.0;
+  /** The edge's normal along the rolling direction. */
+  double nf_ = 0.0;
+  bool climb_ = true;
+  double boundary_ = 0.0;
+  /** Both surfaces slope less along it than the rim falls away (over_line). */
+  bool shallow_ = false;
+  /** Further than this (cm) from the dilated corner, all of its footprint is on one side of it. */
+  double line_reach_ = 0.0;
+  double reach_ = 0.0;
+};
 
 // --- the legacy profile, and the approach's second looks -------------------------
 

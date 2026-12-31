@@ -47,6 +47,11 @@ bool FRammsRammpGen1CurbTableTest::RunTest(const FString& Parameters)
 	TestNearlyEqual(TEXT("and back"), T.HeightAt(A), -10.0f, 1e-3f);
 	TestFalse(TEXT("16 cm is out of reach"), T.AngleFor(16.0f, A));
 	TestNearlyEqual(TEXT("past the end clamps"), T.HeightAt(2.0f), -15.0f, 1e-4f);
+	TestNearlyEqual(TEXT("before the start too"), T.HeightAt(-2.0f), 15.0f, 1e-4f);
+	for (int32 i = -44; i <= 44; ++i)
+	{
+		TestNearlyEqual(TEXT("each entry's own height, and halfway to the next"), T.HeightAt(FMath::DegreesToRadians(i + 0.5f)), -(i + 0.5f) / 3.0f, 1e-3f);
+	}
 	RammsRammpGen1Curb::FSupportTable Bad;
 	Bad.AngleRad = { 0.0f };
 	Bad.HeightCm = { 0.0f };
@@ -59,7 +64,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsRammpGen1CurbHeightTest, "Ramms.Curb.Ramm
 bool FRammsRammpGen1CurbHeightTest::RunTest(const FString& Parameters)
 {
 	const RammsRammpGen1Curb::FSupportTable	 Long = RammpGen1CurbLinearTable(15.0f, 15.0f), Short = RammpGen1CurbLinearTable(5.0f, 14.0f);
-	const RammsRammpGen1Curb::FSupportTable* Both[] = { &Long, &Short };
+	const RammsRammpGen1Curb::FSupportTableView Both[] = { Long, Short };
 	float									 H = 0.0f;
 	FString									 Why;
 	// 12 cm, 3 cm clearance, a 5 cm belly with 2 cm margin: the frame needs 9, Long's lift 0 and Short's 10;
@@ -72,7 +77,7 @@ bool FRammsRammpGen1CurbHeightTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("17 cm does not"), RammsRammpGen1Curb::CrossingHeight(Both, 17.0f, 3.0f, 5.0f, 2.0f, H, Why));
 	TestTrue(TEXT("and says why"), Why.Contains(TEXT("no crossing height")));
 	const RammsRammpGen1Curb::FSupportTable	 Empty;
-	const RammsRammpGen1Curb::FSupportTable* WithEmpty[] = { &Long, &Empty };
+	const RammsRammpGen1Curb::FSupportTableView WithEmpty[] = { Long, Empty };
 	TestFalse(TEXT("a missing table refuses"), RammsRammpGen1Curb::CrossingHeight(WithEmpty, 10.0f, 3.0f, 5.0f, 2.0f, H, Why));
 	return true;
 }

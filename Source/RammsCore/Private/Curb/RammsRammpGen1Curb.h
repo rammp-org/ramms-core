@@ -13,10 +13,10 @@ namespace RammsRammpGen1Curb
 {
 	/** A support's height table: how far its wheels' bottom rises (cm, chassis level) from the reference
 	 *  pose as its joint turns (rad). Heights fall as the angle rises (positive puts the wheels down). */
-	struct FSupportTable
+	struct FSupportTableView
 	{
-		TArray<float> AngleRad;
-		TArray<float> HeightCm;
+		TConstArrayView<float> AngleRad;
+		TConstArrayView<float> HeightCm;
 
 		bool  IsValid() const;
 		float MinHeight() const;
@@ -27,6 +27,22 @@ namespace RammsRammpGen1Curb
 		float HeightAt(float AngleRad) const;
 	};
 
+	/** One with its own numbers. */
+	struct FSupportTable
+	{
+		TArray<float> AngleRad;
+		TArray<float> HeightCm;
+
+		FSupportTableView View() const { return { AngleRad, HeightCm }; }
+						  operator FSupportTableView() const { return View(); }
+
+		bool  IsValid() const { return View().IsValid(); }
+		float MinHeight() const { return View().MinHeight(); }
+		float MaxHeight() const { return View().MaxHeight(); }
+		bool  AngleFor(float Height, float& OutAngleRad) const { return View().AngleFor(Height, OutAngleRad); }
+		float HeightAt(float Angle) const { return View().HeightAt(Angle); }
+	};
+
 	/**
 	 * The chassis's height for a crossing (cm above the lower level, from its reference pose), a
 	 * quarter of the way up the band where every support reaches the lower level, a lifted support clears
@@ -34,7 +50,7 @@ namespace RammsRammpGen1Curb
 	 * the upper level by FrameMarginCm. The band's top is what a sprung support's sag and the touchdowns
 	 * eat into, so the height stays near its bottom. False, with the reason, when no height works.
 	 */
-	bool CrossingHeight(TConstArrayView<const FSupportTable*> Supports, float StepCm, float ClearanceCm, float BellyCm,
+	bool CrossingHeight(TConstArrayView<FSupportTableView> Supports, float StepCm, float ClearanceCm, float BellyCm,
 		float FrameMarginCm, float& OutHeightCm, FString& OutReason);
 
 	/** Where the ground steps, along a line: SurfaceAt(distance, OutZ) samples it (false: nothing there). */

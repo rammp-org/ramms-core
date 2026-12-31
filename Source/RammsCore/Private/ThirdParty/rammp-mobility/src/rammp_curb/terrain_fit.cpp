@@ -227,6 +227,21 @@ struct Lane {
   double end_t = 0.0;
 };
 
+/** Whether all of a lane is seen, and one straight line to within off (cm). */
+bool is_plain(const Lane &lane, double off) {
+  const int last = count(lane.t) - 1;
+  if (last < 1) {
+    return false;
+  }
+  const double rise = (lane.z[last] - lane.z[0]) / (lane.t[last] - lane.t[0]);
+  for (int k = 0; k <= last; ++k) {
+    if (!lane.hit[k] || !(abs(lane.z[k] - lane.z[0] - rise * (lane.t[k] - lane.t[0])) < off)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Samples k+1 .. K+kEdgePersistSamples missing too (as far as the scan goes): the surface falls out
  * of view at k, rather than one trace missing.
@@ -389,7 +404,8 @@ void scan_far_side(Lane &l, const TerrainFitInput &in, const Frame &f, Tracer &t
     stz += l.t[k] * l.z[k];
   };
   auto predict = [&](double t) {
-    if (n < 2.0) {
+    // (Over the first few, 2 cm apart, a slope is their noise, drawn out: their mean.)
+    if (n < kFarSlopeSamples) {
       return n > 0.0 ? sz / n : 0.0;
     }
     const double det = n * stt - st * st;
@@ -629,7 +645,14 @@ bool fit_terrain_core(const TerrainFitInput &in, Tracer &trace, Terrain &out_ter
   lanes.resize(num_lanes);
   const double t0 = x_rear - kLaneMarginCm;
   const double t1 = x_front + in.detect_range_cm;
-  for (int l = 0; l < num_lanes; ++l) {
+  // The outermost tyre tracks first: with no step along either there is none to cross, and most
+  // looks -- those of a robot that looks for a curb as it drives -- find just that.
+  bool plain = true;
+  for (const int l : {track_lanes[0], track_lanes[1], 0, 2, 3, 4, 6}) {
+    if (l == 0 && plain) {
+      out_why = text("no step within %.0f cm ahead", in.detect_range_cm);
+      return false;
+    }
     Lane &lane = lanes[l];
     lane.offset = offsets[l];
     for (double t = t0; t <= t1 + 1e-6; t += kDetectSampleCm) {
@@ -643,6 +666,7 @@ bool fit_terrain_core(const TerrainFitInput &in, Tracer &trace, Terrain &out_ter
     while (lane.scan_from < count(lane.t) && lane.t[lane.scan_from] < x_rear) {
       ++lane.scan_from;
     }
+    plain = plain && is_plain(lane, 0.5 * in.min_step_height_cm);
   }
 
   // The ground under the robot: under each wheel, a 3 x 3 grid over the
@@ -804,6 +828,24 @@ bool fit_terrain_core(const TerrainFitInput &in, Tracer &trace, Terrain &out_ter
     line = best_line;
     std::erase(used, best_drop);
     rep.dropped_lane = best_drop;
+    // Not where something stands in the robot's way, though: what rises short of the edge, or over
+    // the far side. (A gap in the curb it passes over; the outermost lanes run beside it.)
+    if (best_drop > track_lanes[0] && best_drop < track_lanes[1]) {
+      const Lane &odd = lanes[best_drop];
+      const double edge_at = dot(line.normal, line.centre - in.origin - f.side * odd.offset) /
+                             dot(line.normal, f.heading);
+      double step = 0.0;
+      for (const int l : used) {
+        step += lanes[l].drop ? 0.0 : lanes[l].jump / count(used);
+      }
+      const double stands = odd.edge_t < edge_at ? odd.jump : odd.jump - max(0.0, step);
+      if (!odd.drop && stands > kPassedOverCm) {
+        out_why = text("something %.0f cm high stands %.0f cm ahead of the front wheels, between "
+                       "the tyre tracks (the %s lane)",
+                       stands, odd.edge_t - x_front, lane_name(best_drop, num_lanes));
+        return false;
+      }
+    }
   }
   for (const int l : used) {
     lanes[l].used = true;
@@ -954,6 +996,21 @@ bool fit_terrain_core(const TerrainFitInput &in, Tracer &trace, Terrain &out_ter
   }
   t.far_side = far_side;
 
+  // One step, not two close together: past the widest face there is, each lane is on the far side.
+  for (const int l : used) {
+    const Lane &lane = lanes[l];
+    const Vec2d p = f.at(lane.offset, lane.edge_t + kMaxFaceWidthCm / nh);
+    double z = 0.0;
+    if (!lane.drop && trace(p, z) && abs(z - far_side.height_at(p)) > in.max_plane_residual_cm) {
+      out_why =
+          text("a ledge, not a step: %.0f cm past the edge the ground is %+.1f cm off the far "
+               "surface on the %s lane",
+               kMaxFaceWidthCm, z - far_side.height_at(p), lane_name(l, num_lanes));
+      out_terrain = Terrain();
+      return false;
+    }
+  }
+
   // The step along the stretch of edge the robot's footprint crosses:
   // one sign, and within the limits at both ends.
   const double band = half_width / max(0.1, cos(deg_to_rad(alpha))) + kFootprintBandMarginCm;
@@ -1069,44 +1126,109 @@ double wheel_centre_height(double radius_cm, double contact_width_cm, const Vec2
   return radius_cm * sqrt(1.0 + gf * gf) + 0.5 * contact_width_cm * abs(ga);
 }
 
-double clearance_height(const Terrain &terrain, const Vec2d &centre, const Vec2d &roll_direction,
-                        double radius_cm, double tyre_width_cm, double dilation_cm) {
-  const Vec2d fw = unit(roll_direction);
-  const Vec2d axle(-fw.y(), fw.x());
-  const bool climb = terrain.step_height_cm >= 0.0f;
-  const Plane &high = climb ? terrain.far_side : terrain.near_side;
-  const Plane &low = climb ? terrain.near_side : terrain.far_side;
+namespace {
+/**
+ * On a surface whose slope along the wheel is under kShallow the rim's middle is over that surface
+ * by more than any other of a line's nine points (the next is r / 4 on and 0.0318 r lower: 0.127 of
+ * slope), and of the points of a stretch without the middle the one nearest it. So of a line of
+ * points whose surface is one, the middle is asked alone; of one the corner crosses, the middle and
+ * the corner, which is nearer the middle than any point beyond it. Those left out are lower by far
+ * more than rounding: the height is the same to the last bit. (kApart, cm: nearer than that to a
+ * point's own place, or to an end, every point is asked, as on a steep surface.)
+ */
+constexpr double kShallow = 0.12;
+constexpr double kApart = 1e-6;
+} // namespace
+
+WheelClearance::WheelClearance(const Terrain &terrain, const Vec2d &roll_direction,
+                               double radius_cm, double tyre_width_cm, double dilation_cm) {
+  fw_ = unit(roll_direction);
+  const Vec2d axle(-fw_.y(), fw_.x());
+  climb_ = terrain.step_height_cm >= 0.0f;
   // The higher side reaches dilation_cm into the lower: a climb's curb top
   // out over its face, a descent's top out past its lip.
-  const double boundary = climb ? -dilation_cm : dilation_cm;
-  auto is_high = [&](const Vec2d &p) {
-    const double d = terrain.distance_past_edge(p);
-    return climb ? d >= boundary : d < boundary;
+  boundary_ = climb_ ? -dilation_cm : dilation_cm;
+  r_ = radius_cm;
+  nf_ = dot(terrain.edge_normal, fw_);
+  shallow_ = r_ > 0.1 && abs(dot(terrain.near_side.gradient, fw_)) < kShallow &&
+             abs(dot(terrain.far_side.gradient, fw_)) < kShallow;
+  middle_ = sqrt(max(0.0, r_ * r_));
+  across_ = tyre_width_cm > 0.0 ? 3 : 1;
+  double widest = 0.0;
+  for (int j = 0; j < across_; ++j) {
+    const double v = across_ == 1 ? 0.0 : (j - 1) * 0.5 * tyre_width_cm;
+    lines_[j] = axle * v;
+    widest = max(widest, abs(v * dot(terrain.edge_normal, axle)));
+  }
+  line_reach_ = r_ * abs(nf_) + kApart;
+  reach_ = line_reach_ + widest + kApart;
+}
+
+double WheelClearance::over_line(const Terrain &terrain, const Vec2d &line) const {
+  const Plane &high = climb_ ? terrain.far_side : terrain.near_side;
+  const Plane &low = climb_ ? terrain.near_side : terrain.far_side;
+  auto is_high = [&](double d) { return climb_ ? d >= boundary_ : d < boundary_; };
+  const double r = r_;
+  // Where this line crosses the (dilated) corner: the rim is highest
+  // over the higher side there, nearest the wheel's middle.
+  auto at_corner = [&](double u) {
+    const Vec2d p = line + fw_ * u;
+    return max(high.height_at(p), low.height_at(p)) + sqrt(max(0.0, r * r - u * u));
   };
-  const double r = radius_cm;
-  const double nf = dot(terrain.edge_normal, fw);
-  double best = -std::numeric_limits<double>::max();
-  const int across = tyre_width_cm > 0.0 ? 3 : 1;
-  for (int j = 0; j < across; ++j) {
-    const double v = across == 1 ? 0.0 : (j - 1) * 0.5 * tyre_width_cm;
-    const Vec2d line = centre + axle * v;
-    for (int k = 0; k <= 8; ++k) {
-      const double u = -r + 2.0 * r * k / 8.0;
-      const Vec2d p = line + fw * u;
-      const double surface = is_high(p) ? high.height_at(p) : low.height_at(p);
-      best = max(best, surface + sqrt(max(0.0, r * r - u * u)));
+  const double d = terrain.distance_past_edge(line);
+  if (shallow_) {
+    const double middle = (is_high(d) ? high.height_at(line) : low.height_at(line)) + middle_;
+    if (abs(boundary_ - d) > line_reach_) {
+      return middle;
     }
-    // Where this line crosses the (dilated) corner: the rim is highest
-    // over the higher side there, nearest the wheel's middle.
-    if (abs(nf) > 1e-9) {
-      const double u = (boundary - terrain.distance_past_edge(line)) / nf;
-      if (abs(u) <= r) {
-        const Vec2d p = line + fw * u;
-        best = max(best, max(high.height_at(p), low.height_at(p)) + sqrt(max(0.0, r * r - u * u)));
+    if (abs(nf_) > 1e-3) {
+      const double u = (boundary_ - d) / nf_;
+      const double points = abs(u) * (4.0 / r);
+      const double apart = points - floor(points);
+      if (abs(u) < r - kApart && apart * r > 4.0 * kApart && (1.0 - apart) * r > 4.0 * kApart) {
+        return max(middle, at_corner(u));
       }
     }
   }
+  double best = -std::numeric_limits<double>::max();
+  for (int k = 0; k <= 8; ++k) {
+    const double u = -r + 2.0 * r * k / 8.0;
+    const Vec2d p = line + fw_ * u;
+    const double surface =
+        is_high(terrain.distance_past_edge(p)) ? high.height_at(p) : low.height_at(p);
+    best = max(best, surface + sqrt(max(0.0, r * r - u * u)));
+  }
+  if (abs(nf_) > 1e-9) {
+    const double u = (boundary_ - d) / nf_;
+    if (abs(u) <= r) {
+      best = max(best, at_corner(u));
+    }
+  }
   return best;
+}
+
+double WheelClearance::at(const Terrain &terrain, const Vec2d &centre) const {
+  double best = -std::numeric_limits<double>::max();
+  if (const double d = terrain.distance_past_edge(centre);
+      shallow_ && abs(boundary_ - d) > reach_) {
+    // All of it over one surface.
+    const bool far_side = d > boundary_;
+    const Plane &under = far_side ? terrain.far_side : terrain.near_side;
+    for (int j = 0; j < across_; ++j) {
+      best = max(best, under.height_at(centre + lines_[j]) + middle_);
+    }
+    return best;
+  }
+  for (int j = 0; j < across_; ++j) {
+    best = max(best, over_line(terrain, centre + lines_[j]));
+  }
+  return best;
+}
+
+double clearance_height(const Terrain &terrain, const Vec2d &centre, const Vec2d &roll_direction,
+                        double radius_cm, double tyre_width_cm, double dilation_cm) {
+  return WheelClearance(terrain, roll_direction, radius_cm, tyre_width_cm, dilation_cm)
+      .at(terrain, centre);
 }
 
 // --- the legacy profile, and the approach's second looks -------------------------
