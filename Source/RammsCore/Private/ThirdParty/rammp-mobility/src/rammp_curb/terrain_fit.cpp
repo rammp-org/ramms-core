@@ -227,19 +227,19 @@ struct Lane {
   double end_t = 0.0;
 };
 
-/** Whether all of a lane is seen, and one straight line to within off (cm). */
-bool is_plain(const Lane &lane, double off) {
+/**
+ * Whether all of a lane is seen, and no two of its samples next to one another are more than most
+ * (cm) apart in height: with that a step less what the steepest ground accepted rises between them,
+ * there is no edge on it (scan_first_edge), however it rolls.
+ */
+bool is_plain(const Lane &lane, double most) {
   const int last = count(lane.t) - 1;
-  if (last < 1) {
-    return false;
-  }
-  const double rise = (lane.z[last] - lane.z[0]) / (lane.t[last] - lane.t[0]);
   for (int k = 0; k <= last; ++k) {
-    if (!lane.hit[k] || !(abs(lane.z[k] - lane.z[0] - rise * (lane.t[k] - lane.t[0])) < off)) {
+    if (!lane.hit[k] || (k > 0 && !(abs(lane.z[k] - lane.z[k - 1]) <= most))) {
       return false;
     }
   }
-  return true;
+  return last >= 1;
 }
 
 /**
@@ -249,11 +249,8 @@ bool is_plain(const Lane &lane, double off) {
 bool missing_persists(const Lane &l, int k) {
   for (int m = 1; m <= kEdgePersistSamples; ++m) {
     const int idx = k + m;
-    if (idx >= count(l.t)) {
-      break;
-    }
-    if (l.hit[idx]) {
-      return false;
+    if (idx >= count(l.t) || l.hit[idx]) {
+      return false; // (too near the end of the scan to tell)
     }
   }
   return true;
@@ -666,7 +663,9 @@ bool fit_terrain_core(const TerrainFitInput &in, Tracer &trace, Terrain &out_ter
     while (lane.scan_from < count(lane.t) && lane.t[lane.scan_from] < x_rear) {
       ++lane.scan_from;
     }
-    plain = plain && is_plain(lane, 0.5 * in.min_step_height_cm);
+    plain =
+        plain && is_plain(lane, in.min_step_height_cm -
+                                    kDetectSampleCm * tan(deg_to_rad(in.max_surface_slope_deg)));
   }
 
   // The ground under the robot: under each wheel, a 3 x 3 grid over the
@@ -749,6 +748,9 @@ bool fit_terrain_core(const TerrainFitInput &in, Tracer &trace, Terrain &out_ter
     for (int k = lane.scan_from; k <= last; ++k) {
       if (!lane.hit[k]) {
         continue;
+      }
+      if (lane.edge && lane.t[k] > lane.edge_t - kNearShortOfEdgeCm) {
+        break; // (a rounded or battered nose: judged as a face, below)
       }
       const double r = lane.z[k] - near_side.height_at(f.at(lane.offset, lane.t[k]));
       if (abs(r) > in.min_step_height_cm) {
@@ -903,8 +905,15 @@ bool fit_terrain_core(const TerrainFitInput &in, Tracer &trace, Terrain &out_ter
     double far_start = lane.edge_t + reach + step;
     for (double s = 0.0; s <= reach; s += step) {
       const Vec2d p = f.at(lane.offset, lane.edge_t - s);
-      double z = 0.0;
-      if (trace(p, z) && abs(z - near_side.height_at(p)) <= kFaceOnPlaneCm) {
+      const Vec2d p1 = f.at(lane.offset, lane.edge_t - s - kDetectSampleCm);
+      double z = 0.0, z1 = 0.0;
+      if (!trace(p, z)) {
+        continue;
+      }
+      const double off_near = abs(z - near_side.height_at(p));
+      // (On it, or on a gutter that falls away from it to the face: settled, as the far side is.)
+      if (off_near <= kFaceOnPlaneCm ||
+          (off_near <= in.max_plane_residual_cm && trace(p1, z1) && abs(z - z1) <= flat_rise)) {
         near_end = lane.edge_t - s;
         break;
       }
@@ -995,6 +1004,43 @@ bool fit_terrain_core(const TerrainFitInput &in, Tracer &trace, Terrain &out_ter
     return false;
   }
   t.far_side = far_side;
+
+  // What stands on it in the robot's way ends it there, however thin (a pole is one sample, and to
+  // the scan for edges a spike), and on the lane left out of the edge line too: a sample above it by
+  // more than the robot passes over, seen again beside itself.
+  for (int l = track_lanes[0]; l <= track_lanes[1]; ++l) {
+    const Lane &lane = lanes[l];
+    for (int k = 0; k < count(lane.t); ++k) {
+      const Vec2d p = f.at(lane.offset, lane.t[k]);
+      const double d = t.distance_past_edge(p);
+      if (d >= t.far_depth_cm) {
+        break;
+      }
+      if (d < kMaxFaceWidthCm || !lane.hit[k] ||
+          lane.z[k] - far_side.height_at(p) <= kPassedOverCm) {
+        continue;
+      }
+      double z = 0.0;
+      bool again = false;
+      for (const double beside : {-1.0, 1.0}) {
+        const Vec2d q = f.at(lane.offset, lane.t[k] + beside);
+        again = again || (trace(q, z) && z - far_side.height_at(q) > kPassedOverCm);
+      }
+      if (again) {
+        t.far_depth_cm = static_cast<float>(d);
+        t.far_depth_observed = true;
+        rep.lanes[l].second_edge = true;
+        rep.lanes[l].far_depth_cm = static_cast<float>(d);
+        break;
+      }
+    }
+  }
+  if (needed > 0.0 && t.far_depth_observed && t.far_depth_cm < needed) {
+    out_why = text("something stands %.0f cm past the edge, in the robot's way; it needs %.0f",
+                   t.far_depth_cm, needed);
+    out_terrain = Terrain();
+    return false;
+  }
 
   // One step, not two close together: past the widest face there is, each lane is on the far side.
   for (const int l : used) {

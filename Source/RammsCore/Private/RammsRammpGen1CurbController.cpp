@@ -1193,6 +1193,26 @@ bool URammsRammpGen1CurbController::PlanAhead(FPlan& OutPlan, FString& OutReason
 		OutReason = FString::Printf(TEXT("the step ahead is %.1f cm, more than %.0f"), Found.HeightCm, Config.MaxStepCm);
 		return false;
 	}
+	// Room for all of it on the far side, and nothing in the way there: the front omni wheels are this far past the edge
+	// when the rear ones come down.
+	const FVector RearHubs = 0.5 * (BodyPos(Config.RearOmniLeftBody) + BodyPos(Config.RearOmniRightBody));
+	const float	  NeedCm = static_cast<float>((FrontHubs - RearHubs) | Fwd) + Config.RearOmniRadiusCm + Config.FrontOmniRadiusCm + 10.0f;
+	for (const TPair<float, float>& Line : { TPair<float, float>(-HalfTrack, Left.EdgeDistCm), TPair<float, float>(0.0f, Found.EdgeDistCm),
+			 TPair<float, float>(HalfTrack, RightStep.EdgeDistCm) })
+	{
+		float Before = 0.0f;
+		for (float Past = 4.0f; Past <= NeedCm; Past += 2.0f)
+		{
+			float Z = 0.0f;
+			if (!SurfaceZ(From + Right * Line.Key + Fwd * (Line.Value + Past), Z) || (Past > 4.0f && FMath::Abs(Z - Before) > Config.MinStepCm))
+			{
+				OutReason = FString::Printf(TEXT("the ground beyond the %.1f cm step is %.0f cm deep, or something stands on it there: the robot needs %.0f"),
+					Found.HeightCm, Past, NeedCm);
+				return false;
+			}
+			Before = Z;
+		}
+	}
 	const RammsRammpGen1Curb::FSupportTableView Tables[] = { RammpGen1CurbTable(Config.DriveTable), RammpGen1CurbTable(Config.FrontTable),
 		RammpGen1CurbTable(Config.RearTable) };
 	float										Height = 0.0f;

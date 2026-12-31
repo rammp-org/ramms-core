@@ -9239,10 +9239,7 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 	const double Reach = Tuning.MaxStepHeight
 		+ (Tuning.DetectRange + DetectBehindCm) * FMath::Tan(FMath::DegreesToRadians(FMath::Min(Tuning.MaxSurfaceSlopeDeg, 45.0f)))
 		+ DetectTraceMarginCm;
-	FCollisionQueryParams Params(SCENE_QUERY_STAT(RammsCurbSurface), /*bTraceComplex=*/false, Owner);
-	TArray<AActor*>		  Attached;
-	Owner->GetAttachedActors(Attached, true, true);
-	Params.AddIgnoredActors(Attached);
+	const FCollisionQueryParams& Params = *SurfaceTraceParams;
 	// The debug view's sensing and terrain layers draw every trace a scan
 	// makes; recorded only while one of them is on.
 	TArray<RammsCurb::FDebugScanSample>* Record = nullptr;
@@ -9320,6 +9317,7 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 	// With legs moving the robot no longer stands as it did at the start, so
 	// the look does not check it does; and it measures the far depth without
 	// judging it, which is the verdict below.
+	const bool		  bBeforeLift = bPerWheelCrossing ? (Executor && !Executor->has_crossing_begun()) : StepIndex <= 1;
 	FRammsCurbTerrain Seen;
 	FString			  Why;
 	if (!DetectTerrain(/*bBeforeStart=*/false, Seen, Why, nullptr))
@@ -9331,7 +9329,7 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 		}
 		// One such look is a glitch; one after another, there is something it cannot cross, or it no longer sees what it
 		// is about to.
-		if (bPerWheelCrossing && Executor && !Executor->has_crossing_begun() && ++LookFailures >= LookMismatchLooks)
+		if (bBeforeLift && ++LookFailures >= LookMismatchLooks)
 		{
 			Finish(ERammsCurbPhase::Faulted,
 				FString::Printf(TEXT("terrain not as detected: looking again on the approach, %d times in a row, %s"), LookFailures, *Why));
@@ -9370,9 +9368,14 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 	LookMismatches = 0;
 	// Before the first lift the whole terrain is refined; after it -- the far
 	// side still unconfirmed -- only how deep that is.
-	const bool		  bBeforeLift = bPerWheelCrossing ? (Executor && !Executor->has_crossing_begun()) : StepIndex <= 1;
 	FRammsCurbTerrain Blended = RammsCurb::FromLib(rammp::curb::blend_terrain(
 		RammsCurb::ToLib(ActiveTerrain), RammsCurb::ToLib(Seen), rammp::curb::kRedetectBlend, rammp::Vec2d(Heading.X, Heading.Y)));
+	if (bForce)
+	{
+		// (At rest short of the edge, how deep it is now is what counts: what passed over it earlier is gone.)
+		Blended.FarDepthCm = Seen.FarDepthCm;
+		Blended.bFarDepthObserved = Seen.bFarDepthObserved;
+	}
 	if (bBeforeLift)
 	{
 		ActiveTerrain = Blended;
@@ -9383,7 +9386,7 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 		ActiveTerrain.bFarDepthObserved = Blended.bFarDepthObserved;
 	}
 
-	if (bBeforeLift && bPerWheelCrossing && ActiveTerrain.bFarDepthObserved && ActiveTerrain.FarDepthCm < FarDepthNeededCm)
+	if (bBeforeLift && ActiveTerrain.bFarDepthObserved && ActiveTerrain.FarDepthCm < FarDepthNeededCm)
 	{
 		// Its end in view now, nearer than the robot needs: taken to be deep enough before, it is not any more, and the
 		// robot stops at the commit point.

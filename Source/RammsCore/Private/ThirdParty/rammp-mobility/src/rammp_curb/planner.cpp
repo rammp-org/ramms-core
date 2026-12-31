@@ -517,12 +517,14 @@ rammp::Setting<int> setting_grid_budget_at_rest(
     "after the other had its plan). 0: on the move only, as before.");
 
 rammp::Setting<int> setting_plan_work_budget(
-    "Curb.PlanWorkBudget", 600000,
+    "Curb.PlanWorkBudget", 1500000,
     "The most work (instants of the robot evaluated, the same for the same input: not wall time) "
     "one grid spends looking for a plan once no plan is level at its own speeds -- the slowed, "
     "tilted and planned-stop searches: past it the grid gives up and the crossing is refused, "
     "saying so, rather than the robot waiting at the curb while a hard curb's searches run out. "
-    "The default sits well above what a crossing that plans needs. 0 or less: no budget.");
+    "The default takes as long as 600000 did when an instant took 2.5 times as long: on slopes of "
+    "up to 3 deg one crossing in fifty was refused for that, half of which had a plan. 0 or less: "
+    "no budget.");
 std::int64_t plan_work_budget() {
   return static_cast<std::int64_t>(setting_plan_work_budget.get());
 }
