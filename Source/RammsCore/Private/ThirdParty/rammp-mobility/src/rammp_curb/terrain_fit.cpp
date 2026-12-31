@@ -1111,7 +1111,8 @@ bool fit_terrain_core(const TerrainFitInput &in, Tracer &trace, Terrain &out_ter
       nearest = min(nearest, -t.distance_past_edge(xy(w.centre)) / nh);
     }
   }
-  rep.edge_distance_cm = static_cast<float>(nearest);
+  rep.edge_distance_cm =
+      nearest < std::numeric_limits<double>::max() ? static_cast<float>(nearest) : 0.0f;
   t.valid = true;
   out_why = text("%+.1f cm step (%+.1f..%+.1f across the footprint) %.1f cm ahead, %+.1f deg off "
                  "square (edge residual %.2f cm over %d lanes); near slope %.1f deg, far slope "
