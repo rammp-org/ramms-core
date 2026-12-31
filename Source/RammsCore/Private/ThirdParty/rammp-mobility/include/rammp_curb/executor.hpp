@@ -323,6 +323,19 @@ constexpr double kPlantBegunCm = 0.4;
  */
 constexpr double kLoadTouchSeconds = 0.05;
 /**
+ * A wheel that stands where it met the ground (Curb.StandOnTouch) is pressed on down this fast
+ * (cm/s) for this long (s), to be sure of it: the ground gives by less than this (cm). Or it stands
+ * within this (cm) of where another one does that is sure. And then it goes on down only with less
+ * on it than this share of the load it is taken to be down at (Curb.LoadTouchN).
+ */
+constexpr double kTouchReleaseCmS = 2.0;
+constexpr double kTouchSureSeconds = 0.2;
+constexpr double kTouchGivesCm = 0.15;
+constexpr double kTouchSameCm = 0.3;
+constexpr double kTouchHeldShare = 1.0 / 3.0;
+/** One that has met nothing there so many times is set down as before. */
+constexpr int kTouchesMost = 3;
+/**
  * How fast the executor's running tick time (Executor::tick_dt_) follows
  * each tick's: the share of the difference taken per tick.
  */
@@ -764,6 +777,22 @@ struct ExecWheel {
    */
   double ground_off_cm = 0.0;
   bool ground_seen = false;
+  /**
+   * Set down on ground higher than it was found (Curb.StandOnTouch): that it stands where it met
+   * it, and how far off its surface's plane (cm, positive higher) it is held there, bottom_cm over
+   * it; that it is sure it met it (for as long as it stands). For that: how far off it was when it
+   * met it, how far it is (read over kLoadTouchSeconds), for how long (s) it has been pressed on,
+   * and for how long with next to nothing on it. And how often it has touched down since it was
+   * sent down.
+   */
+  bool on_touch = false;
+  bool touch_sure = false;
+  double touch_off_cm = 0.0;
+  double touched_at_cm = 0.0;
+  double touch_read_cm = 0.0;
+  double touched_for = 0.0;
+  double bare_for = 0.0;
+  int touches = 0;
   /**
    * What that is taken from: the trace itself, over kGroundSeconds, and what it was where the wheel
    * has just rolled (x, y, off). A tyre stands on the highest of the ground it reaches: it bridges
@@ -2248,7 +2277,8 @@ struct ExecDryRunOptions {
   double load_n_per_cm = 0.0;
   /**
    * A load read that is not there (N): of every wheel being set down, from where it could be taken
-   * for the ground (landing_tolerance_cm over its surface), for this long (s).
+   * for the ground (landing_tolerance_cm over its surface), for this long (s) -- and on, taken to
+   * be down by it, whatever holds it up.
    */
   double false_load_n = 0.0;
   double false_load_seconds = 0.0;
