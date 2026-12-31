@@ -452,9 +452,10 @@ void URammsLevelAssistComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	}
 	Dt += R.IdleSeconds;
 	R.IdleSeconds = 0.0;
-	if (R.TickSeconds > 0.0 && !R.bSwitch && !R.bClaimed && !R.bColdReset && !R.Taker.IsValid() && Dt < RammsLevel::IdleStepSeconds)
+	if (R.TickSeconds > 0.0 && !R.bSwitch && !R.bClaimed && !R.bColdReset && !R.Taker.IsValid() && R.Last.speed_scale >= 1.0 && Dt < RammsLevel::IdleStepSeconds)
 	{
-		// Off: most of what a step costs is measuring legs it does nothing with.
+		// Off: most of what a step costs is measuring legs it does nothing with. (Not while it still has a hand on the
+		// drive: that is let go of a little every tick.)
 		R.IdleSeconds = Dt;
 		return;
 	}
