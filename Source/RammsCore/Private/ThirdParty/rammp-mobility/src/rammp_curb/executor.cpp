@@ -141,6 +141,15 @@ rammp::Setting<int> setting_bias_loaded_wheels(
     "0, or no loads read: three wheels, whatever they carry (two that carry nothing may both float "
     "over it).");
 
+rammp::Setting<int> setting_stand_on_touch(
+    "Curb.StandOnTouch", 1,
+    "1 (the default): a wheel set down on ground higher than it was found stands where it met it, "
+    "its preload pressed in from there, until enough wheels stand on that surface to say where it "
+    "is (its bias). It is pressed on slowly for 0.2 s first, and has the rest of its way to go if "
+    "the ground gives. 0: it presses on to where the ground was found, as before: it lifted that "
+    "corner of the robot by the difference, the others with less on them, or nothing. Without a "
+    "backend that reads the motors' efforts it does nothing.");
+
 rammp::Setting<int> setting_attitude_slow_gentle(
     "Curb.AttitudeSlowGentle", 1,
     "1 (the default): the base off its planned attitude slows the robot braking at "
@@ -525,9 +534,9 @@ bool Executor::is_down_for(int leg, int For) const {
     return true;
   }
   // Touched down on its surface (not held off it at its reach, nor only
-  // timed or pressed down): its load to come as the lift begins.
+  // timed or pressed down, nor still to be sure of it): its load to come as the lift begins.
   return ((plan_.wheels[For].touch_suffices_mask >> leg) & 1u) && w.state == WheelState::LOADING &&
-         !w.reach_clamped && w.bottom_cm <= kTouchCm;
+         !w.reach_clamped && w.bottom_cm <= kTouchCm && !(w.on_touch && !w.touch_sure);
 }
 
 bool Executor::has_crossing_begun() const {
@@ -1295,6 +1304,13 @@ bool Executor::turn_about(std::string &out_why) {
     w.cmd_x = -was.cmd_x;
     w.cmd_vz = was.cmd_vz;
     w.cmd_vx = -was.cmd_vx;
+    w.on_touch = was.on_touch && stands;
+    w.touch_off_cm = was.touch_off_cm;
+    w.touch_sure = was.touch_sure && stands;
+    w.touched_at_cm = was.touched_at_cm;
+    w.touch_read_cm = was.touch_read_cm;
+    w.touched_for = was.touched_for;
+    w.bare_for = was.bare_for;
     w.since = w.at_aim_at = elapsed_;
     w.stood_inside = ((by_window >> i) & 1u) != 0;
     w.down_first = w.state == WheelState::CLEAR && p.s_land <= s_;
@@ -1620,7 +1636,13 @@ double Executor::swing_raise_cm(const LevelState &level) const {
 
 Vec2d Executor::bias_under(int leg, const Vec2d &bias) const {
   const ExecWheel &w = wheels_[leg];
-  return w.ground_seen ? Vec2d(bias.x(), min(bias.y(), ground_under(leg) + kGroundLowerCm)) : bias;
+  Vec2d under =
+      w.ground_seen ? Vec2d(bias.x(), min(bias.y(), ground_under(leg) + kGroundLowerCm)) : bias;
+  if (w.on_touch) {
+    double &here = under[w.plane == 1 ? 1 : 0];
+    here = max(here, w.touch_off_cm);
+  }
+  return under;
 }
 
 double Executor::traces_low_cm() const {
@@ -1702,6 +1724,49 @@ void Executor::measure_wheels(const ExecMeasure &measure, const Vec2d &bias, dou
         m_->contact_centre_z(i, xy, w.over_far, measure.attitude_deg.x(), measure.attitude_deg.y());
     const bool carries =
         w.state == WheelState::PLANTED && l.load && carry_n > 0.0 && l.load_n > carry_n;
+    // It stands where it met the ground, if that is what it met: a load read that is not there, or a
+    // jolt, says so too. The ground does not give: its leg presses on, slowly, for
+    // kTouchSureSeconds, and a wheel that has gone down with it has the rest of its way to go. (Its
+    // height read over kLoadTouchSeconds, not at a tick: readings jitter.) Or another one stands
+    // there that is sure of it: then it stands at that one's height, pressed in as far. From then
+    // on it is held there, no higher than it is found since; with next to nothing on it -- bounced,
+    // or lifted with its corner of the robot -- it goes on down, to where the ground was found at
+    // the lowest.
+    if (w.on_touch || w.touch_sure) {
+      w.touch_read_cm += (w.raw_bottom_cm - w.touch_read_cm) * min(1.0, dt / kLoadTouchSeconds);
+    }
+    if (w.on_touch) {
+      const bool held = l.load && l.load_n > kTouchHeldShare * carry_n;
+      w.touched_for += dt;
+      w.bare_for = held ? 0.0 : w.bare_for + dt;
+      if (w.touched_for <= kLoadTouchSeconds) {
+        w.touched_at_cm = w.touch_read_cm;
+      }
+      const bool tried = w.touched_for > kTouchSureSeconds;
+      const bool gave = !w.touch_sure && tried && w.touch_read_cm < w.touched_at_cm - kTouchGivesCm;
+      bool sure = w.touch_sure || (tried && !gave && w.bare_for <= kLoadSeconds &&
+                                   w.touch_read_cm < w.touched_at_cm + kTouchSameCm);
+      for (const ExecWheel &o : wheels_) {
+        if (!sure && held && !gave && o.on_touch && o.touch_sure && o.plane == w.plane &&
+            abs(o.touch_read_cm - w.touch_read_cm) < kTouchSameCm) {
+          sure = true;
+          w.touch_off_cm = min(w.touch_off_cm, o.touch_off_cm);
+        }
+      }
+      w.touch_off_cm = min(w.touch_off_cm, w.touch_read_cm + kGroundLowerCm) -
+                       (sure && held ? 0.0 : kTouchReleaseCmS * dt);
+      w.touch_sure = sure;
+      w.on_touch = (w.state == WheelState::LOADING || w.state == WheelState::PLANTED) && !gave &&
+                   (!tried || w.touch_off_cm > (w.plane == 1 ? bias.y() : bias.x()));
+      if (!w.on_touch && !sure && w.state == WheelState::LOADING) {
+        w.loading = 0.0;
+        if (gave && !halted_) {
+          const int touches = w.touches;
+          set_state(i, WheelState::PLANTING, "it met nothing there");
+          w.touches = touches;
+        }
+      }
+    }
     // (Kept while it stands: were it dropped as its load falls under that, the legs would press
     // after the traces, and ease again as its load rose.)
     w.on_trace = w.on_trace && w.state == WheelState::PLANTED;
@@ -1742,7 +1807,8 @@ void Executor::measure_wheels(const ExecMeasure &measure, const Vec2d &bias, dou
   }
   for (int i = 0; i < count(wheels_); ++i) {
     ExecWheel &w = wheels_[i];
-    w.bottom_cm = w.raw_bottom_cm - (w.over_far ? bias_under(i, bias).y() : bias.x());
+    const Vec2d under = bias_under(i, bias);
+    w.bottom_cm = w.raw_bottom_cm - (w.over_far ? under.y() : under.x());
   }
 }
 
@@ -2096,6 +2162,8 @@ void Executor::set_state(int leg, WheelState new_state, const std::string &why) 
     w.cap_released = false;
   }
   w.planting_for = 0.0;
+  w.touches = new_state == WheelState::LOADING ? w.touches + 1 : 0;
+  w.touch_sure = w.touch_sure && new_state == WheelState::PLANTED;
   w.swing_low.reset();
   w.land_high.reset();
   w.no_ground.reset();
@@ -3280,7 +3348,8 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
   SmallVector<float, 8> near_res, far_res;
   double lowest_raw[2] = {std::numeric_limits<double>::max(), std::numeric_limits<double>::max()};
   int standing[2] = {0, 0};
-  bool all_carry[2] = {true, true};
+  bool all_carry[2] = {true, true}, all_met[2] = {true, true};
+  double lowest_met[2] = {std::numeric_limits<double>::max(), std::numeric_limits<double>::max()};
   const double carry_n = static_cast<double>(setting_load_touch_n.get());
   for (int i = 0; i < n; ++i) {
     const ExecWheel &w = wheels_[i];
@@ -3292,9 +3361,11 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
     }
     // (Not a wheel that stands on something: where the trace under it finds it higher than the rest
     // of its surface, that is not where the surface is.)
+    const bool on_surface = !is_on_bump(i, w.plane, terrain, probes, tc);
     all_carry[w.plane] = all_carry[w.plane] && measure.legs[i].load && carry_n > 0.0 &&
-                         measure.legs[i].load_n > carry_n &&
-                         !is_on_bump(i, w.plane, terrain, probes, tc);
+                         measure.legs[i].load_n > carry_n && on_surface;
+    all_met[w.plane] = all_met[w.plane] && w.touch_sure && on_surface;
+    lowest_met[w.plane] = min(lowest_met[w.plane], w.touch_read_cm);
     lowest_raw[w.plane] = min(lowest_raw[w.plane], w.raw_bottom_cm);
     ++standing[w.plane];
   }
@@ -3305,8 +3376,18 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
     return loaded_enough > 0 && all_carry[plane] ? min(loaded_enough, kMinWheelsForBias)
                                                  : kMinWheelsForBias;
   };
-  level.near_bias.tick(near_res, static_cast<float>(dt), enough(0));
-  level.far_bias.tick(far_res, static_cast<float>(dt), enough(1));
+  // (Where every wheel on it met it higher than it was found, and is sure of it, two of them say it
+  // at once, whatever they carry at a tick: for themselves, and for the next ones to be set down on,
+  // slowed over it.)
+  const auto say = [&](int plane, PlaneBias &found, const SmallVector<float, 8> &off) {
+    if (all_met[plane] && loaded_enough > 0 && standing[plane] >= loaded_enough) {
+      found.follow(static_cast<float>(lowest_met[plane]), static_cast<float>(dt));
+    } else {
+      found.tick(off, static_cast<float>(dt), enough(plane));
+    }
+  };
+  say(0, level.near_bias, near_res);
+  say(1, level.far_bias, far_res);
 
   // The terrain monitor: the probes ahead of and under each wheel against the planes. Off by more
   // than terrain_mismatch_cm: the terrain is not as detected. A surface they find off its plane,
@@ -3684,7 +3765,9 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
     SmallVector<float, 8> dz;
     for (int i = 0; i < n; ++i) {
       xy.push_back(Vec2d(measure.legs[i].xz.x(), m_->leg_y(i)));
-      support.push_back(is_support(i));
+      // (Not one that is still to be sure it met the ground: the others' targets would move for it,
+      // and the base with them, which hides that the wheel goes down with its leg.)
+      support.push_back(is_support(i) && !(wheels_[i].on_touch && !wheels_[i].touch_sure));
     }
     dz.assign(n, 0.0f);
     attitude_offsets(xy, support, correction, dz);
@@ -4047,6 +4130,7 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
         w.cmd_z = max(w.cmd_z, l.xz.y() - min(m_->preload(i), kPlantProbeCm)) + lead;
         w.cmd_vz = carrying > 0 ? rate / carrying : 0.0;
         w.touch_z = w.cmd_z;
+        const double higher = w.bottom_cm;
         set_state(
             i, WheelState::LOADING,
             text("touched down (%s), its bottom %+.2f cm%s",
@@ -4058,6 +4142,13 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
                               : "the lag model there",
                  w.bottom_cm,
                  late ? text("; late: %.2f s against the %.2f s planned", took, p.t_plant) : ""));
+        // On ground higher than it was found, its leg stopped by it or carrying the robot: it
+        // stands there (Curb.StandOnTouch).
+        w.on_touch = setting_stand_on_touch.get() != 0 && higher > kTouchCm && l.load &&
+                     (stall || press || load_touch) && w.touches <= kTouchesMost;
+        w.touch_sure = false;
+        w.touch_off_cm = w.touched_at_cm = w.touch_read_cm = w.raw_bottom_cm;
+        w.touched_for = w.bare_for = 0.0;
       }
       break;
     }
@@ -4071,7 +4162,8 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
                            overloaded(i, measure, /*count_cap=*/false)
                        ? 0.0
                        : dt;
-      if (w.loading >= kLoadSeconds) {
+      // (Taken to have met higher ground, not before that is sure: the next wheel may lift then.)
+      if (w.loading >= kLoadSeconds && !(w.on_touch && !w.touch_sure)) {
         const std::string check = abs(w.bottom_cm) > t.swing_clearance * 0.6
                                       ? text("landed %+.2f cm off the plane", w.bottom_cm)
                                       : std::string();
@@ -4167,11 +4259,13 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
   // their fore/aft until it is down -- the walk the plan makes from there on is for the robot
   // standing on it. They then lag the plan, which slows the robot and holds the lifts that need
   // them. Finishing in place, the plan's end has every wheel down, so the walk home waits for each
-  // wheel still up to be set down.
+  // wheel still up to be set down, and for one that met the ground too high to be sure it did.
   int late_leg = kNone;
   for (int j = 0; j < n && late_leg == kNone; ++j) {
-    late_leg = is_airborne(wheels_[j].state) && !wheels_[j].stance_up &&
-                       (s_ > plan_.wheels[j].s_loaded || finish_in_place_)
+    const ExecWheel &w = wheels_[j];
+    late_leg = (is_airborne(w.state) && !w.stance_up &&
+                (s_ > plan_.wheels[j].s_loaded || finish_in_place_)) ||
+                       (finish_in_place_ && w.on_touch && !w.touch_sure)
                    ? j
                    : kNone;
   }
@@ -5793,13 +5887,17 @@ ExecDryRunResult exec_dry_run(const PlannerInput &from_in, const CurbSchedule &f
       l.valid = true;
       l.load = options.load_n_per_cm > 0.0;
       l.load_n = options.load_n_per_cm * max(0.0, shown[i] - lag_z[i]);
-      if (options.false_load_n != 0.0 && count(e.get_wheels()) == n &&
-          e.get_wheels()[i].state == WheelState::PLANTING &&
-          (options.false_load_high ||
-           e.get_wheels()[i].bottom_cm <= t.landing_tolerance_cm + kTerrainToleranceCm)) {
-        false_load_for[i] += dt;
-        l.load_n =
-            false_load_for[i] <= options.false_load_seconds ? options.false_load_n : l.load_n;
+      if (options.false_load_n != 0.0 && count(e.get_wheels()) == n) {
+        const ExecWheel &w = e.get_wheels()[i];
+        const bool lands = w.state == WheelState::PLANTING &&
+                           (options.false_load_high ||
+                            w.bottom_cm <= t.landing_tolerance_cm + kTerrainToleranceCm);
+        const bool taken_down = false_load_for[i] > 0.0 &&
+                                (w.state == WheelState::LOADING || w.state == WheelState::PLANTED);
+        false_load_for[i] += lands || taken_down ? dt : 0.0;
+        if ((lands || taken_down) && false_load_for[i] <= options.false_load_seconds) {
+          l.load_n = taken_down ? max(l.load_n, options.false_load_n) : options.false_load_n;
+        }
       }
       if (m.is_centre(i)) {
         l.hip_turn_per_cm_x = options.centre_hip_turn_per_cm_x * way;
