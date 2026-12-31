@@ -9312,7 +9312,7 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 		return;
 	}
 	// (After one that found something in its way, or nothing to go by, the robot brakes: it looks again at once, not further on.)
-	const bool bSoon = IsLookInDoubt() && FMath::Abs(Elapsed - LastLookSeconds) >= RammsCurb::LookInDoubtSeconds;
+	const bool bSoon = IsLookInDoubt() && FMath::Abs(Elapsed - LastLookSeconds) >= LookInDoubtSeconds;
 	if (!bForce && !bSoon && bHasLastLook && FVector2D::Distance(Centre, LastLookCentre) < rammp::curb::kRedetectEveryCm)
 	{
 		return;

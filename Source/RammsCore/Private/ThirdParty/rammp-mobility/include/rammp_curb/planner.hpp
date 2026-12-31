@@ -383,6 +383,8 @@ struct PlannerInput {
 /** The furthest (cm) from its chassis a robot's wheel is taken to be, and the longest crossing that
  *  is planned: more is a number that is wrong. */
 constexpr double kMostRobotCm = 1000.0;
+/** ...and no seat travels further than this (cm): every half centimetre of it is looked at. */
+constexpr double kMostSeatCm = 200.0;
 constexpr double kMostTravelCm = 5000.0;
 
 /**

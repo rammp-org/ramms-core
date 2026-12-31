@@ -4714,7 +4714,19 @@ bool Planner::centre_paths_knots(Plan &p, double xf, double x_lift, double x_lan
       // At the cruise speed first: a walk that keeps to it keeps to any slower one, and never asks
       // the robot to slow for it. Where that does not fit, at the floor speed: the speed envelope
       // then slows the robot where it walks (its walk cap).
-      for (const double v : {cruise_, max(floor_, kMinTimingSpeed)}) {
+      // A bound that asks it forward from where the walk begins on asks no more than it can have
+      // walked by then: at once where a front corner the stance holds up already has it, the
+      // level-in made standing, and otherwise only where neither speed has a walk that is in time.
+      struct Way {
+        double v = 0.0;
+        bool late = false;
+      };
+      const double slow = max(floor_, kMinTimingSpeed);
+      const bool from_here = front_b >= 0.0 && front_a <= level_from_s_;
+      const Way in_time_first[] = {{cruise_, false}, {slow, false}, {cruise_, true}, {slow, true}};
+      const Way late_first[] = {{cruise_, false}, {cruise_, true}, {slow, true}};
+      for (const auto &[v, late] :
+           from_here ? std::span<const Way>(late_first) : std::span<const Way>(in_time_first)) {
         const double step = ds_ * css / v;
         for (int k = 1; k < num_s_; ++k) {
           // Fast aft only inside its own window, where it is off the
@@ -4731,12 +4743,9 @@ bool Planner::centre_paths_knots(Plan &p, double xf, double x_lift, double x_lan
           }
         }
         std::vector<double> path;
-        // A bound that asks it forward from where the walk begins on -- a front corner the stance
-        // holds up already, the level-in made standing -- asks no more than it can have walked by
-        // then.
         std::vector<Vec2d> within = bands;
         double most = x0;
-        for (int k = 0; k < num_s_; ++k) {
+        for (int k = 0; late && k < num_s_; ++k) {
           most += k > 0 ? up[k] : 0.0;
           within[k][0] = min(within[k].x(), most);
         }
@@ -9128,6 +9137,9 @@ std::string problem(const PlannerInput &in) {
                seat.height_cm, seat.x_range, seat.max_pitch_rad, seat.shift_speed_cm_s,
                seat.aft_speed_up_cm_s, seat.fore_slow_down_cm_s, seat.shift_accel_cm_s2)) {
     return "the robot's model has a number that is none";
+  }
+  if (const Vec2d &r = seat.x_range; seat.has && max(abs(r.x()), abs(r.y())) > kMostSeatCm) {
+    return text("the seat goes %.0f to %.0f cm fore and aft", r.x(), r.y());
   }
   const Terrain &t = in.terrain;
   if (!numbers(t.near_side.origin, t.near_side.gradient, t.far_side.origin, t.far_side.gradient,

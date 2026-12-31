@@ -2182,6 +2182,8 @@ void Executor::set_state(int leg, WheelState new_state, const std::string &why) 
     w.cap_released = false;
   }
   w.planting_for = 0.0;
+  w.near = false;
+  w.near_due = 0.0;
   w.touches = new_state == WheelState::LOADING ? w.touches + 1 : 0;
   w.touch_sure = w.touch_sure && new_state == WheelState::PLANTED;
   w.swing_low.reset();
@@ -3271,18 +3273,26 @@ const ExecMeasure &Executor::stand_in(const ExecMeasure &measure) {
 void Executor::from_where_they_stand(std::span<TerrainProbe> probes) const {
   const Terrain &terrain = m_->get_terrain();
   for (int i = 0; i < count(wheels_); ++i) {
-    if (wheels_[i].plane != 1 || wheels_[i].state != WheelState::PLANTED) {
+    // (On the way back out those that have yet to cross again stand on what was the far side.)
+    const bool far = wheels_[i].plane == 1;
+    if ((!far && !going_back_) || wheels_[i].state != WheelState::PLANTED) {
       continue;
     }
+    const Plane &surface = far ? terrain.far_side : terrain.near_side;
+    auto on_it = [&](const TerrainProbe &p) {
+      return p.leg == i && (terrain.distance_past_edge(p.xy) > 0.0) == far;
+    };
     double off = 0.0;
     for (const TerrainProbe &p : probes) {
-      if (p.leg == i && p.hit && abs(p.ahead_cm) < 1e-6 && is_finite(p.z) &&
-          terrain.distance_past_edge(p.xy) > 0.0) {
-        off = p.z - terrain.far_side.height_at(p.xy);
+      if (on_it(p) && p.hit && abs(p.ahead_cm) < 1e-6 && is_finite(p.z)) {
+        off = p.z - surface.height_at(p.xy);
       }
     }
     for (TerrainProbe &p : probes) {
-      if (p.leg == i && terrain.distance_past_edge(p.xy) > 0.0) {
+      // (Only what is nearer the surface for it: one reading that is off, taken from all the others,
+      // would have them off.)
+      const double z = p.z - surface.height_at(p.xy);
+      if (on_it(p) && (!p.hit || abs(z - off) < abs(z))) {
         p.z -= off;
         p.above_z -= off;
         p.below_z -= off;
@@ -3514,7 +3524,10 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
       }
       // Every wheel planted on it standing above it: it is higher than
       // detected.
-      if (planted_high_[plane].tick(standing[plane] >= kMinWheelsForBias &&
+      // (Not once every wheel is across: none of them is to land any more, and each stands where it
+      // found its ground.)
+      if (planted_high_[plane].tick(phase_ != ExecPhase::SETTLE &&
+                                        standing[plane] >= kMinWheelsForBias &&
                                         lowest_raw[plane] > limit,
                                     dt, kAttitudeFaultSeconds)) {
         fault(text("terrain not as detected: the %d wheels planted on the %s surface all stand at "
@@ -4650,9 +4663,18 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
     double aim = target;
     if (w.state == WheelState::PLANTING && t.touchdown_speed > 0.0f &&
         t.touchdown_speed < leg_speed) {
+      // The last of the way down only once the leg is about there, or it meets the ground at speed: a
+      // leg slower than its lag model is waited for while it comes. Not one that hangs a little over
+      // where it is sent and comes no nearer, nor long after it should be there; and once on its way
+      // down it goes on down.
       const double ground = target + pressed;
-      if (l.xz.y() - ground > touchdown_band_cm() + t.touchdown_speed * t.servo_lag_seconds) {
-        aim = max(target, ground + touchdown_band_cm());
+      const double about = touchdown_band_cm() + t.touchdown_speed * t.servo_lag_seconds;
+      const bool due = l.lag_z - ground <= about;
+      w.near_due += due ? dt : 0.0;
+      w.near = w.near || l.xz.y() - ground <= about ||
+               (due && (w.meas_vz > -kStallSpeedCmS || w.near_due > kLegNearSeconds));
+      if (!w.near) {
+        aim = max(target, min(ground + touchdown_band_cm(), w.cmd_z));
       }
     }
     track_trapezoid(w.cmd_z, w.cmd_vz, aim, speed, leg_accel, dt);
@@ -5576,6 +5598,9 @@ void Executor::tick_halted(const ExecMeasure &measure, LevelState &level, ExecCo
       // A landing is set down just to touch; one held where it met the
       // ground presses no further.
       w.halt_press_cm = min(m_->preload(i), kPlantProbeCm);
+      // (What the drive stance holds past the leg's reach, less its margin, is sent no further: its
+      // command never got to its target, and the robot was never at rest.)
+      w.target_z = clamp_to_reach(i, x, w.target_z);
       if (w.relift) {
         w.target_z = clamp_to_reach(i, x, swing_target(i, measure, here, w.z_top + swing_raise_));
         set_state(i, WheelState::CLEAR, "no ground where it was to land: lifted clear again");

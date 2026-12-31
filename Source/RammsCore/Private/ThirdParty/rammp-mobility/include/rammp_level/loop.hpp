@@ -1033,6 +1033,8 @@ private:
   /** How fast each leg's FOUND is forgotten (cm per cm travelled), as of when it last bore. */
   LegValues forget_per_cm_;
   FixedVector<bool, kMaxLegs> bearing_;
+  /** Each has borne ever since the first tick: the robot stands on it. */
+  FixedVector<bool, kMaxLegs> stood_on_;
   bool bears_ = false;
 };
 

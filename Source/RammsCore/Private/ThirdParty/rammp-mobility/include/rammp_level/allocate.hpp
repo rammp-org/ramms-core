@@ -57,6 +57,15 @@
  * span.
  */
 namespace rammp::level {
+/** How far a lifted leg is drawn up over its plane, for the ground under it to be left the clearance
+ *  it is to keep: the tuning's, or its stance's own where that is less (cm, 0 or more). */
+inline Real lifted_up(const LegReach &leg, Real min_lifted_clearance_cm) {
+  return leg.support ? 0.0
+                     : max(0.0, max(0.0, leg.ground_rise_cm) +
+                                    min(min_lifted_clearance_cm, leg.baseline_clearance_cm) -
+                                    leg.baseline_clearance_cm);
+}
+
 /**
  * Which legs stand: fills support, baseline_clearance_cm and carry_share of
  * every leg. A leg's wheel bottom is base_z - radius_cm; Low is the lowest of

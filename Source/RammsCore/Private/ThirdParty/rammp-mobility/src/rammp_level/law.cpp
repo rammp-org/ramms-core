@@ -209,8 +209,12 @@ bool limit_leg_steps(const Legs &legs, const LegValues &from, LegValues &in_out_
       count(legs) == 0) {
     return false;
   }
-  // A lifted leg let down is not the plane's business.
-  const auto counts = [&legs](int index, Real move) { return legs[index].support || move > 0.0; };
+  // A lifted leg let down is not the plane's business, nor is one drawn up off ground that is higher
+  // under it: the plane goes on, and it comes up after it at its own rate.
+  const auto counts = [&legs, &tuning](int index, Real move) {
+    const LegReach &leg = legs[index];
+    return leg.support || (move > 0.0 && lifted_up(leg, tuning.min_lifted_clearance_cm) <= 0.0);
+  };
   // Allocate's last resort: an offset never past the leg's travel.
   const auto within_travel = [&legs](int index, Real dz) {
     return clamp(dz, min(0.0, legs[index].min_z - legs[index].base_z),
@@ -292,13 +296,13 @@ bool limit_leg_steps(const Legs &legs, const LegValues &from, LegValues &in_out_
   for (int index = 0; index < count(legs); ++index) {
     const LegReach &leg = legs[index];
     Real move = (in_out_dz[index] - held - from[index]) * share;
-    // A lifted leg let down goes at its own rate, whatever the
-    // plane's: the rest of its way waits for the next steps.
+    // A lifted leg let down, or drawn up, goes at its own rate, whatever
+    // the plane's: the rest of its way waits for the next steps.
     bool own_pace = false;
     if (!counts(index, move) && leg.max_rate_cm_s > 0.0 && tuning.leg_rate_fraction > 0.0) {
       const Real most = tuning.leg_rate_fraction * leg.max_rate_cm_s * dt;
-      if (-move > most * (1.0 + kRounding)) {
-        move = -most;
+      if (abs(move) > most * (1.0 + kRounding)) {
+        move = sign(move) * most;
         own_pace = true;
         out_lifted_behind = true;
       }
@@ -498,6 +502,7 @@ Outputs Law::step(const Inputs &asked, Real in_dt, const Tuning &tuning, LawStat
     }
   }
   const int num_legs = count(in.legs);
+  const bool was_lost = state.loss_seconds >= tuning.measurement_loss_seconds;
   const Vec2 ref = tuning.level_reference_deg;
 
   // Other legs than last step's: nothing kept per leg means anything now.
@@ -708,6 +713,12 @@ Outputs Law::step(const Inputs &asked, Real in_dt, const Tuning &tuning, LawStat
   const bool baselines_moving =
       (legs_valid && LawImpl::baselines_moved(in, state)) || in.stance_changing;
 
+  // How far any leg is off its baseline by what the law asks of it.
+  Real offset_most_cm = 0.0;
+  for (const Real dz : state.last_dz) {
+    offset_most_cm = max(offset_most_cm, abs(dz));
+  }
+
   // ---- 2. The arbiter, and what it asks for ----
   ArbiterInputs ask;
   ask.enable = in.enable;
@@ -720,7 +731,7 @@ Outputs Law::step(const Inputs &asked, Real in_dt, const Tuning &tuning, LawStat
   ask.correction_zero = length(state.correction_deg) < kReleaseDoneDeg &&
                         abs(state.ride_cm) < kReleaseDoneCm &&
                         abs(state.seat_trim.get()) < kReleaseDoneDeg && !state.legs_behind &&
-                        held_most_cm < kReleaseDoneCm;
+                        held_most_cm < kReleaseDoneCm && offset_most_cm < kReleaseDropCm;
   ask.diverged = state.divergence.has_diverged();
   ask.stance_changing = in.stance_changing;
   const ArbiterStep arbiter = state.arbiter.tick(ask);
@@ -783,6 +794,12 @@ Outputs Law::step(const Inputs &asked, Real in_dt, const Tuning &tuning, LawStat
   case Action::FREEZE:
   case Action::NONE:
   default:
+    if (valid && was_lost && state.arbiter.has_offsets()) {
+      // The attitude is back, on its way out of the correction for want of it: the ground it knows is
+      // from before that, and steering for it reads as a divergence.
+      LawImpl::cold_resume(state, in, achieved_deg, valid, tuning);
+      wanted_set = true;
+    }
     break;
   }
 
@@ -901,6 +918,13 @@ Outputs Law::step(const Inputs &asked, Real in_dt, const Tuning &tuning, LawStat
         }
       }
     }
+    // (A carried pair is one leg of two wheels: the roll taken out of the base has one of them lower.)
+    for (int index = 0; index < count(legs); ++index) {
+      if (!legs[index].support && has(in.stance_pair_half_track_cm, index)) {
+        legs[index].ground_rise_cm += max(0.0, in.stance_pair_half_track_cm[index]) *
+                                      tan(deg_to_rad(abs(state.correction_deg.y())));
+      }
+    }
     ClearInputs seen;
     seen.ground_deg = state.ground.get();
     seen.ground_known = dt > 0.0 && valid && !wanted_set && !baselines_moving && seen_before &&
@@ -915,6 +939,14 @@ Outputs Law::step(const Inputs &asked, Real in_dt, const Tuning &tuning, LawStat
     seen.body_trust = state.ground.get_trust();
     state.clear.tick(legs, seen, tuning.min_lifted_clearance_cm, dt);
     state.clear.apply(legs);
+    if (!active && length(state.correction_deg) < kReleaseDoneDeg) {
+      // (Given back: a carried wheel drawn up off the ground is let down before the release is over,
+      // not dropped with it.)
+      state.clear.reset();
+      for (LegReach &leg : legs) {
+        leg.ground_rise_cm = 0.0;
+      }
+    }
   } else if (now != State::HOLDING) {
     state.clear.reset();
   }

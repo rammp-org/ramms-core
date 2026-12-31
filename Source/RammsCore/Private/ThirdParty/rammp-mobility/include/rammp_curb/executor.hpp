@@ -369,6 +369,8 @@ constexpr double kStallCm = 0.4;
  */
 constexpr double kStallSpeedCmS = 1.0;
 constexpr double kStallFilterSeconds = 0.05;
+/** A landing leg that by its lag model is about down (tick_ahead) is waited for this long (s). */
+constexpr double kLegNearSeconds = 0.2;
 /**
  * How far ahead (cm of travel) reach_gate looks for the plan's chassis to
  * come down to a leg at its reach.
@@ -961,6 +963,10 @@ struct ExecWheel {
   Persist load_touch;
   PressWatch press;
   double planting_for = 0.0;
+  /** Landing: its leg is about down, or not waited for to be any longer; and for how long (s) it has
+   *  been due there. */
+  bool near = false;
+  double near_due = 0.0;
   bool late_logged = false;
   bool relift = false;
   bool drift_logged = false;

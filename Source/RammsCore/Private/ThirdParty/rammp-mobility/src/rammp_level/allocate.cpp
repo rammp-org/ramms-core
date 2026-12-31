@@ -158,28 +158,14 @@ Real support_high(const LegReach &leg, Real margin_cm) {
   return max(0.0, leg.max_z - margin_cm - leg.base_z);
 }
 
-/** The clearance a lifted leg is to keep: the tuning's, or its stance's own
- *  where that is less. */
-Real lifted_clearance(const LegReach &leg, Real min_lifted_clearance_cm) {
-  return min(min_lifted_clearance_cm, leg.baseline_clearance_cm);
-}
-
 /** The most a lifted leg may be asked to rise: its travel, and what of
- *  its stance's clearance it may lose (the constraint set's U_i) -- less
- *  what of its travel it needs, the ground under it higher than that. */
+ *  its stance's clearance it may lose (the constraint set's U_i). Not less
+ *  what of its travel it is drawn up by (lifted_up): that ground may be only
+ *  predicted, and the plane is not to be given up for it. */
 Real lifted_high(const LegReach &leg, Real min_lifted_clearance_cm) {
-  return max(0.0, max(0.0, leg.max_z - leg.base_z) + leg.baseline_clearance_cm -
-                      max(0.0, leg.ground_rise_cm) -
-                      lifted_clearance(leg, min_lifted_clearance_cm));
-}
-
-/** How far a lifted leg is drawn up over its plane, for the ground under it
- *  to be left the clearance it is to keep (cm, 0 or more). */
-Real lifted_up(const LegReach &leg, Real min_lifted_clearance_cm) {
-  return leg.support ? 0.0
-                     : max(0.0, max(0.0, leg.ground_rise_cm) +
-                                    lifted_clearance(leg, min_lifted_clearance_cm) -
-                                    leg.baseline_clearance_cm);
+  return max(0.0, leg.max_z - leg.base_z) +
+         max(0.0,
+             leg.baseline_clearance_cm - max(0.0, leg.ground_rise_cm) - min_lifted_clearance_cm);
 }
 
 /** One search's fixed part: the legs, the points, the whole plane
@@ -697,7 +683,7 @@ Allocation allocate(std::span<const LegReach> legs, std::span<const ClearancePoi
   const Real mean = AllocateImpl::mean_rise(legs, rise_of);
   for (const LegReach &leg : legs) {
     const Real want_cm = rise_of(leg.xy, leg.roll) - mean - out.height_cm +
-                         AllocateImpl::lifted_up(leg, problem.min_lifted_clearance_cm);
+                         lifted_up(leg, problem.min_lifted_clearance_cm);
     // The last resort, and a lifted leg's quiet stop: never past the
     // travel, never pulled back from where the baseline already is.
     out.dz.push_back(

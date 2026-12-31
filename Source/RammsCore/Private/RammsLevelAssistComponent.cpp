@@ -18,6 +18,7 @@
 #include "RammsRobotBaseComponent.h"
 #include "RammsRobotControlSurfaceComponent.h"
 #include "RammsSeatMechanismController.h"
+#include <limits>
 
 DEFINE_LOG_CATEGORY_STATIC(LogRammsLevel, Log, All);
 
@@ -538,10 +539,15 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 	}
 	else
 	{
-		// A leg whose joints do not make a height: the law holds what it has,
-		// on the legs as they last read.
+		// A leg whose joints do not make a height: the law is told so (a leg
+		// that is no number) and holds what it has. Not as if it were the
+		// attitude that is gone: that has it walk the correction out, on legs
+		// that nobody knows where they are.
 		R.Legs = R.LastLegs;
-		In.attitude_valid = false;
+		if (R.Legs.Num() > 0)
+		{
+			R.Legs[0].base_z = std::numeric_limits<double>::quiet_NaN();
+		}
 	}
 	// --- a taker that was yielded to ---
 	// It holds the legs from its YieldTo until it hands back, or until its
@@ -601,6 +607,12 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 	FVector2D CentreXY = FVector2D::ZeroVector;
 	In.stance_centre = bLegs && R.Plant->StanceCentre(CentreXY);
 	In.stance_centre_xy = ToLaw(CentreXY);
+	FLegValues PairHalfTracks;
+	if (bLegs)
+	{
+		R.Plant->PairHalfTracks(PairHalfTracks);
+	}
+	In.stance_pair_half_track_cm = PairHalfTracks;
 
 	// --- the rider's stick: off centre wakes a robot at rest ---
 	if (const URammsRobotControlSurfaceComponent* Surface = URammsRobotControlSurfaceComponent::FindGoverningSurface(this))
@@ -696,6 +708,13 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 		{
 			In.asked_speed_cm_s = FMath::Max(In.asked_speed_cm_s, static_cast<double>(Asked));
 		}
+	}
+
+	if (!In.attitude_valid && In.asked_speed_cm_s >= 0.0)
+	{
+		// No reading of where the chassis is: its last speed says nothing of
+		// how far it has gone since. What its drive is asked for does.
+		In.speed_cm_s = In.asked_speed_cm_s * FMath::Clamp(R.Last.speed_scale, 0.0, 1.0);
 	}
 
 	In.enable = R.bSwitch && R.CannotLevel.IsEmpty();

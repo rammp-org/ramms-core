@@ -169,6 +169,10 @@ namespace RammsLevel
 		 */
 		virtual bool StanceCentre(FVector2D& OutXY) const { return false; }
 
+		/** Each leg's half track (cm) where it is a pair of wheels, 0 where it is one: the lower wheel of a carried pair is
+		 *  kept clear of ground that falls across the robot (FInputs::stance_pair_half_track_cm). Empty: none is. */
+		virtual void PairHalfTracks(FLegValues& OutCm) const { OutCm.clear(); }
+
 		/** The underside points the law keeps clear of the ground, each asking
 		 *  Tuning.MinBellyClearanceCm. */
 		virtual void ClearancePoints(const FTuning& Tuning, FPlantPoints& OutPoints) const = 0;

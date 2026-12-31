@@ -85,6 +85,8 @@ constexpr Real kTiltArrivedRateDegPerSec = 0.5;
  *  was a millimetre, and a raised leg's crank dropped by it at once). */
 constexpr Real kReleaseDoneDeg = 0.001;
 constexpr Real kReleaseDoneCm = 0.001;
+/** ...with no leg further than this (cm) off its baseline: what is left is dropped in one step. */
+constexpr Real kReleaseDropCm = 0.01;
 /** A closed-loop release that has not brought the wanted tilt to the
  *  ground's in this long (s) finishes open loop. */
 constexpr Real kReleaseMaxSeconds = 6.0;
