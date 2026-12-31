@@ -5197,16 +5197,26 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
     }
   }
   limit(stop_cap, ExecTerm::PLANNED_STOP);
-  // A far side seen to end: no wheel comes nearer its end than kFarEndCm, however long the rest of
-  // the crossing takes (the seat home, the legs into the stance it finishes in), which it then does
-  // standing -- but where the plan ends at the earliest.
+  // A far side seen to end: no wheel comes nearer its end than kFarEndCm. Slowed for it from when the
+  // first is across, but not short of where the last takes its load; and once they all have, however
+  // long the rest takes (the seat home, the legs into the stance it finishes in), where the plan's
+  // own end is too far it finishes where it can stop, as where the rider lets go.
   if (const Terrain &ground = m_->get_terrain();
-      phase_ == ExecPhase::SETTLE && ground.far_depth_observed) {
+      ground.far_depth_observed && phase_ != ExecPhase::DONE &&
+      any_of(wheels_, [](const ExecWheel &w) { return w.plane == 1; })) {
     double room = std::numeric_limits<double>::max();
+    double last_loaded = 0.0;
     for (int i = 0; i < count(wheels_); ++i) {
       room = min(room, ground.far_depth_cm - kFarEndCm - m_->radius(i) - wheels_[i].past_edge_cm);
+      last_loaded = max(last_loaded, plan_.wheels[i].s_loaded);
     }
-    room = max(0.0, max(room / cos, s_end_ + 0.5 - s_));
+    room = max(0.0, room / cos);
+    if (phase_ == ExecPhase::SETTLE && room < s_end_ - s_ && !finish_in_place_ && !steering_) {
+      finish_in_place(text("the far side ends %.0f cm past the edge", ground.far_depth_cm));
+    }
+    if (!finish_in_place_) {
+      room = max(room, (phase_ == ExecPhase::SETTLE ? s_end_ : last_loaded) + 0.5 - s_);
+    }
     limit(braking_speed(lag_braking_distance(static_cast<float>(min(room, 1.0e4)),
                                              static_cast<float>(v_hat_), kDriveLagSeconds),
                         t.deceleration),
