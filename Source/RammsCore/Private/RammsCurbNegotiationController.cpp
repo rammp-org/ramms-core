@@ -389,6 +389,10 @@ namespace
 	/** Looks again on the approach in a row that find a surface further off
 	 *  than TerrainMismatchCm before the terrain is not as detected. */
 	constexpr int32 LookMismatchLooks = 3;
+	/** ...and how far past the limits a curb is taken on within they may find it: the step (cm), the slopes and the
+	 *  approach (deg). */
+	constexpr float LookAgainStepCm = 1.0f;
+	constexpr float LookAgainDeg = 1.0f;
 	/** After such a look, or one that finds nothing to use, the robot is braked and the next comes this soon (s)... */
 	constexpr double LookInDoubtSeconds = 0.1;
 	/** ...and it is waited for this long (s, the stick held forward) before the terrain is not as detected: somebody
@@ -9201,6 +9205,14 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 	rammp::curb::TerrainFitInput In;
 	In.set_tuning(RammsCurb::ToLib(Tuning));
 	In.check_wheels = bBeforeStart;
+	if (!bBeforeStart)
+	{
+		// (What was taken on at a limit is not in doubt for reading a little past it from nearer by.)
+		In.max_step_height_cm += LookAgainStepCm;
+		In.min_step_height_cm = FMath::Max(0.0f, In.min_step_height_cm - LookAgainStepCm);
+		In.max_surface_slope_deg += LookAgainDeg;
+		In.max_approach_deg += LookAgainDeg;
+	}
 	FVector	  FrontPivots = FVector::ZeroVector, RearPivots = FVector::ZeroVector;
 	FVector2D PivotSum = FVector2D::ZeroVector;
 	int32	  NF = 0, NR = 0;
