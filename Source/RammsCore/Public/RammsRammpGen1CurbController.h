@@ -608,6 +608,9 @@ private:
 	// Primitives: lift moves (synchronised ramps), touchdowns, driving.
 	void StartMove(const TMap<int32, float>& Goals, float SettleSeconds);
 	bool StartHeights(const TArray<TPair<ESupport, float>>& HeightsCm, float SettleSeconds);
+	/** A lifted pair whose move has ended short of clear of the upper level -- the lifts that carry the robot meanwhile have
+	 *  sagged (a heavy rider, a grade) -- sent on up by what is wanting. False: it is clear, or has no further to go. */
+	bool RaisedFurther(ESupport S);
 	bool Moving() const;
 	void StartTouchdown(ESupport Support, float LevelZ);
 	bool StepTouchdown(float Dt);
@@ -821,6 +824,13 @@ private:
 	float PhaseSeconds = 0.0f;
 	bool  bLevel = false; // trim the rear lift against the pitch
 	float RearTrimRad = 0.0f;
+	/** How the road lies along the robot (rad, nose up), as read with all of it on the near level and then on the far:
+	 *  what the chassis is trimmed to. */
+	float GroundPitchRad = 0.0f;
+	void  ReadGroundPitch();
+	/** Twice how far (cm) off the level a wheel comes down to the ground under it may be, that far past the edge: half the
+	 *  step, and more for a road that rises or falls. */
+	float LandingWindowCm(float PastEdgeCm) const;
 
 	// The rolling crossing.
 	bool		bBlended = false; // this crossing rolls (Style Blended, the front omni wheels powered)
