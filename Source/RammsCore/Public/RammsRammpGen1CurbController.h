@@ -641,6 +641,10 @@ private:
 	float							   TranslatorReachCm() const;
 	bool							   IsCrossing() const;
 	bool							   DriveWheelsLoaded();	   // both down on the ground under them, taking load
+	/** Whether both bear load, where the backend says what the robot stands on (false: it does not say). */
+	bool ReadDriveWheelLoads(bool& bOutLoaded) const;
+	/** The backend says that they do not both. */
+	bool							   DriveWheelsBearNothing() const;
 	bool							   FrontOffGround() const; // both front omni wheels clear of the ground under them
 	void							   StopLevelling();		   // the rear's levelling trim into its lift's command, and off
 

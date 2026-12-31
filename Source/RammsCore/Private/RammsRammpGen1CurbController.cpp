@@ -720,7 +720,7 @@ void URammsRammpGen1CurbController::SetDriveModeActive(bool bActive)
 	{
 		// (Taken from it by hand with the drive wheels up, or down but not yet carrying load: the front hubs, all that
 		// holds the robot, stay held until they do, as after a power loss.)
-		bHubsUntilDown |= bPowered && (bHoldUntilDown || (IsCrossing() && (bDriveWheelsUp || !DriveWheelsLoaded())));
+		bHubsUntilDown |= bPowered && (bHoldUntilDown || (IsCrossing() && (bDriveWheelsUp || DriveWheelsBearNothing())));
 		if (IsCrossing())
 		{
 			if (Meter.IsValid())
@@ -1388,7 +1388,7 @@ void URammsRammpGen1CurbController::Finish(bool bAborted, const FString& Why)
 	// it), that mode would hold nothing that carries load: it holds on the front omni wheels' hubs until the
 	// operator has the drive wheels down. (Down but not yet carrying load, as a touchdown begins to press, they hold
 	// nothing either.)
-	bHoldUntilDown = bDriveWheelsUp || (bAborted && bPowered && !DriveWheelsLoaded());
+	bHoldUntilDown = bDriveWheelsUp || (bAborted && bPowered && DriveWheelsBearNothing());
 	bHoldContact[0] = bHoldContact[1] = false;
 	HoldWheels(bHoldUntilDown);
 	ArmAxes.Reset(); // the arm is the operator's again once the hold lapses
@@ -3532,20 +3532,33 @@ bool URammsRammpGen1CurbController::IsCrossing() const
 	return Phase != ERammsRammpGen1CurbPhase::Idle && Phase != ERammsRammpGen1CurbPhase::Done && Phase != ERammsRammpGen1CurbPhase::Aborted;
 }
 
+bool URammsRammpGen1CurbController::ReadDriveWheelLoads(bool& bOutLoaded) const
+{
+	const FName			Wheels[2] = { Config.DriveLeft, Config.DriveRight };
+	FRammsGroundSupport Ground;
+	if (!Base || !Base->GetGroundSupport(Wheels, 0.1f, Ground) || Ground.Wheels.Num() != 2 || !(Ground.MassKg > 0.0f))
+	{
+		return false;
+	}
+	const double Share = 0.05 * Ground.MassKg * 9.81;
+	bOutLoaded = Ground.Wheels[0].bBearing && Ground.Wheels[0].NormalForceN > Share && Ground.Wheels[1].bBearing && Ground.Wheels[1].NormalForceN > Share;
+	return true;
+}
+
+bool URammsRammpGen1CurbController::DriveWheelsBearNothing() const
+{
+	bool bLoaded = true;
+	return ReadDriveWheelLoads(bLoaded) && !bLoaded;
+}
+
 bool URammsRammpGen1CurbController::DriveWheelsLoaded()
 {
 	// Read from the robot where the backend says what it stands on: each drive wheel bearing a twentieth of its weight
 	// or more -- however the wheels came down (set down by hand with the lift controls, at a rate this tick never saw
 	// them touch at).
-	if (Base)
+	if (bool bLoaded = false; ReadDriveWheelLoads(bLoaded))
 	{
-		const FName			Wheels[2] = { Config.DriveLeft, Config.DriveRight };
-		FRammsGroundSupport Ground;
-		if (Base->GetGroundSupport(Wheels, 0.1f, Ground) && Ground.Wheels.Num() == 2 && Ground.MassKg > 0.0f)
-		{
-			const double Share = 0.05 * Ground.MassKg * 9.81;
-			return Ground.Wheels[0].bBearing && Ground.Wheels[0].NormalForceN > Share && Ground.Wheels[1].bBearing && Ground.Wheels[1].NormalForceN > Share;
-		}
+		return bLoaded;
 	}
 	// Else each on the ground under it and lowered on past where it first met it by half the preload: carrying load,
 	// not hovering a few millimetres over it.
