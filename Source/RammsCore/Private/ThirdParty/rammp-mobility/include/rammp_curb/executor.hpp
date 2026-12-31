@@ -2085,6 +2085,9 @@ struct ExecDryRunResult {
    */
   double level_in_begun_seconds = -1.0;
   double seat_shifted_to_height_cm = 0.0;
+  /** How fast (cm/s) the seat's fore/aft command moved in the last tick: at Done, what it is stopped
+   *  from by a drive mode that keeps the seat where it finds it. */
+  double seat_last_cm_s = 0.0;
   /**
    * Ticks the plan had a margin of its own where the robot was (ExecDiag::plan_margin): in the
    * approach (the drive stance, not a planned pose: none), and after it.

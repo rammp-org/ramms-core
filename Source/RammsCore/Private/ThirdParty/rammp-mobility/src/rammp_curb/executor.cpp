@@ -498,6 +498,12 @@ bool finish_centre_lead_on() { return setting_finish_centre_lead.get() != 0; }
 
 constexpr double kSeatSettleCm = 2.0;
 /**
+ * ...and its command no faster than this (cm/s): what the crossing hands the
+ * robot to keeps the seat where it finds it, and stopped dead at 20 cm/s with
+ * its rider on it, it lifted the rear wheels.
+ */
+constexpr double kSeatSettleCmS = 2.0;
+/**
  * With the centre hand-off (up or down a curb): a carrying centre wheel walks aft up to this
  * much (cm/s) faster than kMaxAftWalkPerCm of the chassis' speed (so that it
  * is not stuck at rest, and its command can lead the loaded 5-bar's lag);
@@ -5464,7 +5470,7 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
               : (finish_in_place_ ? here.seat_x
                                   : (plan_.seat_planned ? plan_.seat_end_x : between(s_).seat_x));
       const bool seat_there =
-          abs(seat_cmd_x_ - seat_end) <= kSeatSettleCm &&
+          abs(seat_cmd_x_ - seat_end) <= kSeatSettleCm && abs(seat_cmd_rate_) <= kSeatSettleCmS &&
           (!measure.seat.valid || abs(measure.seat.pivot.x() - seat_end) <= kSeatSettleCm);
       if (!seat_there) {
         settled = false;
@@ -5973,6 +5979,7 @@ ExecDryRunResult exec_dry_run(const PlannerInput &from_in, const CurbSchedule &f
   double seat_sim_x =
       seat && count(plan.samples) > 0 ? plan.samples[0].seat_x + options.seat_start_off_cm : 0.0;
   double seat_first_cmd_x = seat_sim_x;
+  double seat_last_cmd_x = seat_sim_x;
   double way = 1.0; // (-1: seen from its other end)
   RobotModel true_model = options.true_model ? *options.true_model : in.model;
   auto measure_now = [&]() {
@@ -6243,8 +6250,10 @@ ExecDryRunResult exec_dry_run(const PlannerInput &from_in, const CurbSchedule &f
       // (The seat's fore/aft against its first command while it is on its way to the plan's
       // height.)
       if (first_tick) {
-        seat_first_cmd_x = cmd.seat_x;
+        seat_first_cmd_x = seat_last_cmd_x = cmd.seat_x;
       }
+      out.seat_last_cm_s = dt > 0.0 ? abs(cmd.seat_x - seat_last_cmd_x) / dt : 0.0;
+      seat_last_cmd_x = cmd.seat_x;
       if (meas.seat_to_height) {
         out.seat_shifted_to_height_cm =
             max(out.seat_shifted_to_height_cm, abs(cmd.seat_x - seat_first_cmd_x));

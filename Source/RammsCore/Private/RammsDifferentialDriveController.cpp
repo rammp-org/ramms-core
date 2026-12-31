@@ -280,12 +280,7 @@ void URammsDifferentialDriveController::TickComponent(float DeltaTime, ELevelTic
 	// loaded wheel, would spin it), and not on a carry's first tick, which is
 	// its operator's to be heard on. The input off centre lets go, the holding
 	// torque fading into the control mode's.
-	// (Held for its stance while the robot rolls on them, handed over on the move at the end of a curb crossing: they are down
-	// already, and brake it as ever. The brakes closed on it at 65 cm/s, stopped it by a third within two frames, and it rocked
-	// up onto them.)
-	bRollsInStance = bHeldForStance && (bRollsInStance || FMath::Min(FMath::Abs(LeftWheelState.LinearVelocity), FMath::Abs(RightWheelState.LinearVelocity)) > ParkingBrakeSpeed);
-	const bool bStanceWaits = bHeldForStance && !bRollsInStance;
-	const bool bHold = bDriveModeActive && bHoldWhenIdle && bCanHold && RammsDrive::HoldWhenIdleEnabled() && !bStanceWaits
+	const bool bHold = bDriveModeActive && bHoldWhenIdle && bCanHold && RammsDrive::HoldWhenIdleEnabled() && !bHeldForStance
 		&& !IsOperatorCommanding() && !bCarryGrace && T - FirstTickTime >= RammsDrive::SpawnSettleSeconds;
 	if (!bHold && !(bHoldInactive && !bDriveModeActive) && (HoldLeft->bActive || HoldRight->bActive))
 	{
@@ -295,7 +290,7 @@ void URammsDifferentialDriveController::TickComponent(float DeltaTime, ELevelTic
 	// wheels' brakes instead once the robot has slowed at centre, under the
 	// same conditions the hold has; driving releases them first.
 	const bool bWantPark = bDriveModeActive && bHoldWhenIdle && !bCanHold && UsesBase() && RammsDrive::HoldWhenIdleEnabled()
-		&& !bStanceWaits && !IsOperatorCommanding() && !bCarryGrace && T - FirstTickTime >= RammsDrive::SpawnSettleSeconds;
+		&& !bHeldForStance && !IsOperatorCommanding() && !bCarryGrace && T - FirstTickTime >= RammsDrive::SpawnSettleSeconds;
 	// A torque hold closes the brakes where there are some (HasHoldBrakes) and
 	// keeps them closed for as long as it holds. Before it can hold -- the
 	// robot being put down at its spawn, its wheels going down (HoldForStance)
@@ -308,7 +303,7 @@ void URammsDifferentialDriveController::TickComponent(float DeltaTime, ELevelTic
 	// ramms.Drive.HoldBrakes 0.
 	const bool bHoldBrakes = bCanHold && HasHoldBrakes();
 	const bool bBrakeUntilHeld = bHoldBrakes && bDriveModeActive && bHoldWhenIdle && RammsDrive::HoldWhenIdleEnabled() && !IsOperatorCommanding()
-		&& !bCarryGrace && (bStanceWaits || T - FirstTickTime < RammsDrive::SpawnSettleSeconds);
+		&& !bCarryGrace && (bHeldForStance || T - FirstTickTime < RammsDrive::SpawnSettleSeconds);
 	const bool bHeldOnBrakes = bHoldBrakes && (bHold || bBrakeUntilHeld || (bHoldInactive && !bDriveModeActive));
 	if (!bWantPark)
 	{

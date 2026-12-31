@@ -701,8 +701,6 @@ private:
 	bool bDriveModeActive = true;
 	/** HoldForStance: its wheels are still going down. */
 	bool bHeldForStance = false;
-	/** ...but the robot rolled on them when it was handed over, or since: they are down, and brake it. */
-	bool bRollsInStance = false;
 	/** The drive wheels' parking brakes are engaged (ParkingBrakeSpeed). */
 	bool bParkingBrake = false;
 	/** Forward tread speed (cm/s) when the robot was let go to park, signed;
