@@ -985,6 +985,7 @@ void Clearance::tick(std::span<const LegReach> legs, const ClearInputs &in,
     forget_per_cm_.assign(num, max(0.0, tuning.bear_forget_cm_per_cm));
     bearing_.assign(num, false);
     stood_on_.assign(num, true);
+    clear_seconds_.assign(num, kStoodOnClearSeconds); // clear on the first tick: carried
     bears_ = false;
   }
   if (dt <= 0.0) {
@@ -1122,8 +1123,12 @@ void Clearance::tick(std::span<const LegReach> legs, const ClearInputs &in,
                      leg.load_n >= tuning.bear_min_n && leg.load_n >= tuning.bear_share * total_n;
     // (One that bears from the start, before anything was asked of it, is not carried: the robot
     // stands on it, higher than on the others -- astride a step, or levelled on a slope already. It
-    // is one once it has been clear of the ground.)
-    stood_on_[index] = stood_on_[index] && now;
+    // is one once it has been clear of the ground, for a moment. A load that is not believed, the
+    // base rocking as it drives off or brakes, says nothing of that.)
+    if (in.body_trust >= tuning.bear_min_trust && leg.load_n >= 0.0) {
+      clear_seconds_[index] = now ? 0.0 : clear_seconds_[index] + dt;
+      stood_on_[index] = stood_on_[index] && clear_seconds_[index] < kStoodOnClearSeconds;
+    }
     if (stood_on_[index]) {
       found_cm_[index] = 0.0;
       continue;

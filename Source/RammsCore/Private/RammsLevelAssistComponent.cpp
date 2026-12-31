@@ -96,7 +96,9 @@ namespace RammsLevel
 		/** level.assist, and the rider's preferred tilt (deg). */
 		bool	  bSwitch = false;
 		/** The time since the last step it was not worth taking (switched off; s). */
-		double	  IdleSeconds = 0.0;
+		double IdleSeconds = 0.0;
+		/** How far it can have gone since the last reading of the chassis, by what its drive was asked for (cm). */
+		double	  UnreadCm = 0.0;
 		FVector2D PreferenceDeg = FVector2D::ZeroVector;
 		/** This component holds the base's command offset layer. */
 		bool bClaimed = false;
@@ -510,7 +512,9 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 			const double Since = R.Motion.tick(ToLaw(Attitude.Position), ToLaw(Attitude.Heading), bStamped ? Attitude.TimeSeconds : R.TickSeconds);
 			// Readings whose time ran backwards are of a simulation that was
 			// reset; a robot far from where it was, of one put elsewhere.
-			R.bColdReset |= R.Motion.ran_backwards() || R.Motion.moved_cm() > PoseJumpCm + 2.0 * SpeedBefore * FMath::Max(0.0, Since);
+			// (By the speed it last had, or, that not read meanwhile, by what its drive was asked for: UnreadCm.)
+			R.bColdReset |= R.Motion.ran_backwards() || R.Motion.moved_cm() > PoseJumpCm + 2.0 * FMath::Max(SpeedBefore * FMath::Max(0.0, Since), R.UnreadCm);
+			R.UnreadCm = 0.0;
 			// (After a step that had no reading the law has already been
 			// stepped through the clock's time meanwhile: this one is too.)
 			if (bStamped && bHadReading && R.bReadLastStep && ClockDt > 0.0)
@@ -715,6 +719,10 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 		// No reading of where the chassis is: its last speed says nothing of
 		// how far it has gone since. What its drive is asked for does.
 		In.speed_cm_s = In.asked_speed_cm_s * FMath::Clamp(R.Last.speed_scale, 0.0, 1.0);
+	}
+	if (!In.attitude_valid)
+	{
+		R.UnreadCm += FMath::Abs(In.speed_cm_s) * FMath::Max(0.0, Dt);
 	}
 
 	In.enable = R.bSwitch && R.CannotLevel.IsEmpty();

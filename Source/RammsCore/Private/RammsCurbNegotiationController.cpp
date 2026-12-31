@@ -389,8 +389,11 @@ namespace
 	/** Looks again on the approach in a row that find a surface further off
 	 *  than TerrainMismatchCm before the terrain is not as detected. */
 	constexpr int32 LookMismatchLooks = 3;
-	/** After such a look the next comes this soon (s). */
+	/** After such a look, or one that finds nothing to use, the robot is braked and the next comes this soon (s)... */
 	constexpr double LookInDoubtSeconds = 0.1;
+	/** ...and it is waited for this long (s, the stick held forward) before the terrain is not as detected: somebody
+	 *  passing has gone by then, and the rider has had the time to let go or to pull back. */
+	constexpr double LookDoubtMostSeconds = 2.0;
 
 	/** A leg commanded this far (cm) from where it began has moved. */
 	constexpr float LegMovedCm = 0.05f;
@@ -4320,6 +4323,7 @@ void URammsCurbNegotiationController::StartCrossingCommon(const FRammsCurbProfil
 	bRiderSeatRestored = false;
 	LookMismatches = 0;
 	LookFailures = 0;
+	LookDoubtSeconds = 0.0;
 	LastLookSeconds = -1.0;
 	UnmeasuredSeconds = 0.0f;
 	MeasureWatch->reset();
@@ -7811,7 +7815,11 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	// kRedetectEveryCm, and re-plan off the game thread when it has moved; for as
 	// long as the far side is unconfirmed, too. (Not once it is cancelled, only the stick to be let go: StepStick.)
 	const bool bCancelled = !CancelledWhy.IsEmpty();
-	if (bTerrainDetected && !bCancelled && !IsBackingOut() && (!Executor->has_crossing_begun() || bFarDepthPending))
+	const auto IsBrakedForLook = [this, bCancelled]() { return IsLookInDoubt() && !bCancelled && !IsBackingOut(); };
+	LookDoubtSeconds = IsBrakedForLook() ? LookDoubtSeconds + (bStickPaused ? 0.0 : DeltaTime) : 0.0;
+	// (And on while the robot can still stop short of the edge, though wheels it holds up are on their way over by name and
+	// the plan stands: for what comes in its way.)
+	if (bTerrainDetected && !bCancelled && !IsBackingOut() && (Executor->can_stop_short() || bFarDepthPending))
 	{
 		LookAgain(false);
 		if (!IsNegotiating())
@@ -7861,8 +7869,10 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	{
 		// Braked for as long as the last look had something in the way, or no terrain to go by: it would be driven into on
 		// the way to the third.
-		Executor->set_external_cap(IsLookInDoubt() && !bCancelled && !IsBackingOut() ? 0.0 : TNumericLimits<double>::Max());
+		Executor->set_external_cap(IsBrakedForLook() ? 0.0 : TNumericLimits<double>::Max());
 	}
+	// (And no wheel lifts meanwhile, as where the rider lets go.)
+	const bool bBrakedForLook = IsBrakedForLook();
 
 	// The executor: wheel states, leg commands, the speed -- and its runtime
 	// checks, on the terrain traced ahead of and under every wheel.
@@ -7871,7 +7881,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	GatherExecMeasure(DeltaTime, M);
 	RecordDebugProbes(M);
 	rammp::curb::ExecCommand Cmd;
-	Executor->set_operator(StickScale, bStickPaused, StickTurn);
+	Executor->set_operator(StickScale, bStickPaused || bBrakedForLook, StickTurn);
 	const bool bWasSteering = Executor->is_steering();
 	Executor->tick(M, *Level, Cmd);
 	if (Cmd.steering || bWasSteering)
@@ -7976,6 +7986,11 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	{
 		Status = StickWhy;
 	}
+	else if (bBrakedForLook && Executor->get_phase() != rammp::curb::ExecPhase::HALTED)
+	{
+		Status = FString::Printf(TEXT("Waiting: something is in the way, or the ground ahead is not as it was found%s"),
+			LookFailures > 0 ? *FString::Printf(TEXT(" (%s)"), *LastLookFailure) : TEXT(""));
+	}
 	const bool bHandBackWait = IsHandBackWaiting();
 	if (bHandBackWait)
 	{
@@ -8009,7 +8024,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	// the base over them.
 	float	   WheelSpeed = DriveSpeed;
 	const auto ExecPhase = Executor->get_phase();
-	const bool bStickStopped = bStickPaused || bFinishingInPlace || bHandBackWait;
+	const bool bStickStopped = bStickPaused || bFinishingInPlace || bHandBackWait || bBrakedForLook;
 	const bool bStill = CVarRammsCurbRestHold.GetValueOnGameThread() != 0 && Telemetry && Telemetry->motion.has_sample() && Way() * Cmd.drive_speed <= 0.0
 		&& (ExecPhase == rammp::curb::ExecPhase::PREPARE || ExecPhase == rammp::curb::ExecPhase::CROSS || ExecPhase == rammp::curb::ExecPhase::HOLD
 			|| (bStickStopped
@@ -8039,7 +8054,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	// level-in done or not begun -- for kPauseHoldSeconds: every wheel held
 	// where it stands, braked where it has a brake, until the stick takes the
 	// robot on.
-	bool bQuiet = (bStickPaused || bHandBackWait) && bStill && Telemetry->motion.is_full()
+	bool bQuiet = (bStickPaused || bHandBackWait || bBrakedForLook) && bStill && Telemetry->motion.is_full()
 		&& FMath::Abs(Telemetry->motion.get_speed()) < rammp::curb::kStopSpeedCmS && (!Executor->has_level_in_begun() || Level->levelled);
 	for (const rammp::curb::ExecWheel& W : Executor->get_wheels())
 	{
@@ -9301,7 +9316,7 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 
 bool URammsCurbNegotiationController::IsLookInDoubt() const
 {
-	return bPerWheelCrossing && (LookFailures > 0 || LookMismatches > 0) && Executor && !Executor->has_crossing_begun();
+	return bPerWheelCrossing && (LookFailures > 0 || LookMismatches > 0) && Executor && Executor->can_stop_short();
 }
 
 void URammsCurbNegotiationController::LookAgain(bool bForce)
@@ -9330,6 +9345,10 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 	// the look does not check it does; and it measures the far depth without
 	// judging it, which is the verdict below.
 	const bool		  bBeforeLift = bPerWheelCrossing ? (Executor && !Executor->has_crossing_begun()) : StepIndex <= 1;
+	// (With the wheels the drive stance holds up on their way over by name, the robot can still stop short: what comes in its
+	// way counts as before, though the plan stands. The per-axle gait does not wait.)
+	const bool		  bCanStop = bPerWheelCrossing ? (Executor && Executor->can_stop_short()) : StepIndex <= 1;
+	const bool		  bWaitedOut = !bPerWheelCrossing || LookDoubtSeconds >= LookDoubtMostSeconds;
 	FRammsCurbTerrain Seen;
 	FString			  Why;
 	if (!DetectTerrain(/*bBeforeStart=*/false, Seen, Why, nullptr))
@@ -9339,9 +9358,9 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 			Note(FString::Printf(TEXT("looked again and found nothing to use (%s); keeping the terrain it has"), *Why));
 			LastLookFailure = Why;
 		}
-		// One such look is a glitch; one after another, there is something it cannot cross, or it no longer sees what it
-		// is about to.
-		if (bBeforeLift && ++LookFailures >= LookMismatchLooks)
+		// One such look is a glitch; one after another, for as long as somebody takes to pass, there is something it
+		// cannot cross, or it no longer sees what it is about to.
+		if (bCanStop && ++LookFailures >= LookMismatchLooks && bWaitedOut)
 		{
 			Finish(ERammsCurbPhase::Faulted,
 				FString::Printf(TEXT("terrain not as detected: looking again on the approach, %d times in a row, %s"), LookFailures, *Why));
@@ -9359,11 +9378,11 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 	if (Change.max_cm() > rammp::curb::kRedetectRejectCm + rammp::curb::kTerrainToleranceCm || Change.max_deg() > rammp::curb::kRedetectRejectDeg)
 	{
 		Note(FString::Printf(TEXT("looked again and threw it away: it moved %s"), *RammsCurb::FromLib(Change.describe())));
-		if (bPerWheelCrossing && Change.max_cm() > Tuning.TerrainMismatchCm + rammp::curb::kTerrainToleranceCm)
+		if (bPerWheelCrossing && bCanStop && Change.max_cm() > Tuning.TerrainMismatchCm + rammp::curb::kTerrainToleranceCm)
 		{
 			++LookMismatches;
 			LookMismatchCm = FMath::Max(LookMismatchCm, Change.max_cm());
-			if (LookMismatches >= LookMismatchLooks)
+			if (LookMismatches >= LookMismatchLooks && bWaitedOut)
 			{
 				Finish(ERammsCurbPhase::Faulted,
 					FString::Printf(TEXT("terrain not as detected: looking again on the approach, %d times in a row, the terrain was %s from the one the "

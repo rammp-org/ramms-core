@@ -503,6 +503,8 @@ constexpr double kSeatSettleCm = 2.0;
  * its rider on it, it lifted the rear wheels.
  */
 constexpr double kSeatSettleCmS = 2.0;
+/** Settling on a far side seen to end, every wheel's rim is kept this far (cm) short of its end. */
+constexpr double kFarEndCm = 5.0;
 /**
  * With the centre hand-off (up or down a curb): a carrying centre wheel walks aft up to this
  * much (cm/s) faster than kMaxAftWalkPerCm of the chassis' speed (so that it
@@ -552,6 +554,20 @@ bool Executor::has_crossing_begun() const {
     }
   }
   return false;
+}
+
+bool Executor::can_stop_short() const {
+  for (int i = 0; i < count(wheels_); ++i) {
+    const ExecWheel &w = wheels_[i];
+    const bool carried = w.state == WheelState::CLEAR && i < count(plan_.wheels) &&
+                         plan_.wheels[i].held_from_start && w.past_edge_cm < 0.0;
+    if (w.plane == 1 || w.state == WheelState::LIFTING ||
+        (w.state == WheelState::CLEAR && !carried) ||
+        (w.state == WheelState::PLANTING && !w.lower)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 void Executor::take_log(std::vector<std::string> &out) {
@@ -766,6 +782,7 @@ bool Executor::begin(const PlannerInput &in_input, const CurbSchedule &in_plan,
   replan_asked_at_ = -std::numeric_limits<double>::max();
   swing_raise_ = 0.0;
   settled_at_ = -1.0;
+  seat_sent_for_ = 0.0;
   logged_base_wait_ = false;
   logged_seat_wait_ = false;
   logged_stance_wait_ = false;
@@ -1267,6 +1284,7 @@ bool Executor::turn_about(std::string &out_why) {
   const double leg_margin = leg_margin_;
   const bool seat_cmd = seat_cmd_;
   const double seat_cmd_x = seat_cmd_x_;
+  const double seat_cmd_rate = seat_cmd_rate_;
   std::vector<std::string> said = std::move(pending_);
   if (!begin(in, plan, now, out_why)) {
     // (It was driven a moment ago as it was.)
@@ -1290,6 +1308,7 @@ bool Executor::turn_about(std::string &out_why) {
   leg_margin_ = leg_margin;
   seat_cmd_ = seat_cmd;
   seat_cmd_x_ = -seat_cmd_x;
+  seat_cmd_rate_ = -seat_cmd_rate; // (eased on from there, not stopped dead)
   level_in_begun_ = lowered_down_ = levelled_ = true;
   level_in_from_ = level_ramp_from_ = elapsed_;
   phase_ = ExecPhase::CROSS;
@@ -5178,6 +5197,21 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
     }
   }
   limit(stop_cap, ExecTerm::PLANNED_STOP);
+  // A far side seen to end: no wheel comes nearer its end than kFarEndCm, however long the rest of
+  // the crossing takes (the seat home, the legs into the stance it finishes in), which it then does
+  // standing -- but where the plan ends at the earliest.
+  if (const Terrain &ground = m_->get_terrain();
+      phase_ == ExecPhase::SETTLE && ground.far_depth_observed) {
+    double room = std::numeric_limits<double>::max();
+    for (int i = 0; i < count(wheels_); ++i) {
+      room = min(room, ground.far_depth_cm - kFarEndCm - m_->radius(i) - wheels_[i].past_edge_cm);
+    }
+    room = max(0.0, max(room / cos, s_end_ + 0.5 - s_));
+    limit(braking_speed(lag_braking_distance(static_cast<float>(min(room, 1.0e4)),
+                                             static_cast<float>(v_hat_), kDriveLagSeconds),
+                        t.deceleration),
+          ExecTerm::PLANNED_STOP);
+  }
   limit(external_cap_, ExecTerm::EXTERNAL);
   // The rider's stick: held part way, that share of the plan's speed; not held forward -- or
   // finishing in place, which the stick let go into -- a stop, braked at Deceleration (below).
@@ -5468,9 +5502,21 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
               ? clamp(in_.finish.seat_x, in_.model.seat.x_range.x(), in_.model.seat.x_range.y())
               : (finish_in_place_ ? here.seat_x
                                   : (plan_.seat_planned ? plan_.seat_end_x : between(s_).seat_x));
+      // (Where it measures further off than that however long it is given -- a linkage that sags under
+      // its rider --, its command there and at rest is enough.)
+      const bool seat_sent =
+          abs(seat_cmd_x_ - seat_end) <= kSeatSettleCm && abs(seat_cmd_rate_) <= kSeatSettleCmS;
+      const bool seat_measured_there =
+          !measure.seat.valid || abs(measure.seat.pivot.x() - seat_end) <= kSeatSettleCm;
+      seat_sent_for_ = seat_sent ? seat_sent_for_ + dt : 0.0;
       const bool seat_there =
-          abs(seat_cmd_x_ - seat_end) <= kSeatSettleCm && abs(seat_cmd_rate_) <= kSeatSettleCmS &&
-          (!measure.seat.valid || abs(measure.seat.pivot.x() - seat_end) <= kSeatSettleCm);
+          seat_sent && (seat_measured_there || seat_sent_for_ >= kFinishInPlaceWaitSeconds);
+      if (seat_there && !seat_measured_there) {
+        log(text(
+            "the seat measures %+.1f cm, %.1f s after it was sent to %+.1f: not waited for any "
+            "longer",
+            measure.seat.pivot.x(), seat_sent_for_, seat_end));
+      }
       if (!seat_there) {
         settled = false;
         seat_away = true;

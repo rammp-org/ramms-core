@@ -474,6 +474,42 @@ bool hold_carried(const Inputs &given, Real dt, const Tuning &tuning, LawState &
   }
   return as_held(out_legs);
 }
+/** What a cross fall of roll_deg takes from the clearance of the pairs the stance carries, added to
+ *  the ground each is kept clear of. A pair is one leg of two wheels: the roll taken out of the base
+ *  has one of a carried pair's lower than its middle, and has the pair that stands on one wheel, its
+ *  middle up by as much -- which the plane takes for pitch, and so lowers the carried pair across the
+ *  single wheels from it. */
+void clear_pairs(Legs &legs, std::span<const Real> half_track_cm, Real roll_deg) {
+  const auto half_track_of = [&half_track_cm](int index) {
+    return has(half_track_cm, index) && is_finite(half_track_cm[index])
+               ? max(0.0, half_track_cm[index])
+               : 0.0;
+  };
+  Real singles_x = 0.0;
+  int singles = 0;
+  for (int index = 0; index < count(legs); ++index) {
+    if (legs[index].support && half_track_of(index) <= 0.0) {
+      singles_x += legs[index].xy.x();
+      ++singles;
+    }
+  }
+  singles_x /= max(1, singles);
+  const Real fall = tan(deg_to_rad(roll_deg));
+  for (int index = 0; index < count(legs); ++index) {
+    LegReach &leg = legs[index];
+    if (leg.support || half_track_of(index) <= 0.0) {
+      continue;
+    }
+    Real across_cm = half_track_of(index);
+    for (int other = 0; other < count(legs) && singles > 0; ++other) {
+      const Real arm_cm = singles_x - legs[other].xy.x();
+      if (legs[other].support && half_track_of(other) > 0.0 && abs(arm_cm) > 1.0) {
+        across_cm += max(0.0, half_track_of(other) * (leg.xy.x() - singles_x) / arm_cm);
+      }
+    }
+    leg.ground_rise_cm += across_cm * fall;
+  }
+}
 } // namespace LawImpl
 
 Outputs Law::step(const Inputs &asked, Real in_dt, const Tuning &tuning, LawState &state) {
@@ -918,13 +954,7 @@ Outputs Law::step(const Inputs &asked, Real in_dt, const Tuning &tuning, LawStat
         }
       }
     }
-    // (A carried pair is one leg of two wheels: the roll taken out of the base has one of them lower.)
-    for (int index = 0; index < count(legs); ++index) {
-      if (!legs[index].support && has(in.stance_pair_half_track_cm, index)) {
-        legs[index].ground_rise_cm += max(0.0, in.stance_pair_half_track_cm[index]) *
-                                      tan(deg_to_rad(abs(state.correction_deg.y())));
-      }
-    }
+    LawImpl::clear_pairs(legs, in.stance_pair_half_track_cm, abs(state.correction_deg.y()));
     ClearInputs seen;
     seen.ground_deg = state.ground.get();
     seen.ground_known = dt > 0.0 && valid && !wanted_set && !baselines_moving && seen_before &&
@@ -1340,7 +1370,10 @@ Outputs Law::step(const Inputs &asked, Real in_dt, const Tuning &tuning, LawStat
       const Vec2 off = attitude_deg - wanted_deg;
       cap.error_deg = length(Vec2(off.x(), off.y() * roll_share));
     }
-    cap.past_reach = past_reach || lost;
+    // (Not for legs that cannot be read once nobody asks for levelling: their correction stays where
+    // it is until they can be, and the drive is not held back for as long.)
+    cap.past_reach =
+        past_reach || (lost && (legs_valid || (in.enable && in.mode == Mode::ALLOWED)));
     // A wheel the stance carries is on the ground: as slow as there is,
     // while the legs give its clearance back.
     cap.carried_bears = active && state.clear.is_bearing();

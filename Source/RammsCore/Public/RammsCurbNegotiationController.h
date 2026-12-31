@@ -2075,6 +2075,8 @@ private:
 	/** Those in a row that found nothing to use. */
 	int32  LookFailures = 0;
 	double LookMismatchCm = 0.0;
+	/** How long (simulated s) the looks have been in doubt (IsLookInDoubt) with the stick held forward. */
+	double LookDoubtSeconds = 0.0;
 	/** When (Elapsed) the last look was. */
 	double LastLookSeconds = -1.0;
 	/** What a runtime trigger's re-plan under way changed as it was launched:

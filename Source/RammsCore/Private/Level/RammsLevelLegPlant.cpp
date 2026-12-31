@@ -667,7 +667,13 @@ namespace RammsLevel
 					const FPlantMotor&		 Crank = Motors[Leg.Motors[0]];
 					const float				 Lo = FMath::Min(Spec.CrankRange.X, Spec.CrankRange.Y);
 					const float				 Hi = FMath::Max(Spec.CrankRange.X, Spec.CrankRange.Y);
-					const float				 Joint = FMath::Clamp(BasePtr->GetMotorValue(Crank.Id), Lo, Hi);
+					const float				 Read = BasePtr->GetMotorValue(Crank.Id);
+					if (!FMath::IsFinite(Read))
+					{
+						bAll = false; // (clamped, no number is the end of the travel)
+						continue;
+					}
+					const float Joint = FMath::Clamp(Read, Lo, Hi);
 					Leg.bHasBaseline = Crank.bNow;
 					// A crank nothing has commanded stands where its joint is.
 					const float		BaseCrank = Crank.bNow ? FMath::Clamp(Crank.NowBaseline, Lo, Hi) : Joint;
