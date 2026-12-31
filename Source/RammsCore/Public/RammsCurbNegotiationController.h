@@ -1169,6 +1169,9 @@ private:
 	 *  rammp::curb::kRedetectEveryCm since the last look (or now, bForce), blend
 	 *  it in, confirm the far depth, and re-plan when it moved. */
 	void LookAgain(bool bForce);
+	/** The last look, with no wheel over the edge yet, found something in the way, or no terrain that is as the crossing's: the robot
+	 *  brakes until one does, or until enough of them in a row have not. */
+	bool IsLookInDoubt() const;
 
 	/** Rebuild the plan on ActiveTerrain; false, with why, when it cannot be
 	 *  crossed. */
@@ -2072,6 +2075,8 @@ private:
 	/** Those in a row that found nothing to use. */
 	int32  LookFailures = 0;
 	double LookMismatchCm = 0.0;
+	/** When (Elapsed) the last look was. */
+	double LastLookSeconds = -1.0;
 	/** What a runtime trigger's re-plan under way changed as it was launched:
 	 *  the re-fit (cm; X near, Y far) moved into ActiveTerrain -- once the
 	 *  re-plan is adopted, the re-fitted planes' biases start again --, and
@@ -2114,7 +2119,7 @@ private:
 	 *  being begun: with no one holding it, it would cross. */
 	bool StickBarsPerAxle(FString& OutReason) const;
 	/** The executor's measurement from the controller's. */
-	void GatherExecMeasure(float DeltaTime, rammp::curb::ExecMeasure& Out) const;
+	void GatherExecMeasure(float DeltaTime, rammp::curb::ExecMeasure& Out, bool bProbes = true) const;
 	/** While the plan of a crossing begun on the move is being made: each
 	 *  wheel's braking cap short of its window (cm/s); and, where asked, the
 	 *  room (cm, along the heading) to the line the level-in must be done by. */

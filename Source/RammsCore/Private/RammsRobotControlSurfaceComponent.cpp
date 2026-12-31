@@ -743,6 +743,15 @@ bool URammsRobotControlSurfaceComponent::ApplyAxis(FName Id, float Value, ERamms
 	{
 		return false;
 	}
+	if (!FMath::IsFinite(Value))
+	{
+		// No number is no push (clamped, it read as full travel): a stick or a rate is let go, a position left where it is.
+		if (Found->Kind != ERammsControlKind::Continuous && Found->Kind != ERammsControlKind::Velocity)
+		{
+			return false;
+		}
+		Value = Found->DefaultValue;
+	}
 	if (IsRefusedByStop(Id))
 	{
 		// A stop is latched: nothing is commanded. A motion input held off centre is noted, for the reset to

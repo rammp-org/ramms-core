@@ -389,6 +389,8 @@ namespace
 	/** Looks again on the approach in a row that find a surface further off
 	 *  than TerrainMismatchCm before the terrain is not as detected. */
 	constexpr int32 LookMismatchLooks = 3;
+	/** After such a look the next comes this soon (s). */
+	constexpr double LookInDoubtSeconds = 0.1;
 
 	/** A leg commanded this far (cm) from where it began has moved. */
 	constexpr float LegMovedCm = 0.05f;
@@ -4318,6 +4320,7 @@ void URammsCurbNegotiationController::StartCrossingCommon(const FRammsCurbProfil
 	bRiderSeatRestored = false;
 	LookMismatches = 0;
 	LookFailures = 0;
+	LastLookSeconds = -1.0;
 	UnmeasuredSeconds = 0.0f;
 	MeasureWatch->reset();
 	LookMismatchCm = 0.0;
@@ -5246,8 +5249,7 @@ void URammsCurbNegotiationController::StepStopping(float DeltaTime)
 		// braking caps; every leg to its target.
 		rammp::curb::ExecMeasure M;
 		ReadLegEfforts(DeltaTime);
-		GatherExecMeasure(DeltaTime, M);
-		M.probes.clear(); // nothing left to check
+		GatherExecMeasure(DeltaTime, M, /*bProbes=*/false); // (nothing left to check)
 		rammp::curb::ExecCommand Cmd;
 		const bool				 bWasSteering = Executor->is_steering();
 		Executor->tick(M, *Level, Cmd);
@@ -7255,7 +7257,7 @@ void URammsCurbNegotiationController::SetPerWheelCommit()
 	}
 }
 
-void URammsCurbNegotiationController::GatherExecMeasure(float DeltaTime, rammp::curb::ExecMeasure& Out) const
+void URammsCurbNegotiationController::GatherExecMeasure(float DeltaTime, rammp::curb::ExecMeasure& Out, bool bProbes) const
 {
 	Out.dt = DeltaTime;
 	Out.origin_xy = RammsCurb::ToLib(ChassisOriginXY);
@@ -7302,7 +7304,7 @@ void URammsCurbNegotiationController::GatherExecMeasure(float DeltaTime, rammp::
 		// The terrain monitor's traces (the executor's runtime checks): straight
 		// down at each of rammp::curb::kProbeAheadCm along the heading from the
 		// wheel's centre, from ProbeAboveCm over it to ProbeBelowCm under it.
-		for (int32 k = 0; k < rammp::curb::kNumProbes; ++k)
+		for (int32 k = 0; bProbes && k < rammp::curb::kNumProbes; ++k)
 		{
 			rammp::curb::TerrainProbe& P = Out.probes.emplace_back();
 			P.leg = i;
@@ -7835,7 +7837,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 		CommitCap = rammp::curb::braking_speed(
 			rammp::curb::lag_braking_distance(static_cast<float>(PerWheelCommitS - SNow), MeasuredWheelSpeed(), rammp::curb::kDriveLagSeconds),
 			Tuning.Deceleration);
-		Executor->set_external_cap(CommitCap);
+		Executor->set_external_cap(IsLookInDoubt() ? 0.0 : CommitCap);
 		const bool			   bHeld = PerWheelCommitS - SNow <= FarDepthStopCm;
 		const float				ChassisSpeed = Telemetry ? Telemetry->motion.get_speed() : 0.0f;
 		const rammp::curb::Rest Rest = Drive ? Drive->commit_rest.tick(bHeld, ChassisSpeed, Telemetry && Telemetry->motion.is_full(), DeltaTime,
@@ -7857,7 +7859,9 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	}
 	else
 	{
-		Executor->set_external_cap(TNumericLimits<double>::Max());
+		// Braked for as long as the last look had something in the way, or no terrain to go by: it would be driven into on
+		// the way to the third.
+		Executor->set_external_cap(IsLookInDoubt() && !bCancelled && !IsBackingOut() ? 0.0 : TNumericLimits<double>::Max());
 	}
 
 	// The executor: wheel states, leg commands, the speed -- and its runtime
@@ -9295,6 +9299,11 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 	return bFound;
 }
 
+bool URammsCurbNegotiationController::IsLookInDoubt() const
+{
+	return bPerWheelCrossing && (LookFailures > 0 || LookMismatches > 0) && Executor && !Executor->has_crossing_begun();
+}
+
 void URammsCurbNegotiationController::LookAgain(bool bForce)
 {
 	FVector2D Centre, Forward;
@@ -9302,10 +9311,13 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 	{
 		return;
 	}
-	if (!bForce && bHasLastLook && FVector2D::Distance(Centre, LastLookCentre) < rammp::curb::kRedetectEveryCm)
+	// (After one that found something in its way, or nothing to go by, the robot brakes: it looks again at once, not further on.)
+	const bool bSoon = IsLookInDoubt() && FMath::Abs(Elapsed - LastLookSeconds) >= RammsCurb::LookInDoubtSeconds;
+	if (!bForce && !bSoon && bHasLastLook && FVector2D::Distance(Centre, LastLookCentre) < rammp::curb::kRedetectEveryCm)
 	{
 		return;
 	}
+	LastLookSeconds = Elapsed;
 	LastLookCentre = Centre;
 	bHasLastLook = true;
 
@@ -9656,7 +9668,8 @@ bool URammsCurbNegotiationController::ApplyControl(FName Id, float Value)
 	{
 		if (double* Axis = StickAxis(StickInput, Id))
 		{
-			*Axis = FMath::Clamp(static_cast<double>(Value), -1.0, 1.0);
+			// (No number is no push: clamped, it read as full forward.)
+			*Axis = FMath::IsFinite(Value) ? FMath::Clamp(static_cast<double>(Value), -1.0, 1.0) : 0.0;
 			return true;
 		}
 	}
