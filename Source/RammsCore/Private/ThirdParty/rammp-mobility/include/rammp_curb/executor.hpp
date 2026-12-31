@@ -369,8 +369,10 @@ constexpr double kStallCm = 0.4;
  */
 constexpr double kStallSpeedCmS = 1.0;
 constexpr double kStallFilterSeconds = 0.05;
-/** A landing leg that by its lag model is about down (tick_ahead) is waited for this long (s). */
-constexpr double kLegNearSeconds = 0.2;
+/** A landing leg that by its lag model is about down (tick_ahead) is waited for this long (s). Legs
+ *  under the robot's load trail the model by some 0.2 s: waited for no longer than that, they
+ *  landed hard. */
+constexpr double kLegNearSeconds = 0.5;
 /**
  * How far ahead (cm of travel) reach_gate looks for the plan's chassis to
  * come down to a leg at its reach.

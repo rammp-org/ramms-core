@@ -4671,16 +4671,15 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
         t.touchdown_speed < leg_speed) {
       // The last of the way down only once the leg is about there, or it meets the ground at speed: a
       // leg slower than its lag model is waited for while it comes. Not one that hangs a little over
-      // where it is sent and comes no nearer, nor long after it should be there; and once on its way
-      // down it goes on down.
+      // where it is sent and comes no nearer, long after it should be there; and once on its way down
+      // it goes on down.
       const double ground = target + pressed;
       const double about = touchdown_band_cm() + t.touchdown_speed * t.servo_lag_seconds;
       const bool due = l.lag_z - ground <= about;
       w.near_due += due ? dt : 0.0;
-      w.near = w.near || l.xz.y() - ground <= about ||
-               (due && (w.meas_vz > -kStallSpeedCmS || w.near_due > kLegNearSeconds));
+      w.near = w.near || l.xz.y() - ground <= about || w.near_due > kLegNearSeconds;
       if (!w.near) {
-        aim = max(target, min(ground + touchdown_band_cm(), w.cmd_z));
+        aim = max(target, ground + touchdown_band_cm());
       }
     }
     track_trapezoid(w.cmd_z, w.cmd_vz, aim, speed, leg_accel, dt);
