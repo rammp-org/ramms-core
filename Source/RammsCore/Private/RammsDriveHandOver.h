@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "RammsDriveMode.h"
 #include "RammsDriveMotion.h"
 
 class URammsRobotBaseComponent;
@@ -294,6 +295,35 @@ namespace RammsDrive
 		};
 		TArray<FRequest, TInlineAllocator<2>> Requests;
 	};
+
+	/**
+	 * A drive mode held back (IRammsDriveMode::HoldBack), on the mode's own
+	 * clock. Once a tick, Step gives what it is to drive of what its operator
+	 * asks (X forward, Y to the right, Z turning right): all of it while
+	 * nobody holds it; held, anything but the ways it is held from -- and
+	 * held from going forward, nothing until the robot no longer does.
+	 */
+	struct FDriveHold
+	{
+		void	Set(FName Requester, ERammsDriveWays Ways, double HoldSeconds, double Now);
+		FVector Step(const FVector& Asked, double ForwardCmS, double Now);
+		bool	IsHolding() const { return Held != ERammsDriveWays::None; }
+		void	Reset();
+
+	private:
+		struct FRequest
+		{
+			FName			Requester;
+			ERammsDriveWays Ways = ERammsDriveWays::None;
+			double			SetAt = 0.0;
+			double			Until = 0.0;
+		};
+		TArray<FRequest, TInlineAllocator<2>> Requests;
+		ERammsDriveWays						  Held = ERammsDriveWays::None;
+		bool								  bStood = false;
+	};
+	/** Held back, the robot no longer goes forward under this (cm/s). */
+	constexpr double DriveHoldRestCmS = 3.0;
 
 	/** A motion at Scale of its pace: forward, sideways and turning alike, so
 	 *  the path is the same one. The motion itself at a Scale of 1 or more. */

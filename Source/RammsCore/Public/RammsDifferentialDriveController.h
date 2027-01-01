@@ -19,6 +19,7 @@ namespace RammsDrive
 {
 	struct FCarry;
 	struct FDriveGround;
+	struct FDriveHold;
 	struct FSpeedScaleRequests;
 	struct FTorqueHold;
 	struct FWheelAngle;
@@ -689,6 +690,10 @@ public:
 	 *  slope the robot is on. Not active, it takes no request; standing down
 	 *  or taking over drops them all. */
 	virtual void SetDriveSpeedScale(FName Requester, float Scale01, float HoldSeconds) override;
+	virtual bool HoldBack(FName Requester, ERammsDriveWays Ways, float HoldSeconds) override;
+	/** Not where nothing would brake it: in torque control, with neither
+	 *  bEnableAutoBraking nor bHoldWhenIdle. */
+	virtual bool CanHoldBack() const override;
 	/** The scale the live requests leave this mode at now (1: none). */
 	float GetDriveSpeedScale() const;
 	/** The forward speed the stick asks (velocity control: the mean of the
@@ -745,6 +750,12 @@ private:
 
 	/** The requests to go slower this mode holds (SetDriveSpeedScale). */
 	TPimplPtr<RammsDrive::FSpeedScaleRequests> SpeedRequests;
+
+	/** Held back (HoldBack), and what it drives of the operator's input meanwhile, as of this tick. */
+	TPimplPtr<RammsDrive::FDriveHold>	DriveHold;
+	FVector2D							HeldInput = FVector2D::ZeroVector;
+	/** The operator's input as it is driven: DriveInput, or what of it is while the drive is held back. */
+	const FVector2D& OperatorInput() const;
 
 	/** A motion handed over by the selector, pulled towards (SeedMotion). */
 	TPimplPtr<RammsDrive::FCarry> Carry;

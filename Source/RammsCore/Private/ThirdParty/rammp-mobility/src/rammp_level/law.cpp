@@ -369,6 +369,11 @@ bool baselines_moved(const Inputs &in, LawState &state) {
   return moved && !first;
 }
 
+/** The attitude gone for good: missing now, and for as long as that takes (which may be no time). */
+bool is_lost(const LawState &state, const Tuning &tuning) {
+  return state.loss_seconds > 0.0 && state.loss_seconds >= tuning.measurement_loss_seconds;
+}
+
 /**
  * The law's step 0a: carried legs held clear of a stance ground that
  * rises under them. Moves state.held_cm on (and kept_cm, held_base_z) and
@@ -538,7 +543,7 @@ Outputs Law::step(const Inputs &asked, Real in_dt, const Tuning &tuning, LawStat
     }
   }
   const int num_legs = count(in.legs);
-  const bool was_lost = state.loss_seconds >= tuning.measurement_loss_seconds;
+  const bool was_lost = LawImpl::is_lost(state, tuning);
   const Vec2 ref = tuning.level_reference_deg;
 
   // Other legs than last step's: nothing kept per leg means anything now.
@@ -735,7 +740,7 @@ Outputs Law::step(const Inputs &asked, Real in_dt, const Tuning &tuning, LawStat
   }
   // The attitude gone for good, and the robot off the ground its correction was
   // for: let go of, as where a drive mode has it released (rule 8).
-  const bool lost = state.loss_seconds >= tuning.measurement_loss_seconds;
+  const bool lost = LawImpl::is_lost(state, tuning);
   const bool lost_behind = lost && state.loss_travel_cm >= kLostTravelCm;
   if (legs_valid && dt > 0.0) {
     // (Only on a step that takes time: a rebase carried out in the
@@ -1491,8 +1496,7 @@ Outputs Law::step(const Inputs &asked, Real in_dt, const Tuning &tuning, LawStat
     out.status = Status::DIVERGED;
     break;
   case State::HOLDING:
-    out.status = state.loss_seconds >= tuning.measurement_loss_seconds ? Status::ATTITUDE_LOST
-                                                                       : Status::HOLDING;
+    out.status = LawImpl::is_lost(state, tuning) ? Status::ATTITUDE_LOST : Status::HOLDING;
     break;
   case State::OFF:
     out.status = Status::OFF;

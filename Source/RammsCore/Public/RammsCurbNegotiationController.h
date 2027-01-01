@@ -37,6 +37,8 @@ namespace rammp::curb
 	struct PlannerInput;
 	struct RobotModel;
 	struct RunTelemetry;
+	struct StepInWay;
+	struct StepInWayInput;
 	struct TerrainFitInput;
 	struct TerrainWheel;
 	class CurbPlanner;
@@ -56,7 +58,10 @@ namespace RammsCurb
 	struct FDebugPainter;
 	struct FDebugViewState;
 	struct FStabilityReading;
+	class FAssistStop;
 	class FAssistWatch;
+	enum class EAssistFound : uint8;
+	struct FCurbEdge;
 } // namespace RammsCurb
 
 /*
@@ -397,7 +402,8 @@ public:
 
 	/** Curb assist (curb.assist, Off/On): on, driving forward at a curb this
 	 *  controller can cross (DetectStepAhead finds it, its edge within
-	 *  Assist.TriggerDistanceCm) begins the crossing, on the move. */
+	 *  Assist.TriggerDistanceCm) begins the crossing, on the move; at one
+	 *  it does not cross, the robot is stopped (Assist.bStopAtRefused). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb")
 	FRammsCurbAssist Assist;
 
@@ -1154,13 +1160,24 @@ private:
 	 *  the checks a crossing makes before it starts -- the robot stands on the
 	 *  near side, short of the edge, and the far side is deep enough for it,
 	 *  or enough of it in view to start; a look again on the approach only
-	 *  measures, and the controller judges the far depth itself. */
+	 *  measures, and the controller judges the far depth itself. It looks as
+	 *  far as Tuning.DetectRange, and no less than AtLeastCm. */
 	bool DetectTerrain(bool bBeforeStart, FRammsCurbTerrain& OutTerrain, FString& OutReason,
-		rammp::curb::TerrainFitInput* OutInput) const;
+		rammp::curb::TerrainFitInput* OutInput, float AtLeastCm = 0.0f) const;
+	/** DetectStepAhead's work, looking no less far than AtLeastCm. */
+	bool LookForStep(float AtLeastCm, FRammsCurbProfile& OutProfile, FString& OutReason) const;
 
 	/** Every wheel as the terrain detection sees it, from the last
 	 *  measurement. */
 	void GatherTerrainWheels(std::vector<rammp::curb::TerrainWheel>& Out) const;
+	/** Where a look ahead is from: every wheel, the chassis' middle and heading, and the lowest wheel's bottom. False, with
+	 *  why, when one cannot be located. */
+	bool LocateForLook(const URammsRobotBaseComponent& Base, rammp::curb::TerrainFitInput& Out, double& OutGround, FString& OutReason) const;
+	/** How far above and below that it traces (cm), looking RangeCm ahead or as far as Tuning.DetectRange: enough for the
+	 *  steepest surfaces the detection accepts across the whole scan, and the largest step. */
+	double LookReachCm(float RangeCm) const;
+	/** The last look before a start (DetectStepAhead) found no step at all, rather than one it does not cross. */
+	mutable bool bLookFoundNoStep = false;
 
 	/** How deep the far side must be for this robot (rammp::curb::FarDepthNeed). */
 	void GatherFarDepthNeed(rammp::curb::FarDepthNeed& Out) const;
@@ -1723,10 +1740,10 @@ private:
 	/** The stall watch and each wheel's feed-forward (Private/Curb). */
 	TPimplPtr<rammp::curb::DriveState> Drive;
 
-	/** Curb assist (Assist): when it looks ahead, and whether it began the
-	 *  crossing under way. */
+	/** Curb assist (Assist): when it looks ahead. */
 	TPimplPtr<RammsCurb::FAssistWatch> AssistWatch;
-	bool							   bAssistStarted = false;
+	/** ...and its stop short of a step that is not crossed (Assist.bStopAtRefused). */
+	TPimplPtr<RammsCurb::FAssistStop> AssistStop;
 
 	/** A wheel has begun to cross (the per-wheel executor's, or the per-axle gait past its last Prepare). */
 	bool CrossingBegun() const;
@@ -1767,6 +1784,22 @@ private:
 	/** Another drive mode has the robot: with curb assist on and the rider
 	 *  driving forward, look for a curb to cross and begin it. */
 	void StepAssist(float DeltaTime);
+	/** The watch looks: a crossing of the step ahead begun, if it is one to cross; why not, if it is not. StopReachCm: how
+	 *  far ahead one that is not matters by now. */
+	RammsCurb::EAssistFound LookToCross(float StopReachCm, FString& Why, RammsCurb::FCurbEdge& Edge);
+	/** The nearest step in the way of the wheels, within RangeCm of their centres, whether or not the detection makes a curb
+	 *  of it (rammp::curb::step_in_way); up to the edge Before, where that is to be crossed. */
+	rammp::curb::StepInWay StepInTheWay(float RangeCm, const RammsCurb::FCurbEdge* Before) const;
+	/** The same for Mode turning the robot on the spot, or sliding it (rammp::curb::step_beside; 1: to the right). No Mode:
+	 *  ahead. */
+	rammp::curb::StepInWay StepBeside(const IRammsDriveMode* Mode, float ReachCm, double Turn, double Slide, const RammsCurb::FCurbEdge* Before, bool bDropsOnly = false) const;
+	/** How far it has to go until all of it is over the step ahead (rammp::curb::way_over; cm, 0: none within RangeCm). */
+	double WayOver(float RangeCm) const;
+	/** Look(In, SurfaceAt) for any of them, as far as ReachCm. */
+	template <typename FLook>
+	void LookFor(float ReachCm, const RammsCurb::FCurbEdge* Before, const FLook& Look) const;
+	/** Where the robot is and its wheels are, for any; and the height of the ground. */
+	bool WayInput(rammp::curb::StepInWayInput& Out, double& OutGround, FString& OutReason) const;
 	/** Curb assist slowing the robot to Assist.EntrySpeedCmS for a step ahead: every tick between looks, the edge's
 	 *  distance from the last look less the way driven since (along the heading then), the drive mode that has the
 	 *  robot asked to go no faster than the braking curve allows (SetDriveSpeedScale), or the ask withdrawn. */

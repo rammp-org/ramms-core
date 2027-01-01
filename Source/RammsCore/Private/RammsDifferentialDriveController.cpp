@@ -23,6 +23,7 @@ URammsDifferentialDriveController::URammsDifferentialDriveController()
 
 	Carry = MakePimpl<RammsDrive::FCarry>();
 	SpeedRequests = MakePimpl<RammsDrive::FSpeedScaleRequests>();
+	DriveHold = MakePimpl<RammsDrive::FDriveHold>();
 	DriveGround = MakePimpl<RammsDrive::FDriveGround>();
 	HoldLeft = MakePimpl<RammsDrive::FTorqueHold>();
 	HoldRight = MakePimpl<RammsDrive::FTorqueHold>();
@@ -174,6 +175,11 @@ void URammsDifferentialDriveController::TickComponent(float DeltaTime, ELevelTic
 		ResetHoldState();
 	}
 	UpdateGround(Dt);
+	{
+		// What it is to drive this tick: what its operator asks, less the ways it is held back from (HoldBack).
+		const FVector Held = DriveHold->Step(FVector(DriveInput.Y, 0.0, DriveInput.X), 0.5 * (LeftWheelState.LinearVelocity + RightWheelState.LinearVelocity), T);
+		HeldInput = FVector2D(Held.Z, Held.X);
+	}
 	// The control loops' step: the physics' own where the base keeps a clock
 	// (what its wheels turned over since the last tick), the frame's without
 	// one. With the physics locked to the frames, or slower than the game, the
@@ -245,7 +251,7 @@ void URammsDifferentialDriveController::TickComponent(float DeltaTime, ELevelTic
 		const bool bCommanding = IsOperatorCommanding();
 		if (bCommanding && !bCarryInputSet)
 		{
-			CarryInput = DriveInput;
+			CarryInput = OperatorInput();
 			bCarryInputSet = true;
 		}
 		if (!bCommanding && !bCarryGrace)
@@ -256,7 +262,7 @@ void URammsDifferentialDriveController::TickComponent(float DeltaTime, ELevelTic
 		}
 		else
 		{
-			const bool bAsBefore = !bCarryInputSet || (DriveInput - CarryInput).GetAbsMax() <= CarryInputTolerance;
+			const bool bAsBefore = !bCarryInputSet || (OperatorInput() - CarryInput).GetAbsMax() <= CarryInputTolerance;
 			Carry->Step(Dt, bCarryGrace || bAsBefore);
 			CarryWeight = Carry->bHolding ? 1.0f : static_cast<float>(1.0 - RammsDrive::CarryBlend(Carry->SinceHold, CarryFadeSeconds));
 			if (CarryWeight <= 0.0f)
@@ -737,7 +743,7 @@ void URammsDifferentialDriveController::UpdateTorqueControl(float DeltaTime)
 {
 	// Convert joystick input to differential drive commands (torque values)
 	FDifferentialDriveCommand Command = URammsDifferentialDriveLibrary::JoystickToDifferentialDrive(
-		DriveInput,
+		OperatorInput(),
 		1.0f, // Max value is 1.0, we'll scale by max torque later
 		InputDeadZone);
 
@@ -832,7 +838,7 @@ void URammsDifferentialDriveController::UpdateVelocityControl(float DeltaTime)
 	FDifferentialDriveCommand VelocityCommand;
 	if (MaxTurningSpeed > 0.0f)
 	{
-		const FVector2D Input = URammsDifferentialDriveLibrary::ApplyDeadZone2D(DriveInput, InputDeadZone);
+		const FVector2D Input = URammsDifferentialDriveLibrary::ApplyDeadZone2D(OperatorInput(), InputDeadZone);
 		const float		Forward = FMath::Clamp(Input.Y, -1.0f, 1.0f) * MaxVelocity;
 		const float		Turn = FMath::Clamp(Input.X, -1.0f, 1.0f) * FMath::DegreesToRadians(MaxTurningSpeed) * TrackWidth * 0.5f;
 		VelocityCommand = FDifferentialDriveCommand(Forward + Turn, Forward - Turn);
@@ -846,7 +852,7 @@ void URammsDifferentialDriveController::UpdateVelocityControl(float DeltaTime)
 	}
 	else
 	{
-		VelocityCommand = URammsDifferentialDriveLibrary::JoystickToDifferentialDrive(DriveInput, MaxVelocity, InputDeadZone);
+		VelocityCommand = URammsDifferentialDriveLibrary::JoystickToDifferentialDrive(OperatorInput(), MaxVelocity, InputDeadZone);
 	}
 	// Asked to go slower (SetDriveSpeedScale): both sides alike, after the
 	// stick's own mix and its top speed, so the curve is the one steered.
@@ -1806,7 +1812,7 @@ bool URammsDifferentialDriveController::ShouldApplyBrakes() const
 	}
 
 	// Check if input is below threshold
-	bool bInputAtRest = DriveInput.SizeSquared() < (BrakingThreshold * BrakingThreshold);
+	bool bInputAtRest = OperatorInput().SizeSquared() < (BrakingThreshold * BrakingThreshold);
 
 	// Check if velocity is above threshold (don't brake if already stopped)
 	float AvgVelocity = (FMath::Abs(LeftWheelState.LinearVelocity) + FMath::Abs(RightWheelState.LinearVelocity)) * 0.5f;
@@ -2062,6 +2068,7 @@ void URammsDifferentialDriveController::SetDriveModeActive(bool bActive)
 	// Nobody's request to go slower outlives a change of mode: whoever asked
 	// was asking of the drive as it was.
 	SpeedRequests->Reset();
+	DriveHold->Reset();
 	EndCarry();
 	// Standing down while holding the robot: what the hold held, for a hold
 	// of these wheels through the switch to carry on with
@@ -2105,6 +2112,19 @@ void URammsDifferentialDriveController::SetDriveSpeedScale(FName Requester, floa
 	{
 		SpeedRequests->Set(Requester, Scale01, HoldSeconds, Now());
 	}
+}
+
+bool URammsDifferentialDriveController::HoldBack(FName Requester, ERammsDriveWays Ways, float HoldSeconds)
+{
+	const bool bTakes = CanHoldBack();
+	DriveHold->Set(Requester, Ways, bTakes ? HoldSeconds : 0.0f, Now());
+	return bTakes;
+}
+
+bool URammsDifferentialDriveController::CanHoldBack() const
+{
+	return bDriveModeActive
+		&& (ControlMode == EDriveControlMode::VelocityControl || bEnableAutoBraking || (bHoldWhenIdle && UsesBase() && RammsDrive::HoldWhenIdleEnabled()));
 }
 
 float URammsDifferentialDriveController::GetDriveSpeedScale() const
@@ -2164,7 +2184,7 @@ void URammsDifferentialDriveController::SeedMotion(const FRammsDriveMotion& Moti
 	Carry->Begin(Carriable, HoldSeconds, /*bOperatorCommanding=*/true);
 	bFirstCarryTick = true;
 	bCarryInputSet = IsOperatorCommanding();
-	CarryInput = DriveInput;
+	CarryInput = OperatorInput();
 }
 
 void URammsDifferentialDriveController::EndCarry()
@@ -2181,7 +2201,12 @@ void URammsDifferentialDriveController::EndCarry()
 
 bool URammsDifferentialDriveController::IsOperatorCommanding() const
 {
-	return !URammsDifferentialDriveLibrary::ApplyDeadZone2D(DriveInput, InputDeadZone).IsNearlyZero();
+	return !URammsDifferentialDriveLibrary::ApplyDeadZone2D(OperatorInput(), InputDeadZone).IsNearlyZero();
+}
+
+const FVector2D& URammsDifferentialDriveController::OperatorInput() const
+{
+	return DriveHold->IsHolding() ? HeldInput : DriveInput;
 }
 
 double URammsDifferentialDriveController::Now() const
@@ -2311,6 +2336,7 @@ void URammsDifferentialDriveController::OnRobotStopped(ERammsStopCause /*Cause*/
 	BrakedAlongTorque = 0.0;
 	EndCarry();
 	SpeedRequests->Reset();
+	DriveHold->Reset();
 	SetParkingBrake(false);
 	ControlDriveInput = FVector2D::ZeroVector;
 	ApplyDriveInputInternal(FVector2D::ZeroVector, TEXT("the robot was stopped"));
@@ -2328,6 +2354,7 @@ void URammsDifferentialDriveController::OnRobotPowerRestored()
 	bBrakeRampStepped = false;
 	EndCarry();
 	SpeedRequests->Reset();
+	DriveHold->Reset();
 	ControlDriveInput = FVector2D::ZeroVector;
 	ApplyDriveInputInternal(FVector2D::ZeroVector, TEXT("power restored"));
 	if (CanHoldWithTorque())

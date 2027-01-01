@@ -4697,23 +4697,92 @@ void URammsCurbNegotiationController::StepAssist(float DeltaTime)
 	{
 		AssistWatch = MakePimpl<RammsCurb::FAssistWatch>();
 	}
-	const URammsRobotControlSurfaceComponent* Surface = URammsRobotControlSurfaceComponent::FindGoverningSurface(this);
-	const float								  Forward = Surface ? Surface->GetControlValue(RammsControlIds::Drive::Forward()) : 0.0f;
+	if (!AssistStop.IsValid())
+	{
+		AssistStop = MakePimpl<RammsCurb::FAssistStop>();
+	}
+	const URammsRobotBaseComponent* const Base = EnsureBase();
+	const FVector						  Rider = RammsCurb::RiderStick(URammsRobotControlSurfaceComponent::FindGoverningSurface(this));
+	RammsCurb::FAssistStop::FTick		  Tick;
+	Tick.Dt = DeltaTime;
+	Tick.Clock = Base ? Base->GetSimulationTime() : -1.0;
+	Tick.Frame = GetWorld() ? GetWorld()->GetDeltaSeconds() : 0.0;
+	Tick.Forward = Rider.X;
+	Tick.Turn = Rider.Y;
+	Tick.Slide = Rider.Z;
+	Tick.bWatchLooks = AssistWatch->Step(Assist, Stick, Tick.Forward, DeltaTime);
+	// The stop short of a step that is not crossed: held, or let go at the rider's word. (Nothing of it, nor of the way the
+	// robot goes, is asked while it stands and the rider does not drive it forward.)
+	IRammsDriveMode* Mode = nullptr;
+	if (Assist.bEnabled && AssistStop->WantsTicks(Tick))
+	{
+		Mode = RammsCurb::ActiveDriveMode(GetOwner(), this);
+	}
+	const bool bLook = AssistStop->Step(Assist, Stick, Tick, Mode && AssistSlowPlace(Tick.At, Tick.Heading) ? Mode : nullptr);
+	const auto Log = [this]() {
+		if (FString News; AssistStop->TakeNews(News))
+		{
+			UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': curb assist: %s"), *GetNameSafe(GetOwner()), *News);
+		}
+	};
+	Log();
+	if (AssistStop->IsDrivingOn())
+	{
+		// (Asked as slowly as Assist.OverrideSpeedCmS says instead, as the same requester: nothing to withdraw.)
+		bAssistSlowing = false;
+		AssistSlowLastTime = -1.0;
+		if (AssistStop->WantsWayOver())
+		{
+			AssistStop->SetWayOver(WayOver(RammsCurb::FAssistStop::WayOverRangeCm));
+		}
+		return;
+	}
 	// Slowing for a step seen at the last look, between looks.
 	StepAssistSlowDown();
-	if (!AssistWatch->Step(Assist, Stick, Forward, DeltaTime))
+	const auto Brakes = [&]() {
+		RammsCurb::FAssistBrakes	Out = RammsCurb::BrakesNow(GetOwner(), this, Mode, Tuning.Deceleration, 2.0 * rammp::curb::kDriveLagSeconds, DeltaTime);
+		rammp::curb::StepInWayInput In;
+		double						Ground = 0.0;
+		FString						NoMatter;
+		if (WayInput(In, Ground, NoMatter))
+		{
+			RammsCurb::SetBrakesOfWheels(Out, In);
+		}
+		return Out;
+	};
+	if (AssistStop->WantsLookBeside(Tick))
+	{
+		AssistStop->LookBeside(Assist, Tick, Brakes(), Mode, [&](float ReachCm, double Turn, double Slide, bool bDropsOnly) { return StepBeside(Mode, ReachCm, Turn, Slide, nullptr, bDropsOnly); });
+	}
+	if (!bLook && !Tick.bWatchLooks)
 	{
 		return;
 	}
+	const float					  Reach = bLook ? AssistStop->BeginLook(Assist, Brakes()) : 0.0f;
+	FString						  Why;
+	RammsCurb::FCurbEdge		  Edge;
+	const RammsCurb::EAssistFound Found = Tick.bWatchLooks ? LookToCross(Reach, Why, Edge) : RammsCurb::EAssistFound::NotAsked;
+	if (!bLook)
+	{
+		return; // (nobody to be stopped: no other drive mode has the robot)
+	}
+	AssistStop->Found(Found, Why, AssistWatch->IsWaitingForLetGo(), Assist,
+		[&]() { return StepInTheWay(Reach, Found == RammsCurb::EAssistFound::Clear ? &Edge : nullptr); });
+	Log();
+}
+
+RammsCurb::EAssistFound URammsCurbNegotiationController::LookToCross(float StopReachCm, FString& Why, RammsCurb::FCurbEdge& Edge)
+{
 	// The rider drives forward with curb assist on: a step this controller crosses, within reach, is begun. One it
-	// will not cross is left to the rider (the status says why); none in range, nothing.
+	// will not cross the robot is stopped short of (StepAssist: the status says why); none in range, nothing.
 	FRammsCurbProfile Profile;
-	FString			  Why;
-	if (!DetectStepAhead(Profile, Why))
+	if (!LookForStep(StopReachCm, Profile, Why))
 	{
 		EndAssistSlowDown();
-		return;
+		return bLookFoundNoStep ? RammsCurb::EAssistFound::NoneAcross : RammsCurb::EAssistFound::Refused;
 	}
+	Edge.At = FVector2D(Profile.Terrain.EdgePoint.X, Profile.Terrain.EdgePoint.Y);
+	Edge.Across = Profile.Terrain.EdgeNormal;
 	// A step ahead: faster than a crossing can be begun from, the robot is slowed for it from here, to be at
 	// Assist.EntrySpeedCmS by the time it is within reach (StepAssistSlowDown, every tick until the next look).
 	{
@@ -4741,7 +4810,7 @@ void URammsCurbNegotiationController::StepAssist(float DeltaTime)
 	const bool bRetry = RetryHere();
 	if (!bRetry && Profile.EdgeDistanceCm > Assist.TriggerDistanceCm)
 	{
-		return;
+		return RammsCurb::EAssistFound::Clear;
 	}
 	// Within reach but still well over the entry speed (the step seen late, or a drive slower to slow than asked): not
 	// begun yet, the slow-down going on -- begun now, its plan could not fit and the crossing would stop the robot hard.
@@ -4751,55 +4820,39 @@ void URammsCurbNegotiationController::StepAssist(float DeltaTime)
 	{
 		UE_LOG(LogRammsCurb, Verbose, TEXT("[Curb] '%s': curb assist: %.0f cm/s, slowing for the step %.0f cm ahead before beginning it"),
 			*GetNameSafe(GetOwner()), AssistSlowSpeedCmS, Profile.EdgeDistanceCm);
-		return;
+		return RammsCurb::EAssistFound::Clear;
 	}
 	if (!bRetry && Profile.EdgeDistanceCm < Assist.MinDistanceCm)
 	{
 		// The status says why (each look's distance differs as the robot drives on: the log has it at Verbose).
-		Status = FString::Printf(TEXT("the step ahead is %.0f cm away, closer than %.0f: back off to cross it"), Profile.EdgeDistanceCm,
+		Status = Why = FString::Printf(TEXT("the step ahead is %.0f cm away, closer than %.0f: back off to cross it"), Profile.EdgeDistanceCm,
 			Assist.MinDistanceCm);
 		UE_LOG(LogRammsCurb, Verbose, TEXT("[Curb] '%s': curb assist: %s"), *GetNameSafe(GetOwner()), *Status);
-		return;
+		return RammsCurb::EAssistFound::Refused;
+	}
+	if (!RammsCurb::HeldStraight(URammsRobotControlSurfaceComponent::FindGoverningSurface(this), Stick, Why))
+	{
+		return RammsCurb::EAssistFound::Refused;
+	}
+	if (const rammp::curb::StepInWay Nearer = bRetry ? rammp::curb::StepInWay() : StepInTheWay(Profile.EdgeDistanceCm + Profile.EdgeSkewCm, &Edge); Nearer.found)
+	{
+		Status = Why = FString::Printf(TEXT("%s is in the way of the step to cross"), *RammsCurb::StepWords(Nearer));
+		return RammsCurb::EAssistFound::Refused;
 	}
 	if (!BeginNegotiation(Profile, Why))
 	{
 		Status = Why;
 		UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': curb assist: not crossing the step ahead: %s"), *GetNameSafe(GetOwner()), *Why);
 		AssistWatch->CrossingEnded(false);
-		return;
+		AssistStop->Refused(StepInTheWay(Tuning.DetectRange, nullptr), Why); // here: it would be refused again further on
+		return RammsCurb::EAssistFound::Done;
 	}
-	bAssistStarted = true;
 	bRetriedOnce = false; // the rider's own start, made: a fault in it is tried again once, as any
 	EndAssistSlowDown();
 	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': curb assist began the crossing (edge %.0f cm ahead, %.0f cm/s)"), *GetNameSafe(GetOwner()),
 		Profile.EdgeDistanceCm, AssistSlowSpeedCmS);
+	return RammsCurb::EAssistFound::Done;
 }
-
-namespace
-{
-	/** The drive mode that has the robot, other than Self (a curb controller), on Owner: none while Self has it. */
-	IRammsDriveMode* CurbAssistActiveMode(const AActor* Owner, const UObject* Self)
-	{
-		if (!Owner)
-		{
-			return nullptr;
-		}
-		for (UActorComponent* C : Owner->GetComponents())
-		{
-			IRammsDriveMode* Mode = Cast<IRammsDriveMode>(C);
-			if (Mode && C != Self && Mode->IsDriveModeActive())
-			{
-				return Mode;
-			}
-		}
-		return nullptr;
-	}
-
-	FName CurbAssistSlowRequester()
-	{
-		return FName(TEXT("curb.assist"));
-	}
-} // namespace
 
 bool URammsCurbNegotiationController::AssistSlowPlace(FVector2D& OutXY, FVector2D& OutHeading) const
 {
@@ -4844,9 +4897,9 @@ void URammsCurbNegotiationController::EndAssistSlowDown()
 {
 	if (bAssistSlowing)
 	{
-		if (IRammsDriveMode* Mode = CurbAssistActiveMode(GetOwner(), this))
+		if (IRammsDriveMode* Mode = RammsCurb::ActiveDriveMode(GetOwner(), this))
 		{
-			Mode->SetDriveSpeedScale(CurbAssistSlowRequester(), 1.0f, 0.0f); // withdrawn
+			Mode->SetDriveSpeedScale(RammsCurb::AssistRequester(), 1.0f, 0.0f); // withdrawn
 		}
 	}
 	bAssistSlowing = false;
@@ -4860,7 +4913,7 @@ void URammsCurbNegotiationController::StepAssistSlowDown()
 		return;
 	}
 	const AActor*							  Owner = GetOwner();
-	IRammsDriveMode*						  Mode = CurbAssistActiveMode(Owner, this);
+	IRammsDriveMode*						  Mode = RammsCurb::ActiveDriveMode(Owner, this);
 	FVector2D								  Here, Ahead;
 	const bool								  bPlaced = AssistSlowPlace(Here, Ahead);
 	const URammsRobotControlSurfaceComponent* Surface = URammsRobotControlSurfaceComponent::FindGoverningSurface(this);
@@ -4905,11 +4958,11 @@ void URammsCurbNegotiationController::StepAssistSlowDown()
 	const float Cap = RammsCurb::AssistEntryCapCmS(EdgeCm, Assist.TriggerDistanceCm, Assist.EntrySpeedCmS, Speed, Decel, 2.0f * rammp::curb::kDriveLagSeconds);
 	if (Asked <= 0.0f || Cap >= Asked)
 	{
-		Mode->SetDriveSpeedScale(CurbAssistSlowRequester(), 1.0f, 0.0f); // nothing to slow (kept watching until the next look)
+		Mode->SetDriveSpeedScale(RammsCurb::AssistRequester(), 1.0f, 0.0f); // nothing to slow (kept watching until the next look)
 		return;
 	}
 	// Renewed every tick; lapses on its own a little after it is no longer asked.
-	Mode->SetDriveSpeedScale(CurbAssistSlowRequester(), Cap / Asked, 0.25f);
+	Mode->SetDriveSpeedScale(RammsCurb::AssistRequester(), Cap / Asked, 0.25f);
 }
 
 void URammsCurbNegotiationController::CancelByRider(const FString& Why)
@@ -4975,17 +5028,17 @@ void URammsCurbNegotiationController::Finish(ERammsCurbPhase EndPhase, const FSt
 	Phase = EndPhase;
 	Status = EndStatus = Why;
 	// One that did not finish, however it was begun (curb assist, Cross curb ahead, a script): curb assist starts no
-	// other until the stick is let go. Only for a crossing curb assist began, a held stick would otherwise restart one
-	// begun by hand at once, past the safety faults and the one retry.
+	// other until the stick is let go -- held, it would restart this one at once, past the safety faults and the one
+	// retry. One that did is behind the robot.
 	if (!AssistWatch.IsValid())
 	{
 		AssistWatch = MakePimpl<RammsCurb::FAssistWatch>();
 	}
-	if (EndPhase != ERammsCurbPhase::Done || bAssistStarted)
+	AssistWatch->CrossingEnded(EndPhase == ERammsCurbPhase::Done);
+	if (AssistStop.IsValid() && !bRefusal)
 	{
-		AssistWatch->CrossingEnded(EndPhase == ERammsCurbPhase::Done);
+		AssistStop->Reset(); // (refused at rest: below, once the robot is handed back)
 	}
-	bAssistStarted = false;
 	const FString Line = FString::Printf(TEXT("t=%5.2fs %s: %s"), Elapsed, PhaseName(EndPhase), *Why);
 	StepLog.Add(Line);
 	UE_LOG(LogRammsCurb, Log, TEXT("[Curb] %s"), *Line);
@@ -5163,6 +5216,16 @@ void URammsCurbNegotiationController::Finish(ERammsCurbPhase EndPhase, const FSt
 			// The fallback wheels kept from rolling free until that mode has the
 			// robot (ramms.Curb.HandOverOmniHold).
 			BeginHandOverHold(Next);
+			if (bRefusal && Assist.bEnabled && Assist.bStopAtRefused)
+			{
+				// The rider's stick is still held forward, more likely than not: curb assist keeps the robot where the
+				// crossing was refused it (StepAssist, from its next tick on).
+				if (!AssistStop.IsValid())
+				{
+					AssistStop = MakePimpl<RammsCurb::FAssistStop>();
+				}
+				AssistStop->Refused(StepInTheWay(Tuning.DetectRange, nullptr), Why);
+			}
 			if (bRecentre)
 			{
 				if (URammsRobotControlSurfaceComponent* Surface = URammsRobotControlSurfaceComponent::FindGoverningSurface(this))
@@ -9081,10 +9144,16 @@ bool URammsCurbNegotiationController::TraceSurface(const FVector& At, double Abo
 
 bool URammsCurbNegotiationController::DetectStepAhead(FRammsCurbProfile& OutProfile, FString& OutReason) const
 {
+	return LookForStep(0.0f, OutProfile, OutReason);
+}
+
+bool URammsCurbNegotiationController::LookForStep(float AtLeastCm, FRammsCurbProfile& OutProfile, FString& OutReason) const
+{
 	FRammsCurbTerrain			Terrain;
 	rammp::curb::TerrainFitInput In;
-	const bool					bFound = DetectTerrain(/*bBeforeStart=*/true, Terrain, OutReason, &In);
+	const bool					 bFound = DetectTerrain(/*bBeforeStart=*/true, Terrain, OutReason, &In, AtLeastCm);
 	DetectionText = OutReason;
+	bLookFoundNoStep = !bFound && OutReason.StartsWith(TEXT("no step within"));
 	if (!bFound)
 	{
 		return false;
@@ -9183,8 +9252,155 @@ void URammsCurbNegotiationController::GatherFarDepthNeed(rammp::curb::FarDepthNe
 	Out.extra_cm = RearRadius + Tuning.FinishClearance + rammp::curb::kFarDepthMarginCm;
 }
 
+bool URammsCurbNegotiationController::LocateForLook(const URammsRobotBaseComponent& Base, rammp::curb::TerrainFitInput& Out, double& OutGround,
+	FString& OutReason) const
+{
+	// The chassis from its corner crank pivots -- their centroid and the
+	// heading from the rear ones to the front -- and every wheel: all of them,
+	// or no answer, since a wheel that cannot be located would leave the scan
+	// short of the robot's footprint.
+	Out.wheels.clear();
+	FVector	  FrontPivots = FVector::ZeroVector, RearPivots = FVector::ZeroVector;
+	FVector2D PivotSum = FVector2D::ZeroVector;
+	int32	  NF = 0, NR = 0;
+	OutGround = TNumericLimits<double>::Max();
+	for (const FRammsCurbLeg& Leg : Legs)
+	{
+		FTransform Xf;
+		if (Leg.Kind == ERammsCurbLegKind::FourBar && Leg.Axle != ERammsCurbAxle::Center)
+		{
+			if (Leg.FourBar.CrankMotor.IsNone() || !Base.GetMotorTransform(Leg.FourBar.CrankMotor, Xf))
+			{
+				OutReason = FString::Printf(TEXT("the '%s' crank pivot cannot be located"), *Leg.Name.ToString());
+				return false;
+			}
+			const FVector P = Xf.GetLocation();
+			(Leg.Axle == ERammsCurbAxle::Front ? FrontPivots : RearPivots) += P;
+			++(Leg.Axle == ERammsCurbAxle::Front ? NF : NR);
+			PivotSum += FVector2D(P.X, P.Y);
+		}
+		if (!Base.GetMotorTransform(Leg.Wheel.MotorId, Xf))
+		{
+			OutReason = FString::Printf(TEXT("the '%s' wheel cannot be located"), *Leg.Name.ToString());
+			return false;
+		}
+		rammp::curb::TerrainWheel& W = Out.wheels.emplace_back();
+		W.name = RammsCurb::ToLib(Leg.Name);
+		W.centre = RammsCurb::ToLib(Xf.GetLocation());
+		W.radius_cm = Leg.WheelRadiusCm;
+		W.tyre_width_cm = Leg.TyreWidthCm;
+		W.contact_width_cm = rammp::curb::contact_width(Leg.TyreWidthCm, Leg.ContactWidthCm);
+		W.front = Leg.Axle == ERammsCurbAxle::Front;
+		OutGround = FMath::Min(OutGround, W.centre.z() - Leg.WheelRadiusCm);
+	}
+	if (NF == 0 || NR == 0 || Out.wheels.size() == 0)
+	{
+		OutReason = TEXT("the robot's wheels and pivots cannot be located yet");
+		return false;
+	}
+	const FVector Along = Horizontal(FrontPivots / NF - RearPivots / NR);
+	if (Along.IsNearlyZero())
+	{
+		OutReason = TEXT("the robot's heading cannot be told from its pivots");
+		return false;
+	}
+	Out.origin = RammsCurb::ToLib(PivotSum / (NF + NR));
+	Out.heading = RammsCurb::ToLib(FVector2D(Along.X, Along.Y).GetSafeNormal());
+	return true;
+}
+
+double URammsCurbNegotiationController::LookReachCm(float RangeCm) const
+{
+	return Tuning.MaxStepHeight
+		+ (FMath::Max(Tuning.DetectRange, RangeCm) + DetectBehindCm) * FMath::Tan(FMath::DegreesToRadians(FMath::Min(Tuning.MaxSurfaceSlopeDeg, 45.0f)))
+		+ DetectTraceMarginCm;
+}
+
+bool URammsCurbNegotiationController::WayInput(rammp::curb::StepInWayInput& Out, double& OutGround, FString& OutReason) const
+{
+	URammsRobotBaseComponent* const Base = EnsureBase();
+	rammp::curb::TerrainFitInput	From;
+	if (!Base || !LocateForLook(*Base, From, OutGround, OutReason))
+	{
+		return false;
+	}
+	Out.origin = From.origin;
+	Out.heading = From.heading;
+	Out.wheels = MoveTemp(From.wheels);
+	return true;
+}
+
+rammp::curb::StepInWay URammsCurbNegotiationController::StepInTheWay(float RangeCm, const RammsCurb::FCurbEdge* Before) const
+{
+	return StepBeside(nullptr, RangeCm, 0.0, 0.0, Before);
+}
+
+rammp::curb::StepInWay URammsCurbNegotiationController::StepBeside(const IRammsDriveMode* Mode, float ReachCm, double Turn, double Slide, const RammsCurb::FCurbEdge* Before, bool bDropsOnly) const
+{
+	rammp::curb::StepInWay Out;
+	LookFor(ReachCm, Before, [&](const rammp::curb::StepInWayInput& All, const auto& SurfaceAt) {
+		rammp::curb::StepInWayInput In = All;
+		In.drops_only = bDropsOnly;
+		if (Mode == nullptr)
+		{
+			Out = rammp::curb::step_in_way(In, SurfaceAt);
+			return;
+		}
+		// It turns about the middle of its centre wheels where they drive it, and about its own where its corner ones do.
+		FVector2D Centers = FVector2D::ZeroVector;
+		int32	  Num = 0;
+		if (const URammsRobotBaseComponent* const Base = EnsureBase(); Base && Cast<URammsHolonomicDriveController>(Mode) == nullptr)
+		{
+			for (const FRammsCurbLeg& Leg : Legs)
+			{
+				FTransform Wheel;
+				if (Leg.Axle == ERammsCurbAxle::Center && Base->GetMotorTransform(Leg.Wheel.MotorId, Wheel))
+				{
+					Centers += FVector2D(Wheel.GetLocation().X, Wheel.GetLocation().Y);
+					++Num;
+				}
+			}
+		}
+		const rammp::Vec2d Right(-In.heading.y(), In.heading.x());
+		Out = rammp::curb::step_beside(In, Num > 0 ? RammsCurb::ToLib(Centers / Num) : In.origin, Turn, Right * Slide, SurfaceAt);
+	});
+	return Out;
+}
+
+double URammsCurbNegotiationController::WayOver(float RangeCm) const
+{
+	double Out = 0.0;
+	LookFor(RangeCm, nullptr, [&Out](const rammp::curb::StepInWayInput& In, const auto& SurfaceAt) { Out = rammp::curb::way_over(In, SurfaceAt); });
+	return Out;
+}
+
+template <typename FLook>
+void URammsCurbNegotiationController::LookFor(float ReachCm, const RammsCurb::FCurbEdge* Before, const FLook& Look) const
+{
+	const UWorld* const			World = GetWorld();
+	rammp::curb::StepInWayInput In;
+	double						Ground = 0.0;
+	FString						Why;
+	if (!World || !WayInput(In, Ground, Why))
+	{
+		return;
+	}
+	RammsCurb::SetWayInput(In, Assist, ReachCm, Before);
+	const RammsCurb::FSurfaceTraceBatch Batch(SurfaceTraceParams, GetOwner());
+	const auto							SurfaceAt = [this, World, Ground, Reach = LookReachCm(ReachCm)](const rammp::Vec2d& At, double& OutZ) {
+		 FHitResult Hit;
+		 if (!World->LineTraceSingleByChannel(Hit, FVector(At.x(), At.y(), Ground + Reach), FVector(At.x(), At.y(), Ground - Reach), ECC_Visibility, *SurfaceTraceParams))
+		 {
+			 return false;
+		 }
+		 OutZ = Hit.ImpactPoint.Z;
+		 return true;
+	};
+	Look(In, SurfaceAt);
+}
+
 bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCurbTerrain& OutTerrain, FString& OutReason,
-	rammp::curb::TerrainFitInput* OutInput) const
+	rammp::curb::TerrainFitInput* OutInput, float AtLeastCm) const
 {
 	OutTerrain = FRammsCurbTerrain();
 	URammsRobotBaseComponent* Base = EnsureBase();
@@ -9198,13 +9414,10 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 		return false;
 	}
 
-	// The chassis from its corner crank pivots -- their centroid and the
-	// heading from the rear ones to the front -- and every wheel: all of them,
-	// or no answer, since a wheel that cannot be located would leave the scan
-	// short of the robot's footprint.
 	rammp::curb::TerrainFitInput In;
 	In.set_tuning(RammsCurb::ToLib(Tuning));
 	In.check_wheels = bBeforeStart;
+	In.detect_range_cm = FMath::Max(In.detect_range_cm, AtLeastCm);
 	if (!bBeforeStart)
 	{
 		// (What was taken on at a limit is not in doubt for reading a little past it from nearer by.)
@@ -9213,52 +9426,11 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 		In.max_surface_slope_deg += LookAgainDeg;
 		In.max_approach_deg += LookAgainDeg;
 	}
-	FVector	  FrontPivots = FVector::ZeroVector, RearPivots = FVector::ZeroVector;
-	FVector2D PivotSum = FVector2D::ZeroVector;
-	int32	  NF = 0, NR = 0;
-	double	  Ground = TNumericLimits<double>::Max();
-	for (const FRammsCurbLeg& Leg : Legs)
+	double Ground = 0.0;
+	if (!LocateForLook(*Base, In, Ground, OutReason))
 	{
-		FTransform Xf;
-		if (Leg.Kind == ERammsCurbLegKind::FourBar && Leg.Axle != ERammsCurbAxle::Center)
-		{
-			if (Leg.FourBar.CrankMotor.IsNone() || !Base->GetMotorTransform(Leg.FourBar.CrankMotor, Xf))
-			{
-				OutReason = FString::Printf(TEXT("the '%s' crank pivot cannot be located"), *Leg.Name.ToString());
-				return false;
-			}
-			const FVector P = Xf.GetLocation();
-			(Leg.Axle == ERammsCurbAxle::Front ? FrontPivots : RearPivots) += P;
-			++(Leg.Axle == ERammsCurbAxle::Front ? NF : NR);
-			PivotSum += FVector2D(P.X, P.Y);
-		}
-		if (!Base->GetMotorTransform(Leg.Wheel.MotorId, Xf))
-		{
-			OutReason = FString::Printf(TEXT("the '%s' wheel cannot be located"), *Leg.Name.ToString());
-			return false;
-		}
-		rammp::curb::TerrainWheel& W = In.wheels.emplace_back();
-		W.name = RammsCurb::ToLib(Leg.Name);
-		W.centre = RammsCurb::ToLib(Xf.GetLocation());
-		W.radius_cm = Leg.WheelRadiusCm;
-		W.tyre_width_cm = Leg.TyreWidthCm;
-		W.contact_width_cm = rammp::curb::contact_width(Leg.TyreWidthCm, Leg.ContactWidthCm);
-		W.front = Leg.Axle == ERammsCurbAxle::Front;
-		Ground = FMath::Min(Ground, W.centre.z() - Leg.WheelRadiusCm);
-	}
-	if (NF == 0 || NR == 0 || In.wheels.size() == 0)
-	{
-		OutReason = TEXT("the robot's wheels and pivots cannot be located yet");
 		return false;
 	}
-	const FVector Along = Horizontal(FrontPivots / NF - RearPivots / NR);
-	if (Along.IsNearlyZero())
-	{
-		OutReason = TEXT("the robot's heading cannot be told from its pivots");
-		return false;
-	}
-	In.origin = RammsCurb::ToLib(PivotSum / (NF + NR));
-	In.heading = RammsCurb::ToLib(FVector2D(Along.X, Along.Y).GetSafeNormal());
 	if (bBeforeStart)
 	{
 		GatherFarDepthNeed(In.far_depth_need);
@@ -9267,9 +9439,7 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 	// Trace straight down past the robot itself, over a band about the lowest
 	// wheel bottom wide enough for the steepest surfaces the detection accepts
 	// across the whole scan, and the largest step.
-	const double Reach = Tuning.MaxStepHeight
-		+ (Tuning.DetectRange + DetectBehindCm) * FMath::Tan(FMath::DegreesToRadians(FMath::Min(Tuning.MaxSurfaceSlopeDeg, 45.0f)))
-		+ DetectTraceMarginCm;
+	const double				 Reach = LookReachCm(AtLeastCm);
 	const FCollisionQueryParams& Params = *SurfaceTraceParams;
 	// The debug view's sensing and terrain layers draw every trace a scan
 	// makes; recorded only while one of them is on.
@@ -9616,6 +9786,8 @@ void URammsCurbNegotiationController::DescribeControls(FRammsControlSurface& Out
 	Stop.Order = 1;
 	OutSurface.Add(Stop);
 
+	OutSurface.Add(RammsCurb::MakeOverrideControl(2));
+
 	FRammsControlAxis State;
 	State.Id = PhaseControlId();
 	State.Group = Group;
@@ -9623,7 +9795,7 @@ void URammsCurbNegotiationController::DescribeControls(FRammsControlSurface& Out
 	State.Kind = ERammsControlKind::Enum;
 	State.Units = ERammsControlUnits::None;
 	State.bReadOnly = true;
-	State.Order = 3;
+	State.Order = 4;
 	const UEnum* PhaseEnum = StaticEnum<ERammsCurbPhase>();
 	for (int32 i = 0; i < PhaseEnum->NumEnums() - 1; ++i)
 	{
@@ -9631,11 +9803,11 @@ void URammsCurbNegotiationController::DescribeControls(FRammsControlSurface& Out
 	}
 	State.Range = FVector2D(0.0, FMath::Max(0, State.EnumLabels.Num() - 1));
 	OutSurface.Add(State);
-	OutSurface.Add(RammsCurb::MakeStatusControl(2));
+	OutSurface.Add(RammsCurb::MakeStatusControl(3));
 
-	OutSurface.Add(RammsCurb::MakeAssistControl(Assist.bEnabled, 4));
+	OutSurface.Add(RammsCurb::MakeAssistControl(Assist.bEnabled, 5));
 	// The rider's preferences: how the next crossing runs.
-	RammsCurb::DescribePreferenceControls(OutSurface, Preferences, 5);
+	RammsCurb::DescribePreferenceControls(OutSurface, Preferences, 6);
 
 	// The rider's stick (Stick), while a crossing has the robot: the drive
 	// controls every drive mode offers, so that the stick a rider holds reaches
@@ -9790,6 +9962,12 @@ FString URammsCurbNegotiationController::GetStatusLine(ERammsControlTextSeverity
 	{
 		OutSeverity = ESeverity::Attention;
 		return !Status.IsEmpty() && Status != EndStatus ? Astride + TEXT(" Not crossing: ") + Status : Astride;
+	}
+	// Curb assist has stopped the robot short of a curb it does not cross, or lets the rider drive on over it.
+	if (const FString Words = AssistStop.IsValid() ? AssistStop->Words(Assist) : FString(); !Words.IsEmpty())
+	{
+		OutSeverity = ESeverity::Attention;
+		return Words;
 	}
 	// A start refused since the last crossing ended says why; else how that one ended.
 	if (!Status.IsEmpty() && Status != EndStatus)
@@ -9994,6 +10172,10 @@ bool URammsCurbNegotiationController::TriggerControl(FName Id)
 	{
 		Abort();
 		return true;
+	}
+	if (Id == RammsCurb::OverrideControlId())
+	{
+		return AssistStop.IsValid() && !IsNegotiating() && AssistStop->DriveOn();
 	}
 	if (Id == RammsCurb::AssistControlId())
 	{
@@ -10437,6 +10619,10 @@ bool URammsCurbNegotiationController::AllowsControlWhileStopped(FName Id) const
 
 void URammsCurbNegotiationController::OnRobotStopped(ERammsStopCause Cause)
 {
+	if (AssistStop.IsValid())
+	{
+		AssistStop->Reset();
+	}
 	const FString Why = Cause == ERammsStopCause::EmergencyStop ? TEXT("emergency stop") : TEXT("power lost");
 	// Ended astride the curb (a wheel already across): said for as long as the robot stands there.
 	{
@@ -10508,13 +10694,16 @@ void URammsCurbNegotiationController::OnRobotPowerRestored()
 	bHoldingWheels = false;
 	bHandOverHold = bHandOverBraked = false;
 	bHandBackPending = bHandBackOnFinish = false;
-	bAssistStarted = false;
 	StickInput = FVector::ZeroVector;
 	DriveSpeed = 0.0f;
 	ReleaseWheelBrakes();
 	if (AssistWatch.IsValid())
 	{
 		AssistWatch->Reset();
+	}
+	if (AssistStop.IsValid())
+	{
+		AssistStop->Reset();
 	}
 	Assist = AuthoredAssist;
 	Preferences = AuthoredPreferences;
