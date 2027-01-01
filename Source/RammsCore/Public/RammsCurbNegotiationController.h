@@ -38,6 +38,7 @@ namespace rammp::curb
 	struct RobotModel;
 	struct RunTelemetry;
 	struct StepInWay;
+	struct StepInWayInput;
 	struct TerrainFitInput;
 	struct TerrainWheel;
 	class CurbPlanner;
@@ -60,6 +61,7 @@ namespace RammsCurb
 	class FAssistStop;
 	class FAssistWatch;
 	enum class EAssistFound : uint8;
+	struct FCurbEdge;
 } // namespace RammsCurb
 
 /*
@@ -1784,10 +1786,20 @@ private:
 	void StepAssist(float DeltaTime);
 	/** The watch looks: a crossing of the step ahead begun, if it is one to cross; why not, if it is not. StopReachCm: how
 	 *  far ahead one that is not matters by now. */
-	RammsCurb::EAssistFound LookToCross(float StopReachCm, FString& Why);
-	/** The nearest step in the way of the wheels, within RangeCm of the foremost one's centre, whether or not the detection
-	 *  makes a curb of it (rammp::curb::step_in_way). */
-	rammp::curb::StepInWay StepInTheWay(float RangeCm) const;
+	RammsCurb::EAssistFound LookToCross(float StopReachCm, FString& Why, RammsCurb::FCurbEdge& Edge);
+	/** The nearest step in the way of the wheels, within RangeCm of their centres, whether or not the detection makes a curb
+	 *  of it (rammp::curb::step_in_way); up to the edge Before, where that is to be crossed. */
+	rammp::curb::StepInWay StepInTheWay(float RangeCm, const RammsCurb::FCurbEdge* Before) const;
+	/** The same for Mode turning the robot on the spot, or sliding it (rammp::curb::step_beside; 1: to the right). No Mode:
+	 *  ahead. */
+	rammp::curb::StepInWay StepBeside(const IRammsDriveMode* Mode, float ReachCm, double Turn, double Slide, const RammsCurb::FCurbEdge* Before, bool bDropsOnly = false) const;
+	/** How far it has to go until all of it is over the step ahead (rammp::curb::way_over; cm, 0: none within RangeCm). */
+	double WayOver(float RangeCm) const;
+	/** Look(In, SurfaceAt) for any of them, as far as ReachCm. */
+	template <typename FLook>
+	void LookFor(float ReachCm, const RammsCurb::FCurbEdge* Before, const FLook& Look) const;
+	/** Where the robot is and its wheels are, for any; and the height of the ground. */
+	bool WayInput(rammp::curb::StepInWayInput& Out, double& OutGround, FString& OutReason) const;
 	/** Curb assist slowing the robot to Assist.EntrySpeedCmS for a step ahead: every tick between looks, the edge's
 	 *  distance from the last look less the way driven since (along the heading then), the drive mode that has the
 	 *  robot asked to go no faster than the braking curve allows (SetDriveSpeedScale), or the ask withdrawn. */

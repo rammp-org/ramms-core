@@ -4,6 +4,7 @@
 #include "Curb/RammsCurbAssist.h"
 #include "Misc/AutomationTest.h"
 #include "RammsCurbNegotiationTypes.h"
+#include "RammsDriveHandOver.h"
 #include "RammsDriveMode.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -178,181 +179,568 @@ bool FRammsCurbAssistRoomTest::RunTest(const FString& Parameters)
 
 namespace
 {
-	/** A drive mode that does as it is asked, a tick later: its speed follows the stick at once, and held back or slowed, as said. */
+	/**
+	 * A robot on made-up ground under a drive mode that does as it is asked at once, and brakes at Decel: held back as the
+	 * real ones are (RammsDrive::FDriveHold). Its front wheels are 25 cm ahead of where it turns about and its rear ones 60
+	 * behind, 50 cm apart, 10 cm in radius.
+	 */
 	struct FAssistTestDrive : public IRammsDriveMode
 	{
-		bool  bCan = true;
-		float Top = 100.0f;
-		float Stick = 0.0f;
-		float Scale = 1.0f;
-		float HeldFor = 0.0f;
-		float Speed = 0.0f;
-		float X = 0.0f;
+		bool				   bCan = true;
+		float				   Top = 100.0f;
+		double				   Decel = 200.0;
+		FVector				   Stick = FVector::ZeroVector; // forward, turning right, sliding right
+		RammsDrive::FDriveHold Hold;
+		float				   Scale = 1.0f;
+		double				   Clock = 0.0;
+		double				   Speed = 0.0;
+		double				   Slide = 0.0;
+		double				   Turn = 0.0;
+		FVector2D			   At = FVector2D::ZeroVector;
+		double				   Yaw = 0.0;
 
 		virtual FName GetDriveModeId() const override { return FName(TEXT("made_up")); }
 		virtual FText GetDriveModeDisplayName() const override { return FText::GetEmpty(); }
 		virtual bool  IsDriveModeActive() const override { return true; }
 		virtual void  SetDriveModeActive(bool) override {}
-		virtual bool  HoldBackForward(FName, float HoldSeconds) override
+		virtual bool  CanHoldBack() const override { return bCan; }
+		virtual bool  HoldBack(FName Requester, ERammsDriveWays Ways, float HoldSeconds) override
 		{
-			HeldFor = bCan ? HoldSeconds : 0.0f;
+			Hold.Set(Requester, Ways, bCan ? HoldSeconds : 0.0f, Clock);
 			return bCan;
 		}
 		virtual void  SetDriveSpeedScale(FName, float Scale01, float) override { Scale = Scale01; }
-		virtual float GetAskedSpeedCmS() const override { return FMath::Abs(Stick) * Top; }
+		virtual float GetAskedSpeedCmS() const override { return static_cast<float>(FMath::Abs(Stick.X)) * Top; }
 
-		void Go(float Dt)
+		FVector2D Heading() const { return FVector2D(FMath::Cos(Yaw), FMath::Sin(Yaw)); }
+		FVector2D Wheel(int32 Index) const
 		{
-			const float To = HeldFor > 0.0f ? FMath::Min(0.0f, Stick * Top) : Stick * Top * Scale;
-			// (Stopped at 200 cm/s^2; off as it is asked.)
-			Speed = To < Speed ? FMath::Max(To, Speed - 200.0f * Dt) : To;
-			HeldFor -= Dt;
-			X += Speed * Dt;
+			const double Along = Index < 2 ? 25.0 : -60.0, Across = Index % 2 == 0 ? -25.0 : 25.0;
+			return At + Heading() * Along + FVector2D(-Heading().Y, Heading().X) * Across;
 		}
+
+		void Go(double Dt)
+		{
+			const FVector To = Hold.Step(FVector(Stick.X, Stick.Z, Stick.Y), Speed, Clock);
+			const double  Forward = To.X * Top * Scale;
+			Speed = Forward < Speed ? FMath::Max(Forward, Speed - Decel * Dt) : Forward;
+			Slide = To.Y * 50.0;
+			Turn = To.Z * 1.0;
+			Yaw += Turn * Dt;
+			At += (Heading() * Speed + FVector2D(-Heading().Y, Heading().X) * Slide) * Dt;
+		}
+	};
+
+	/** That robot driven by a rider with curb assist on, towards a step: and the controller's part in it, to look when it is
+	 *  asked to (rammp::curb::step_in_way on the made-up ground). */
+	struct FAssistRide
+	{
+		FRammsCurbAssist	   Assist;
+		FRammsCurbStick		   Stick;
+		FAssistTestDrive	   Drive;
+		RammsCurb::FAssistStop Stop;
+		/** The ground is Height higher (or lower) from a line through EdgeAt on, whose way across is AcrossDeg round; and as high
+		 *  as BlockHeight over a square about BlockAt, BlockHalf to each side. */
+		FVector2D				EdgeAt = FVector2D(325.0, 0.0);
+		double					AcrossDeg = 0.0;
+		double					Height = -25.0;
+		FVector2D				BlockAt = FVector2D::ZeroVector;
+		double					BlockHalf = 10.0;
+		double					BlockHeight = 0.0;
+		RammsCurb::EAssistFound Says = RammsCurb::EAssistFound::Refused;
+		bool					bWatchLooks = true;
+		bool					bSaysHowFarOff = false;
+		/** The drive ticks before the controller, not after it. */
+		bool   bDriveFirst = false;
+		double Dt = 1.0 / 60.0;
+		/** What the controller makes of how it brakes (cm/s^2). */
+		double DecelSaid = 200.0;
+		int32  Looks = 0;
+		/** The nearest that a wheel's centre has been to the edge, short of it (cm; below 0: past it). */
+		double Least = 1.0e6;
+
+		FAssistRide() { Assist.bEnabled = true; }
+
+		FVector2D Across() const { return FVector2D(FMath::Cos(FMath::DegreesToRadians(AcrossDeg)), FMath::Sin(FMath::DegreesToRadians(AcrossDeg))); }
+		/** How far the nearest wheel's centre is short of the edge (cm), and the furthest one. */
+		double Short() const { return FMath::Min(FMath::Min(ShortOf(0), ShortOf(1)), FMath::Min(ShortOf(2), ShortOf(3))); }
+		double Last() const { return FMath::Max(FMath::Max(ShortOf(0), ShortOf(1)), FMath::Max(ShortOf(2), ShortOf(3))); }
+		double ShortOf(int32 Index) const { return FVector2D::DotProduct(EdgeAt - Drive.Wheel(Index), Across()); }
+		bool   Ground(const rammp::Vec2d& P, double& Z) const
+		{
+			const FVector2D At = RammsCurb::FromLib(P);
+			const bool		bOnBlock = BlockHeight != 0.0 && FMath::Abs(At.X - BlockAt.X) < BlockHalf && FMath::Abs(At.Y - BlockAt.Y) < BlockHalf;
+			Z = bOnBlock ? BlockHeight : FVector2D::DotProduct(At - EdgeAt, Across()) >= 0.0 ? Height
+																							 : 0.0;
+			return true;
+		}
+		template <typename FLook>
+		void LookFor(float RangeCm, const RammsCurb::FCurbEdge* Before, const FLook& To) const
+		{
+			rammp::curb::StepInWayInput In;
+			In.origin = RammsCurb::ToLib(Drive.At);
+			In.heading = RammsCurb::ToLib(Drive.Heading());
+			for (int32 Index = 0; Index < 4; ++Index)
+			{
+				rammp::curb::TerrainWheel W;
+				W.centre = RammsCurb::ToLib(FVector(Drive.Wheel(Index), 10.0));
+				W.front = Index < 2;
+				In.wheels.push_back(W);
+			}
+			RammsCurb::SetWayInput(In, Assist, RangeCm, Before);
+			To(In, [this](const rammp::Vec2d& P, double& Z) { return Ground(P, Z); });
+		}
+		rammp::curb::StepInWay Look(float RangeCm, double Turn, double Slide, const RammsCurb::FCurbEdge* Before, bool bDropsOnly = false) const
+		{
+			rammp::curb::StepInWay Out;
+			LookFor(RangeCm, Before, [&](rammp::curb::StepInWayInput& In, const auto& Surface) {
+				In.drops_only = bDropsOnly;
+				Out = Turn == 0.0 && Slide == 0.0 ? rammp::curb::step_in_way(In, Surface)
+												  : rammp::curb::step_beside(In, In.origin, Turn, rammp::Vec2d(-Drive.Heading().Y * Slide, Drive.Heading().X * Slide), Surface);
+			});
+			return Out;
+		}
+		void Tick(const FVector& Held)
+		{
+			Drive.Clock += Dt;
+			Drive.Stick = Held;
+			if (bDriveFirst)
+			{
+				Drive.Go(Dt);
+			}
+			RammsCurb::FAssistStop::FTick T;
+			T.Dt = T.Frame = Dt;
+			T.Clock = Drive.Clock;
+			T.Forward = Held.X;
+			T.Turn = Held.Y;
+			T.Slide = Held.Z;
+			T.At = Drive.At;
+			T.Heading = Drive.Heading();
+			RammsCurb::FAssistBrakes Brakes;
+			Brakes.DecelCmS2 = DecelSaid;
+			Brakes.LagSeconds = 2.0 * Dt;
+			Brakes.LengthCm = 85.0;
+			// (Not followed while it stands and is left alone: as the controllers have it.)
+			FAssistTestDrive* const Mode = Stop.WantsTicks(T) ? &Drive : nullptr;
+			const bool				bLook = Stop.Step(Assist, Stick, T, Mode);
+			if (Stop.WantsWayOver())
+			{
+				LookFor(RammsCurb::FAssistStop::WayOverRangeCm, nullptr, [this](const rammp::curb::StepInWayInput& In, const auto& Surface) { Stop.SetWayOver(rammp::curb::way_over(In, Surface)); });
+			}
+			Stop.LookBeside(Assist, T, Brakes, Mode, [this](float ReachCm, double Turn, double Slide, bool bDropsOnly) { return Look(ReachCm, Turn, Slide, nullptr, bDropsOnly); });
+			if (bLook)
+			{
+				++Looks;
+				const float					  Reach = Stop.BeginLook(Assist, Brakes);
+				const RammsCurb::EAssistFound Found = bWatchLooks ? Says : RammsCurb::EAssistFound::NotAsked;
+				const RammsCurb::FCurbEdge	  Edge{ EdgeAt, Across() };
+				const double				  Off = AcrossDeg - FMath::RadiansToDegrees(Drive.Yaw);
+				Stop.Found(Found, bSaysHowFarOff ? FString::Printf(TEXT("the curb is %.0f deg off square"), Off) : FString(TEXT("it is too high")), false, Assist, [&]() { return Look(Reach, 0.0, 0.0, Found == RammsCurb::EAssistFound::Clear ? &Edge : nullptr); });
+			}
+			if (!bDriveFirst)
+			{
+				Drive.Go(Dt);
+			}
+			Least = FMath::Min(Least, Short());
+		}
+		void For(double Seconds, double Forward, double Turn = 0.0, double Slide = 0.0)
+		{
+			for (int32 i = FMath::RoundToInt(Seconds / Dt); i > 0; --i)
+			{
+				Tick(FVector(Forward, Turn, Slide));
+			}
+		}
+		FString Words() const { return Stop.Words(Assist); }
 	};
 } // namespace
 
-// Catches: a robot not stopped short of a curb that is not crossed, or stopped further off than it needs, or for one it
-// can go over, or for a wall; a stop that lets go while the stick is held, or to a quick tap; a way on that is not slow,
-// or does not end; one that says nothing of why; a mode that cannot be held back said to be stopped; and anything asked of
-// the drive once nothing is the matter, with the switch off, or while the rider does not drive.
+// Catches: a robot not stopped short of a curb that is not crossed, or stopped further off than it needs; one that says
+// nothing of why; a way on that is not slow, or does not end, or ends with the robot still on the edge; a mode that cannot be
+// held back said to be stopped; and anything asked of the drive once nothing is the matter, with the switch off, or while the
+// rider does not drive.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbAssistStopTest, "Ramms.Curb.Assist.StopsShortOfWhatIsNotCrossed",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FRammsCurbAssistStopTest::RunTest(const FString& Parameters)
 {
 	using namespace RammsCurb;
-	FRammsCurbAssist Assist;
-	Assist.bEnabled = true;
-	const FRammsCurbStick Stick;
-	const float			  Dt = 1.0f / 60.0f;
-	// A road with a step 300 cm ahead of the front wheels' centres (10 cm in radius), which the controller says it does not
-	// cross; the controller's part in it: look when asked to.
-	struct FRide
 	{
-		FAssistTestDrive Drive;
-		FAssistStop		 Stop;
-		float			 StepAt = 300.0f;
-		float			 Height = 25.0f;
-		EAssistFound	 Says = EAssistFound::Refused;
-		int32			 Looks = 0;
-		bool			 bWatchLooks = true;
-	};
-	const auto For = [&](FRide& R, float Seconds, float Forward) {
-		for (int32 i = FMath::RoundToInt(Seconds / Dt); i > 0; --i)
-		{
-			R.Drive.Stick = Forward;
-			FAssistStop::FTick T;
-			T.Dt = Dt;
-			T.Forward = Forward;
-			T.At = FVector2D(R.Drive.X, 0.0);
-			if (R.Stop.Step(Assist, Stick, T, &R.Drive) && !R.Stop.IsDrivingOn())
-			{
-				++R.Looks;
-				FAssistBrakes Brakes;
-				Brakes.DecelCmS2 = 200.0;
-				Brakes.LagSeconds = 2.0 * Dt;
-				const float RangeCm = R.Stop.BeginLook(Assist, Brakes);
-				R.Stop.Found(R.bWatchLooks ? R.Says : EAssistFound::NotAsked, TEXT("it is too high"), false, Assist, [&]() {
-					rammp::curb::StepInWay Step;
-					Step.ahead_cm = R.StepAt - R.Drive.X;
-					Step.height_cm = R.Height;
-					Step.found = Step.ahead_cm >= 0.0f && Step.ahead_cm <= RangeCm;
-					return Step;
-				});
-			}
-			R.Drive.Go(Dt);
-		}
-	};
-	{
-		FRide R;
-		For(R, 1.0f, 1.0f);
-		TestTrue(TEXT("a metre on: not yet"), !R.Stop.IsStopped() && R.Drive.HeldFor <= 0.0f && R.Stop.Words(Assist).IsEmpty());
-		For(R, 10.0f, 1.0f);
-		const float Short = R.StepAt - R.Drive.X - 10.0f;
-		TestTrue(FString::Printf(TEXT("stopped %.1f cm short of it (15 asked)"), Short), R.Stop.IsStopped() && R.Drive.Speed == 0.0f && Short >= 14.0f && Short <= 30.0f);
-		TestTrue(TEXT("...says why, and how to go on: ") + R.Stop.Words(Assist), R.Stop.Words(Assist).StartsWith(TEXT("Stopped: it is too high.")) && R.Stop.Words(Assist).Contains(TEXT("for 1 s")));
+		FAssistRide R;
+		R.For(1.0, 1.0);
+		TestTrue(TEXT("a metre on: not yet"), !R.Stop.IsStopped() && !R.Drive.Hold.IsHolding() && R.Words().IsEmpty());
+		R.For(10.0, 1.0);
+		const double Short = R.Short() - 10.0;
+		TestTrue(FString::Printf(TEXT("stopped %.1f cm short of it (15 asked)"), Short), R.Stop.IsStopped() && R.Drive.Speed == 0.0 && Short >= 14.0 && Short <= 30.0);
+		TestTrue(TEXT("...says for what, why, and how to go on: ") + R.Words(),
+			R.Words().StartsWith(TEXT("Stopped short of a 25 cm step down: it is too high.")) && R.Words().Contains(TEXT("for 1 s")));
 		FString News;
-		TestTrue(TEXT("...and the log"), R.Stop.TakeNews(News) && News.Contains(TEXT("too high")));
+		TestTrue(TEXT("...and the log: ") + News, R.Stop.TakeNews(News) && News.Contains(TEXT("too high")));
 		TestFalse(TEXT("...once"), R.Stop.TakeNews(News));
-		const float At = R.Drive.X;
-		For(R, 0.3f, 0.0f);
-		For(R, 0.6f, 1.0f);
-		For(R, 0.3f, 0.0f);
-		TestTrue(TEXT("a tap: it stays"), R.Stop.IsStopped() && R.Drive.X == At);
-		For(R, 1.2f, 1.0f);
-		TestTrue(TEXT("held for a second: on, slowly"), R.Stop.IsDrivingOn() && R.Drive.X > At && R.Drive.Speed > 39.0f && R.Drive.Speed < 41.0f);
-		TestTrue(TEXT("...and says so: ") + R.Stop.Words(Assist), R.Stop.Words(Assist).Contains(TEXT("Driving on")));
+		const FVector2D At = R.Drive.At;
+		R.For(0.4, 0.0);
+		R.For(0.6, 1.0);
+		R.For(0.4, 0.0);
+		TestTrue(TEXT("a tap: it stays"), R.Stop.IsStopped() && R.Drive.At == At);
+		R.For(1.2, 1.0);
+		TestTrue(TEXT("held for a second: on, slowly"), R.Stop.IsDrivingOn() && R.Drive.At.X > At.X && R.Drive.Speed > 39.0 && R.Drive.Speed < 41.0);
+		TestTrue(TEXT("...and says so: ") + R.Words(), R.Words().StartsWith(TEXT("Driving on over a 25 cm step down, as asked")));
 		R.Stop.TakeNews(News);
 		for (int32 i = 0; i < 1200 && R.Stop.IsDrivingOn(); ++i)
 		{
-			For(R, Dt, 1.0f);
+			R.Tick(FVector(1.0, 0.0, 0.0));
 		}
-		TestTrue(FString::Printf(TEXT("over %.0f cm past it (200)"), R.Drive.X - R.StepAt), FMath::Abs(R.Drive.X - R.StepAt - 200.0f) < 5.0f);
-		For(R, 1.0f, 1.0f);
-		TestTrue(TEXT("...at the stick's speed again"), !R.Stop.IsStopped() && R.Drive.Speed == 100.0f && R.Stop.Words(Assist).IsEmpty());
+		TestTrue(FString::Printf(TEXT("until all of it is over: its rear wheels %.0f cm past it (20)"), -R.Last()), FMath::Abs(R.Last() + 20.0) < 3.0);
+		R.For(1.0, 1.0);
+		TestTrue(TEXT("...at the stick's speed again"), !R.Stop.IsStopped() && R.Drive.Speed == 100.0 && R.Words().IsEmpty());
 		TestFalse(TEXT("...and not stopped for what is behind it: ") + News, R.Stop.TakeNews(News));
 	}
+	for (const double AcrossDeg : { 45.0, -60.0 })
 	{
-		FRide R;
-		For(R, 10.0f, 1.0f);
-		const float At = R.Drive.X;
+		// Met at an angle, its far side is over long after the near one.
+		FAssistRide R;
+		R.AcrossDeg = AcrossDeg;
+		R.For(10.0, 1.0);
+		TestTrue(TEXT("stopped at an angle, and driven on"), R.Stop.IsStopped() && R.Stop.DriveOn());
+		for (int32 i = 0; i < 1200 && R.Stop.IsDrivingOn(); ++i)
+		{
+			R.Tick(FVector(1.0, 0.0, 0.0));
+		}
+		TestTrue(FString::Printf(TEXT("%.0f deg off square: until its last wheel is over, %.0f cm past it"), AcrossDeg, -R.Last()), R.Last() < -5.0 && R.Last() > -25.0);
+		R.For(1.0, 1.0);
+		TestTrue(TEXT("...and not stopped again on the edge"), !R.Stop.IsStopped() && R.Drive.Speed == 100.0);
+	}
+	{
+		FAssistRide R;
+		R.For(10.0, 1.0);
+		const double X = R.Drive.At.X;
 		TestTrue(TEXT("curb.override: on"), R.Stop.IsStopped() && R.Stop.DriveOn());
 		TestFalse(TEXT("...not twice"), R.Stop.DriveOn());
-		Assist.OverrideSpeedCmS = 0.0f;
-		For(R, 0.2f, 1.0f);
-		TestTrue(TEXT("...as fast as asked, where that is set"), R.Drive.X > At && R.Drive.Speed == 100.0f);
-		Assist.OverrideSpeedCmS = FRammsCurbAssist().OverrideSpeedCmS;
-		TestFalse(TEXT("nothing stopped: nothing to drive on over"), FRide().Stop.DriveOn());
+		R.Assist.OverrideSpeedCmS = 0.0f;
+		R.For(0.2, 1.0);
+		TestTrue(TEXT("...as fast as asked, where that is set"), R.Drive.At.X > X && R.Drive.Speed == 100.0);
+		TestFalse(TEXT("nothing stopped: nothing to drive on over"), FAssistRide().Stop.DriveOn());
 		// Pressed before the robot was ever held back: no faster for that.
-		FRide				   Soon;
+		FAssistRide			   Soon;
 		rammp::curb::StepInWay Step;
 		Step.found = true;
 		Step.ahead_cm = 40.0f;
 		Soon.Stop.Refused(Step, TEXT("it is too high"));
 		TestTrue(TEXT("stopped, and driven on at once"), Soon.Stop.DriveOn());
-		For(Soon, 0.5f, 1.0f);
-		TestTrue(FString::Printf(TEXT("...at %.0f cm/s"), Soon.Drive.Speed), Soon.Stop.IsDrivingOn() && Soon.Drive.Speed > 39.0f && Soon.Drive.Speed < 41.0f);
-	}
-	{
-		FRide R;
-		For(R, 10.0f, 1.0f);
-		For(R, 2.0f, -0.5f);
-		TestTrue(TEXT("backed off: let go"), !R.Stop.IsStopped() && R.Drive.HeldFor <= 0.0f && R.Drive.Scale == 1.0f);
-		const int32 Looks = R.Looks;
-		For(R, 2.0f, -0.5f);
-		TestEqual(TEXT("backing: no looks"), R.Looks, Looks);
+		Soon.For(0.5, 1.0);
+		TestTrue(FString::Printf(TEXT("...at %.0f cm/s"), Soon.Drive.Speed), Soon.Stop.IsDrivingOn() && Soon.Drive.Speed > 39.0 && Soon.Drive.Speed < 41.0);
 	}
 	{
 		// Creeping up to it, with the stick too little forward for the watch to look: stopped all the same.
-		FRide R;
+		FAssistRide R;
 		R.bWatchLooks = false;
-		For(R, 30.0f, 0.2f);
-		TestTrue(TEXT("creeping: stopped, and why: ") + R.Stop.Words(Assist), R.Stop.IsStopped() && R.Drive.X < R.StepAt - 20.0f && R.Stop.Words(Assist).Contains(TEXT("further forward")));
+		R.For(30.0, 0.2);
+		TestTrue(TEXT("creeping: stopped, and why: ") + R.Words(), R.Stop.IsStopped() && R.Short() > 24.0 && R.Words().Contains(TEXT("further forward")));
 		// Pushed further, it is one that is crossed: let go.
 		R.bWatchLooks = true;
 		R.Says = EAssistFound::Clear;
-		For(R, 0.2f, 1.0f);
+		R.For(0.2, 1.0);
 		TestFalse(TEXT("one to cross after all: let go"), R.Stop.IsStopped());
 	}
 	{
-		FRide R;
+		FAssistRide R;
 		R.Drive.bCan = false;
-		For(R, 10.0f, 1.0f);
-		TestTrue(TEXT("a mode that cannot be held back: not said to be stopped"), !R.Stop.IsStopped() && R.Stop.Words(Assist).IsEmpty() && R.Drive.X > R.StepAt);
-		FRide Off;
-		Assist.bStopAtRefused = false;
-		For(Off, 10.0f, 1.0f);
-		TestTrue(TEXT("switched off: driven on, unasked"), !Off.Stop.IsStopped() && Off.Looks == 0 && Off.Drive.X > Off.StepAt);
-		Assist.bStopAtRefused = true;
-		FRide Later;
-		For(Later, 10.0f, 1.0f);
-		Assist.bEnabled = false;
-		For(Later, 1.0f, 1.0f);
-		TestTrue(TEXT("curb assist switched off while it stands: let go"), !Later.Stop.IsStopped() && Later.Drive.Speed == 100.0f);
-		Assist.bEnabled = true;
+		R.For(10.0, 1.0);
+		TestTrue(TEXT("a mode that cannot be held back: not said to be stopped"), !R.Stop.IsStopped() && R.Words().IsEmpty() && R.Short() < 0.0);
+		FAssistRide Off;
+		Off.Assist.bStopAtRefused = false;
+		Off.For(10.0, 1.0);
+		TestTrue(TEXT("switched off: driven on, unasked"), !Off.Stop.IsStopped() && Off.Looks == 0 && Off.Short() < 0.0);
+		FAssistRide Later;
+		Later.For(10.0, 1.0);
+		Later.Assist.bEnabled = false;
+		Later.For(1.0, 1.0);
+		TestTrue(TEXT("curb assist switched off while it stands: let go"), !Later.Stop.IsStopped() && Later.Drive.Speed == 100.0);
+	}
+	{
+		// A block in the way of a curb that is to be crossed; and the curb itself is none.
+		FAssistRide R;
+		R.Says = EAssistFound::Clear;
+		R.BlockAt = FVector2D(200.0, -25.0);
+		R.BlockHeight = 18.0;
+		R.For(10.0, 1.0);
+		TestTrue(TEXT("a block before a curb to cross: stopped for it: ") + R.Words(),
+			R.Stop.IsStopped() && R.Drive.Wheel(0).X + 10.0 < 190.0 - 14.0 && R.Words().StartsWith(TEXT("Stopped short of a 18 cm step up: it is in the way of the curb ahead")));
+		FAssistRide Clear;
+		Clear.Says = EAssistFound::Clear;
+		Clear.For(2.9, 1.0);
+		TestTrue(TEXT("nothing in the way of it: on to it"), !Clear.Stop.IsStopped() && Clear.Drive.Speed == 100.0);
+		// Somebody steps in between: what it is stopped for is there still.
+		FAssistRide Hidden;
+		Hidden.For(10.0, 1.0);
+		Hidden.BlockHalf = 40.0;
+		Hidden.BlockAt = Hidden.Drive.At + FVector2D(25.0 + 12.0 + 40.0, 0.0);
+		Hidden.BlockHeight = 150.0;
+		const FVector2D Stood = Hidden.Drive.At;
+		Hidden.For(1.0, 1.0);
+		TestTrue(TEXT("somebody stands before it: it stays stopped"), Hidden.Stop.IsStopped() && Hidden.Drive.At == Stood);
 	}
 	const FRammsControlAxis Go = MakeOverrideControl(2);
 	TestTrue(TEXT("curb.override: a button"), Go.Id == FName("curb.override") && Go.Group == FName("Curb") && Go.Kind == ERammsControlKind::Action);
+	return true;
+}
+
+// Catches: a robot that drives on over a curb it was stopped for though nobody asked it to: a stick that drops out for a
+// moment, as it brakes or stopped, or that wavers; one turned aside and pushed forward again; one backed off and brought on
+// again. A stop forgotten because the stick touched its middle at speed, or that lapses between long frames; and a word to
+// drive on that outlives the simulation being set back, or the robot being put elsewhere.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbAssistStaysTest, "Ramms.Curb.Assist.StaysStoppedUntilAskedToDriveOn",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsCurbAssistStaysTest::RunTest(const FString& Parameters)
+{
+	using namespace RammsCurb;
+	for (const double Out : { 1.0 / 60.0, 0.1, 0.2 })
+	{
+		for (double At = 2.0; At < 6.0; At += 0.35)
+		{
+			FAssistRide R;
+			R.For(At, 1.0);
+			R.For(Out, 0.0);
+			R.For(8.0, 1.0);
+			TestTrue(FString::Printf(TEXT("the stick dropped out for %.2f s at %.2f s: stopped still, never nearer than %.1f cm"), Out, At, R.Least), R.Stop.IsStopped() && R.Least > 22.0);
+		}
+	}
+	{
+		// The stick at its middle for a tick at full speed, when the step is as near as it brakes from.
+		for (double At = 2.3; At < 3.0; At += 0.05)
+		{
+			FAssistRide R;
+			R.For(At, 1.0);
+			R.For(R.Dt, 0.0);
+			R.For(6.0, 1.0);
+			TestTrue(FString::Printf(TEXT("through the middle at %.2f s: %.1f cm short at the least"), At, R.Least), R.Stop.IsStopped() && R.Least > 22.0);
+		}
+	}
+	{
+		FAssistRide R;
+		R.For(6.0, 1.0);
+		R.For(0.6, 0.6, 0.8);
+		R.For(4.0, 1.0);
+		TestTrue(FString::Printf(TEXT("turned %.0f deg aside and pushed forward: another try at it, and stopped"), FMath::RadiansToDegrees(R.Drive.Yaw)), R.Stop.IsStopped() && R.Least > 20.0);
+		R.For(0.5, 0.0);
+		R.For(1.3, 1.0);
+		TestTrue(TEXT("let go and held from there: on"), R.Stop.IsDrivingOn());
+	}
+	{
+		FAssistRide R;
+		R.For(6.0, 1.0);
+		R.For(0.4, -0.5);
+		TestTrue(TEXT("backed off: let go"), !R.Stop.IsStopped() && !R.Drive.Hold.IsHolding());
+		R.For(0.1, -1.0);
+		TestTrue(FString::Printf(TEXT("...as fast as asked (%.0f cm/s), and nothing said of going up to it: "), R.Drive.Speed) + R.Words(), R.Drive.Scale == 1.0f && R.Words().IsEmpty());
+		R.Drive.At.X += 10.0;
+		const int32 Looks = R.Looks;
+		R.For(0.1, -0.5);
+		TestEqual(TEXT("backing: no looks"), R.Looks, Looks);
+		R.For(0.5, 0.0);
+		double Fastest = 0.0;
+		bool   bSaidSlowly = false;
+		for (int32 i = 0; i < 360; ++i)
+		{
+			R.Tick(FVector(1.0, 0.0, 0.0));
+			Fastest = FMath::Max(Fastest, R.Drive.Speed);
+			bSaidSlowly = bSaidSlowly || R.Words().StartsWith(TEXT("Going up to"));
+		}
+		TestTrue(FString::Printf(TEXT("...and brought on again: stopped again, never nearer than %.1f cm"), R.Least), R.Stop.IsStopped() && R.Least > 22.0 && R.Short() < 45.0);
+		TestTrue(FString::Printf(TEXT("...slowly (%.0f cm/s), and says so"), Fastest), bSaidSlowly && Fastest < 90.0);
+	}
+	{
+		// Turned with the stick still forward, the reason is that of where it looks now; standing still, it does not waver.
+		FAssistRide R;
+		R.AcrossDeg = 30.0;
+		R.bSaysHowFarOff = true;
+		R.For(8.0, 0.6);
+		const FString First = R.Words();
+		TestTrue(TEXT("says how far off square: ") + First, First.Contains(TEXT("30 deg off")));
+		R.For(0.3, 0.6, 0.7);
+		R.For(0.3, 0.6);
+		TestTrue(TEXT("...and turned, how far now: ") + R.Words(), R.Stop.IsStopped() && R.Words().Contains(FString::Printf(TEXT("%.0f deg off"), 30.0 - FMath::RadiansToDegrees(R.Drive.Yaw))));
+	}
+	{
+		// It brakes three times as hard as it is reckoned to: a long way off, and then let closer.
+		FAssistRide R;
+		R.Drive.Decel = 600.0;
+		R.DecelSaid = 80.0;
+		R.For(20.0, 1.0);
+		TestTrue(FString::Printf(TEXT("stopped too far off at first: let closer, to %.1f cm"), R.Short()), R.Stop.IsStopped() && R.Short() > 24.0 && R.Short() < 46.0);
+	}
+	for (const bool bDriveFirst : { false, true })
+	{
+		for (const double Dt : { 1.0 / 240.0, 1.0 / 10.0, 0.3 })
+		{
+			FAssistRide R;
+			R.Dt = Dt;
+			R.bDriveFirst = bDriveFirst;
+			R.EdgeAt.X = 625.0;
+			R.For(18.0, 1.0);
+			const double Short = R.Short();
+			R.For(6.0, 1.0);
+			TestTrue(FString::Printf(TEXT("ticks of %.3f s, the drive %s: stopped %.1f cm short, and stays"), Dt, bDriveFirst ? TEXT("first") : TEXT("after"), Short),
+				R.Stop.IsStopped() && R.Least > 10.0 && R.Short() == Short);
+		}
+	}
+	{
+		FAssistRide R;
+		R.For(6.0, 1.0);
+		TestTrue(TEXT("driven on"), R.Stop.DriveOn());
+		R.For(0.1, 1.0);
+		R.Drive = FAssistTestDrive(); // (its clock too)
+		R.Least = 1.0e6;
+		R.For(8.0, 1.0);
+		TestTrue(FString::Printf(TEXT("the simulation set back: stopped as the first time, %.1f cm short"), R.Least), R.Stop.IsStopped() && R.Least > 22.0);
+		TestTrue(TEXT("driven on again"), R.Stop.DriveOn());
+		R.For(0.1, 1.0);
+		R.Drive.Clock = 0.0;
+		R.For(6.0, 0.3);
+		TestTrue(FString::Printf(TEXT("set back to hardly any way off: stopped, %.1f cm short"), R.Least), R.Stop.IsStopped() && R.Least > 12.0);
+		TestTrue(TEXT("and on once more"), R.Stop.DriveOn());
+		R.For(0.1, 1.0);
+		R.Drive.At.X -= 250.0;
+		R.Least = 1.0e6;
+		R.For(8.0, 1.0);
+		TestTrue(FString::Printf(TEXT("put elsewhere: stopped as the first time, %.1f cm short"), R.Least), R.Stop.IsStopped() && R.Least > 22.0);
+	}
+	return true;
+}
+
+// Catches: a wheel that goes over the edge as the robot, stopped short of it, turns on the spot or slides; and one held that
+// could go: turned the other way, or backed away first.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbAssistBesideTest, "Ramms.Curb.Assist.HeldFromTurningAWheelOver",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsCurbAssistBesideTest::RunTest(const FString& Parameters)
+{
+	using namespace RammsCurb;
+	for (const double AcrossDeg : { -70.0, -55.0, -40.0, 0.0, 40.0, 55.0, 70.0 })
+	{
+		for (const double Turn : { -1.0, -0.4, 0.4, 1.0 })
+		{
+			FAssistRide R;
+			R.AcrossDeg = AcrossDeg;
+			R.For(8.0, 0.6);
+			TestTrue(FString::Printf(TEXT("the edge %.0f deg round: stopped %.1f cm short"), AcrossDeg, R.Short()), R.Stop.IsStopped() && R.Least > 10.0);
+			const bool bTowards = Turn * AcrossDeg > 0.0;
+			R.For(0.5, 0.0);
+			R.For(10.0, 0.0, Turn);
+			TestTrue(FString::Printf(TEXT("the edge %.0f deg round, turned at %.1f to %.0f deg: %.1f cm short at the least"), AcrossDeg, Turn, FMath::RadiansToDegrees(R.Drive.Yaw), R.Least), R.Least > 6.0);
+			if (bTowards && FMath::Abs(AcrossDeg) >= 55.0)
+			{
+				TestTrue(TEXT("...held, and says so: ") + R.Words(), R.Drive.Turn == 0.0 && R.Words().Contains(TEXT("a wheel goes over it")));
+				const double Yaw = R.Drive.Yaw;
+				R.For(0.5, 0.0, -Turn);
+				TestTrue(TEXT("...the other way it turns"), FMath::Abs(R.Drive.Yaw - Yaw) > 0.1);
+			}
+		}
+	}
+	// Backed away from it as it is told to, and then turned: the same.
+	for (const double AcrossDeg : { -70.0, -40.0, 0.0, 40.0, 70.0 })
+	{
+		for (const double Turn : { -1.0, 1.0 })
+		{
+			FAssistRide R;
+			R.AcrossDeg = AcrossDeg;
+			R.For(8.0, 0.6);
+			for (int32 i = 0; i < 120 && R.Stop.IsStopped(); ++i)
+			{
+				R.Tick(FVector(-0.3, 0.0, 0.0));
+			}
+			TestFalse(TEXT("backed away: no longer stopped"), R.Stop.IsStopped());
+			R.For(2.0, 0.0);
+			R.For(8.0, 0.0, Turn);
+			TestTrue(FString::Printf(TEXT("backed away from an edge %.0f deg round and turned at %.0f to %.0f deg: %.1f cm short at the least"), AcrossDeg, Turn, FMath::RadiansToDegrees(R.Drive.Yaw), R.Least), R.Least > 3.0 && FMath::Abs(R.Drive.Yaw) > 0.3); // (its tyre 3 cm less)
+			if (R.Drive.Turn == 0.0)
+			{
+				TestTrue(TEXT("...held, and says so: ") + R.Words(), R.Words().Contains(TEXT("a wheel goes over")));
+			}
+			R.For(3.0, 0.0);
+			R.Drive.At -= R.Across() * 40.0;
+			const double Yaw = R.Drive.Yaw;
+			R.For(0.5, 0.0, Turn);
+			TestTrue(TEXT("...and with room for it, turned"), FMath::Abs(R.Drive.Yaw - Yaw) > 0.3);
+		}
+	}
+	// The stick rolled from forward round to the side: what is ahead is clear by then, and the edge is beside it still.
+	for (const double AcrossDeg : { 65.0, 75.0, -75.0 })
+	{
+		for (const double Forward : { 0.0, 0.2 })
+		{
+			FAssistRide R;
+			R.AcrossDeg = AcrossDeg;
+			R.For(8.0, 0.6);
+			const double Away = AcrossDeg > 0.0 ? -1.0 : 1.0;
+			R.For(0.3, 0.5, 0.4 * Away);
+			R.For(0.3, 0.3, 0.8 * Away);
+			for (int32 i = 0; i < 600 && FMath::Abs(R.Drive.Yaw) < 2.5; ++i)
+			{
+				R.Tick(FVector(Forward * (R.Short() < 40.0 ? 1.0 : 0.0), Away, 0.0));
+			}
+			TestTrue(FString::Printf(TEXT("the edge %.0f deg round, rolled round to %.1f forward and turned away to %.0f deg: %.1f cm short at the least"), AcrossDeg, Forward, FMath::RadiansToDegrees(R.Drive.Yaw), R.Least), R.Least > 2.5);
+		}
+	}
+	{
+		// A drop beside it that it was never stopped for; and a rise there, which is left to the rider.
+		for (const double Height : { -25.0, 12.0 })
+		{
+			FAssistRide R;
+			R.EdgeAt = FVector2D(0.0, 40.0);
+			R.AcrossDeg = 90.0;
+			R.Height = Height;
+			R.For(0.7, 0.0, -1.0); // (its rear swings out to it)
+			TestTrue(FString::Printf(TEXT("turned beside one of %.0f cm: %.1f cm short at the least"), Height, R.Least), Height < 0.0 ? R.Least > 2.5 && R.Drive.Turn == 0.0 : R.Drive.Yaw < -0.6 && R.Least < 0.0);
+			TestTrue(TEXT("...and says so: ") + R.Words(), R.Words().StartsWith(TEXT("Not that way: a wheel goes over a 25 cm step down")) == (Height < 0.0));
+			R.For(0.3, 0.0);
+			TestTrue(TEXT("...no longer, the stick let go"), R.Words().IsEmpty() && !R.Drive.Hold.IsHolding());
+			if (Height > 0.0)
+			{
+				continue;
+			}
+			// On ahead it is driven while it is kept from turning.
+			const FVector2D From = R.Drive.At;
+			R.For(0.5, 0.2, -1.0);
+			TestTrue(TEXT("...and driven ahead all the same"), FVector2D::Distance(R.Drive.At, From) > 5.0);
+		}
+	}
+	{
+		// Driven on slowly along a drop, the stick held hard away from it all the while: held, not by turns held and let go.
+		FAssistRide R;
+		R.EdgeAt = FVector2D(0.0, 33.0);
+		R.AcrossDeg = 90.0;
+		int32 Changes = 0;
+		bool  bWas = false;
+		for (int32 i = 0; i < 180; ++i)
+		{
+			R.Tick(FVector(0.45, -1.0, 0.0));
+			Changes += bWas != R.Drive.Hold.IsHolding() ? 1 : 0;
+			bWas = R.Drive.Hold.IsHolding();
+		}
+		TestTrue(FString::Printf(TEXT("along a drop, turned away from it: held %d times over, %.1f cm short at the least"), Changes, R.Least), Changes <= 1 && R.Least > 2.5);
+	}
+	for (const double RestSeconds : { 0.0, 5.0 })
+	{
+		// Near what it was stopped for, a rise counts too: after standing there for a while as well.
+		FAssistRide R;
+		R.AcrossDeg = 65.0;
+		R.Height = 12.0;
+		R.For(8.0, 0.6);
+		R.For(0.6, 0.0, -0.5);
+		R.For(0.2, 0.2);
+		TestFalse(TEXT("turned from a rise: let go"), R.Stop.IsStopped());
+		R.For(RestSeconds, 0.0);
+		R.For(4.0, 0.0, -1.0);
+		TestTrue(FString::Printf(TEXT("...and its rear not turned into it after %.0f s: %.1f cm short at the least"), RestSeconds, R.Least), R.Least > 2.5);
+	}
+	for (const double Slide : { -1.0, 1.0 })
+	{
+		FAssistRide R;
+		R.AcrossDeg = 45.0;
+		R.For(8.0, 0.6);
+		R.For(0.5, 0.0);
+		R.For(8.0, 0.0, 0.0, Slide);
+		TestTrue(FString::Printf(TEXT("slid at %.0f: %.1f cm short at the least"), Slide, R.Least), R.Least > 6.0);
+		TestTrue(TEXT("...held only the way that takes it over: ") + R.Words(), (R.Drive.Slide == 0.0) == (Slide > 0.0));
+	}
 	return true;
 }
 

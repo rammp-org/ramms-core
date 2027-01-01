@@ -397,9 +397,11 @@ struct RAMMSCORE_API FRammsCurbStick
  * cross -- the stick past its Stick.EngageFraction, in whichever drive mode has the robot -- has the crossing started
  * for them once the edge is within TriggerDistanceCm (sooner at speed: StopMarginCm), on the move; from there the stick drives it as FRammsCurbStick
  * says. It does not steer. At a curb the controller refuses (too high, too far off square, nothing to land on) the
- * robot is stopped, StopShortCm short of it, and kept from going forward (bStopAtRefused): the status (curb.status) says
- * why, and the rider turns or backs away -- or lets go of the stick and then holds it forward for OverrideHoldSeconds
- * (or presses curb.override), and drives on over it, no faster than OverrideSpeedCmS. After a crossing it started that
+ * robot is stopped, StopShortCm short of it, and kept from going forward, and from turning or sliding a wheel over it
+ * (bStopAtRefused): the status (curb.status) says why, and the rider turns or backs away -- or lets go of the stick and
+ * then, the robot standing where it did, holds it forward for OverrideHoldSeconds (or presses curb.override), and drives
+ * on over it, no faster than OverrideSpeedCmS. A stick that drops out for a moment is not let go; and the first push
+ * after the robot has been turned or moved asks for the curb to be crossed from there, no more. After a crossing it started that
  * did not finish (stopped, cancelled), it waits for the stick to be let go before it starts another.
  */
 USTRUCT(BlueprintType)
@@ -444,8 +446,8 @@ struct RAMMSCORE_API FRammsCurbAssist
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Assist", meta = (ClampMin = "0.0"))
 	float ScanIntervalSeconds = 0.1f;
 
-	/** Stop short of a curb that is not crossed. Off, the rider drives on over it unhindered: the status says why it is
-	 *  not crossed, and no more. */
+	/** Stop short of a curb that is not crossed, and keep the robot from turning or sliding a wheel off an edge. Off, the
+	 *  rider drives on over it unhindered: the status says why it is not crossed, and no more. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Assist|Stop")
 	bool bStopAtRefused = true;
 
@@ -462,12 +464,12 @@ struct RAMMSCORE_API FRammsCurbAssist
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Assist|Stop", meta = (ClampMin = "1.0"))
 	float StopMostRiseCm = 40.0f;
 
-	/** Stopped, the stick let go and then held forward this long (s) drives on. The push that brought the robot there
-	 *  does not count, however long it is held. */
+	/** Stopped, the stick let go (for 0.3 s) and then held forward this long (s) drives on. The push that brought the robot
+	 *  there does not count, however long it is held, nor does the first one after the robot has been turned or moved. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Assist|Stop", meta = (ClampMin = "0.1"))
 	float OverrideHoldSeconds = 1.0f;
 
-	/** Driving on at the rider's word, the robot goes no faster than this (cm/s), until it is two metres past it, has turned
+	/** Driving on at the rider's word, the robot goes no faster than this (cm/s), until all of it is past it, it has turned
 	 *  away or the stick has been let go for three seconds. 0: as fast as the stick asks. No slower than a tenth of that in
 	 *  any case, and a drive whose stick asks for torque rather than a speed is not slowed (IRammsDriveMode::SetDriveSpeedScale). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Assist|Stop", meta = (ClampMin = "0.0"))

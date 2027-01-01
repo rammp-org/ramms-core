@@ -9,6 +9,19 @@
 
 #include "RammsDriveMode.generated.h"
 
+/** Ways a robot is driven, as the drive controls name them (IRammsDriveMode::HoldBack). */
+enum class ERammsDriveWays : uint8
+{
+	None = 0,
+	Forward = 1 << 0,
+	TurnLeft = 1 << 1,
+	TurnRight = 1 << 2,
+	SlideLeft = 1 << 3,
+	SlideRight = 1 << 4,
+	Sides = TurnLeft | TurnRight | SlideLeft | SlideRight,
+};
+ENUM_CLASS_FLAGS(ERammsDriveWays)
+
 UINTERFACE(MinimalAPI)
 class URammsDriveMode : public UInterface
 {
@@ -246,20 +259,23 @@ public:
 	 */
 	virtual float GetAskedSpeedCmS() const { return -1.0f; }
 
-	// --- Being kept from going forward ---------------------------------------------
+	// --- Being held back ------------------------------------------------------------
 
 	/**
-	 * A layer that is not driving keeps this mode from going forward for a
-	 * while: curb assist, short of a curb it does not cross. The robot is
-	 * braked to rest as where its operator lets go, whatever the operator
-	 * asks; once it stands, the operator's turning and going back are driven
-	 * again, and nothing forward. It stands for HoldSeconds of simulated time
-	 * and then lapses, so whoever holds the robot renews it every tick; a new
-	 * one from the same Requester replaces its last, and no HoldSeconds
-	 * withdraws it. A mode drops every one when it stands down or takes over,
-	 * and one that is not active takes none. What the operator asks reads as
-	 * it is given throughout. False when this mode cannot (the default):
-	 * nobody is held back.
+	 * A layer that is not driving keeps this mode from going some ways for a
+	 * while: curb assist, short of a curb it does not cross. What the operator
+	 * asks is driven but for those Ways; and where forward is one of them, the
+	 * robot is first braked to rest as where its operator lets go, whatever the
+	 * operator asks. The request stands for HoldSeconds of simulated time and then lapses,
+	 * so whoever holds the robot renews it every tick; a new one from the same
+	 * Requester replaces its last, and no Ways or no HoldSeconds withdraws it.
+	 * A mode drops every one when it stands down or takes over, and one that
+	 * is not active takes none. What the operator asks reads as it is given
+	 * throughout. False when this mode does not take it (CanHoldBack).
 	 */
-	virtual bool HoldBackForward(FName Requester, float HoldSeconds) { return false; }
+	virtual bool HoldBack(FName Requester, ERammsDriveWays Ways, float HoldSeconds) { return false; }
+
+	/** Whether this mode takes HoldBack as it stands now: active, and braked by something once nothing is asked of it. The
+	 *  default: no. */
+	virtual bool CanHoldBack() const { return false; }
 };

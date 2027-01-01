@@ -56,6 +56,32 @@
 
 #define UCLASS(...)
 #define USTRUCT(...)
+#define ENUM_CLASS_FLAGS(Enum)                                                                                           \
+	inline Enum& operator|=(Enum& A, Enum B)                                                                             \
+	{                                                                                                                    \
+		return A = static_cast<Enum>(static_cast<__underlying_type(Enum)>(A) | static_cast<__underlying_type(Enum)>(B)); \
+	}                                                                                                                    \
+	inline Enum& operator&=(Enum& A, Enum B)                                                                             \
+	{                                                                                                                    \
+		return A = static_cast<Enum>(static_cast<__underlying_type(Enum)>(A) & static_cast<__underlying_type(Enum)>(B)); \
+	}                                                                                                                    \
+	inline constexpr Enum operator|(Enum A, Enum B)                                                                      \
+	{                                                                                                                    \
+		return static_cast<Enum>(static_cast<__underlying_type(Enum)>(A) | static_cast<__underlying_type(Enum)>(B));     \
+	}                                                                                                                    \
+	inline constexpr Enum operator&(Enum A, Enum B)                                                                      \
+	{                                                                                                                    \
+		return static_cast<Enum>(static_cast<__underlying_type(Enum)>(A) & static_cast<__underlying_type(Enum)>(B));     \
+	}                                                                                                                    \
+	inline constexpr Enum operator~(Enum A)                                                                              \
+	{                                                                                                                    \
+		return static_cast<Enum>(~static_cast<__underlying_type(Enum)>(A));                                              \
+	}
+template <typename Enum>
+constexpr bool EnumHasAnyFlags(Enum Flags, Enum Contains)
+{
+	return (static_cast<__underlying_type(Enum)>(Flags) & static_cast<__underlying_type(Enum)>(Contains)) != 0;
+}
 #define UENUM(...)
 #define UINTERFACE(...)
 #define UPROPERTY(...)

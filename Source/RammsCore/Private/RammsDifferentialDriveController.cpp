@@ -23,7 +23,7 @@ URammsDifferentialDriveController::URammsDifferentialDriveController()
 
 	Carry = MakePimpl<RammsDrive::FCarry>();
 	SpeedRequests = MakePimpl<RammsDrive::FSpeedScaleRequests>();
-	ForwardHold = MakePimpl<RammsDrive::FForwardHold>();
+	DriveHold = MakePimpl<RammsDrive::FDriveHold>();
 	DriveGround = MakePimpl<RammsDrive::FDriveGround>();
 	HoldLeft = MakePimpl<RammsDrive::FTorqueHold>();
 	HoldRight = MakePimpl<RammsDrive::FTorqueHold>();
@@ -176,10 +176,9 @@ void URammsDifferentialDriveController::TickComponent(float DeltaTime, ELevelTic
 	}
 	UpdateGround(Dt);
 	{
-		// What it is to drive this tick: what its operator asks, less going forward where it is held back from that
-		// (HoldBackForward).
-		const FVector Held = ForwardHold->Step(FVector(DriveInput.Y, DriveInput.X, 0.0), 0.5 * (LeftWheelState.LinearVelocity + RightWheelState.LinearVelocity), T);
-		HeldInput = FVector2D(Held.Y, Held.X);
+		// What it is to drive this tick: what its operator asks, less the ways it is held back from (HoldBack).
+		const FVector Held = DriveHold->Step(FVector(DriveInput.Y, 0.0, DriveInput.X), 0.5 * (LeftWheelState.LinearVelocity + RightWheelState.LinearVelocity), T);
+		HeldInput = FVector2D(Held.Z, Held.X);
 	}
 	// The control loops' step: the physics' own where the base keeps a clock
 	// (what its wheels turned over since the last tick), the frame's without
@@ -2069,7 +2068,7 @@ void URammsDifferentialDriveController::SetDriveModeActive(bool bActive)
 	// Nobody's request to go slower outlives a change of mode: whoever asked
 	// was asking of the drive as it was.
 	SpeedRequests->Reset();
-	ForwardHold->Reset();
+	DriveHold->Reset();
 	EndCarry();
 	// Standing down while holding the robot: what the hold held, for a hold
 	// of these wheels through the switch to carry on with
@@ -2115,19 +2114,17 @@ void URammsDifferentialDriveController::SetDriveSpeedScale(FName Requester, floa
 	}
 }
 
-bool URammsDifferentialDriveController::HoldBackForward(FName Requester, float HoldSeconds)
+bool URammsDifferentialDriveController::HoldBack(FName Requester, ERammsDriveWays Ways, float HoldSeconds)
 {
-	const bool bTakes = bDriveModeActive && BrakesLetGo();
-	if (bTakes || HoldSeconds <= 0.0f)
-	{
-		ForwardHold->Set(Requester, HoldSeconds, Now());
-	}
+	const bool bTakes = CanHoldBack();
+	DriveHold->Set(Requester, Ways, bTakes ? HoldSeconds : 0.0f, Now());
 	return bTakes;
 }
 
-bool URammsDifferentialDriveController::BrakesLetGo() const
+bool URammsDifferentialDriveController::CanHoldBack() const
 {
-	return ControlMode == EDriveControlMode::VelocityControl || bEnableAutoBraking || (bHoldWhenIdle && UsesBase() && RammsDrive::HoldWhenIdleEnabled());
+	return bDriveModeActive
+		&& (ControlMode == EDriveControlMode::VelocityControl || bEnableAutoBraking || (bHoldWhenIdle && UsesBase() && RammsDrive::HoldWhenIdleEnabled()));
 }
 
 float URammsDifferentialDriveController::GetDriveSpeedScale() const
@@ -2209,7 +2206,7 @@ bool URammsDifferentialDriveController::IsOperatorCommanding() const
 
 const FVector2D& URammsDifferentialDriveController::OperatorInput() const
 {
-	return ForwardHold->IsHolding() ? HeldInput : DriveInput;
+	return DriveHold->IsHolding() ? HeldInput : DriveInput;
 }
 
 double URammsDifferentialDriveController::Now() const
@@ -2339,7 +2336,7 @@ void URammsDifferentialDriveController::OnRobotStopped(ERammsStopCause /*Cause*/
 	BrakedAlongTorque = 0.0;
 	EndCarry();
 	SpeedRequests->Reset();
-	ForwardHold->Reset();
+	DriveHold->Reset();
 	SetParkingBrake(false);
 	ControlDriveInput = FVector2D::ZeroVector;
 	ApplyDriveInputInternal(FVector2D::ZeroVector, TEXT("the robot was stopped"));
@@ -2357,7 +2354,7 @@ void URammsDifferentialDriveController::OnRobotPowerRestored()
 	bBrakeRampStepped = false;
 	EndCarry();
 	SpeedRequests->Reset();
-	ForwardHold->Reset();
+	DriveHold->Reset();
 	ControlDriveInput = FVector2D::ZeroVector;
 	ApplyDriveInputInternal(FVector2D::ZeroVector, TEXT("power restored"));
 	if (CanHoldWithTorque())

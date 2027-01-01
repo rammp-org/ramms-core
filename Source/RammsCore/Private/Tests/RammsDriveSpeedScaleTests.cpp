@@ -300,33 +300,48 @@ bool FRammsDriveSpeedScaleControllers::RunTest(const FString& Parameters)
 	return true;
 }
 
-// Catches: a robot held back that is let go on forward before it stands, or is not let turn and back once it does; a
-// hold that stays when nobody asks for it any more; and the drive controllers holding back with nothing to show for it
-// (the wheels driven as before), losing what their operator asks meanwhile, or keeping a hold over a change of mode.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDriveHoldBackForward,
-	"Ramms.Drive.HoldBackForward",
+// Catches: a robot held back that is let go on before it stands, or that is not let go the ways it is not held from once it
+// does, or is let go one that it is; a hold that stays when nobody asks for it any more, or that one requester takes from
+// another; and the drive controllers holding back with nothing to show for it (the wheels driven as before), losing what
+// their operator asks meanwhile, or keeping a hold over a change of mode.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDriveHoldBack,
+	"Ramms.Drive.HoldBack",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FRammsDriveHoldBackForward::RunTest(const FString& Parameters)
+bool FRammsDriveHoldBack::RunTest(const FString& Parameters)
 {
 	using namespace RammsCommandOffsetTests;
 	const FName	  Who(TEXT("curb.assist"));
 	const FVector Ahead(1.0, 0.2, 0.3);
+	using Ways = ERammsDriveWays;
 	{
-		RammsDrive::FForwardHold Hold;
+		RammsDrive::FDriveHold Hold;
 		TestTrue(TEXT("nobody asks: as asked"), Hold.Step(Ahead, 80.0, 0.0) == Ahead && !Hold.IsHolding());
-		Hold.Set(Who, 0.25, 0.0);
+		Hold.Set(Who, Ways::Forward, 0.25, 0.0);
 		TestTrue(TEXT("held at 80 cm/s: nothing, whatever is asked"), Hold.Step(Ahead, 80.0, 0.1) == FVector::ZeroVector && Hold.IsHolding());
-		Hold.Set(Who, 0.25, 0.2);
+		Hold.Set(Who, Ways::Forward, 0.25, 0.2);
 		TestTrue(TEXT("still rolling: nothing"), Hold.Step(Ahead, 10.0, 0.2) == FVector::ZeroVector);
 		TestTrue(TEXT("at rest: all but forward"), Hold.Step(Ahead, 1.0, 0.3) == FVector(0.0, 0.2, 0.3));
 		TestTrue(TEXT("...and so from then on, a wheel's reading or not"), Hold.Step(Ahead, 6.0, 0.35) == FVector(0.0, 0.2, 0.3));
 		TestTrue(TEXT("...back as asked"), Hold.Step(FVector(-0.5, 0.2, 0.0), -20.0, 0.4) == FVector(-0.5, 0.2, 0.0));
 		TestTrue(TEXT("lapsed: as asked"), Hold.Step(Ahead, 0.0, 0.5) == Ahead && !Hold.IsHolding());
-		Hold.Set(Who, 0.25, 0.6);
+		Hold.Set(Who, Ways::Forward, 0.25, 0.6);
 		TestTrue(TEXT("held again at speed: to rest first again"), Hold.Step(Ahead, 50.0, 0.6) == FVector::ZeroVector);
-		Hold.Set(Who, 0.0, 0.6);
+		Hold.Set(Who, Ways::Forward, 0.0, 0.6);
 		TestTrue(TEXT("withdrawn: as asked"), Hold.Step(Ahead, 50.0, 0.6) == Ahead);
+		// From the sides, each on its own.
+		Hold.Set(Who, Ways::Forward | Ways::TurnRight | Ways::SlideLeft, 0.25, 1.0);
+		TestTrue(TEXT("turning right held: slid right still"), Hold.Step(Ahead, 0.0, 1.0) == FVector(0.0, 0.2, 0.0));
+		TestTrue(TEXT("...and turned left, and not slid left"), Hold.Step(FVector(0.0, -0.2, -0.3), 0.0, 1.0) == FVector(0.0, 0.0, -0.3));
+		Hold.Set(FName(TEXT("another")), Ways::Sides, 0.25, 1.1);
+		TestTrue(TEXT("two hold it: from all that either does"), Hold.Step(FVector(-1.0, -0.2, -0.3), 0.0, 1.1) == FVector(-1.0, 0.0, 0.0));
+		Hold.Set(Who, Ways::None, 0.25, 1.2);
+		TestTrue(TEXT("one of them no more: from the other's"), Hold.Step(Ahead, 0.0, 1.2) == FVector(1.0, 0.0, 0.0));
+		TestTrue(TEXT("held from the sides alone, under way: on ahead"), Hold.Step(Ahead, 80.0, 1.2) == FVector(1.0, 0.0, 0.0));
+		Hold.Set(Who, Ways::Forward, 0.25, 1.25);
+		TestTrue(TEXT("...and then from going forward too: to rest first"), Hold.Step(Ahead, 80.0, 1.25) == FVector::ZeroVector && Hold.Step(FVector(0.0, 0.0, -0.3), 70.0, 1.27) == FVector::ZeroVector);
+		Hold.Set(Who, Ways::Forward, 0.25, 9.0);
+		TestTrue(TEXT("the clock set back: as asked"), Hold.Step(Ahead, 0.0, 0.1) == Ahead);
 	}
 	const float				Dt = 0.05f;
 	const TCHAR* const		Ids[4] = { TEXT("wheel_fl"), TEXT("wheel_fr"), TEXT("wheel_rl"), TEXT("wheel_rr") };
@@ -353,7 +368,8 @@ bool FRammsDriveHoldBackForward::RunTest(const FString& Parameters)
 		Drive->bHoldWhenIdle = false;
 		FRig::BeginPlayOf(*Drive);
 		Mode->SetDriveModeActive(false);
-		TestFalse(TEXT("differential, not active: takes none"), Mode->HoldBackForward(Who, 0.5f));
+		TestFalse(TEXT("differential, not active: cannot be"), Mode->CanHoldBack());
+		TestFalse(TEXT("...and takes none"), Mode->HoldBack(Who, Ways::Forward, 0.5f));
 		Mode->SetDriveModeActive(true);
 		const auto Targets = [Drive, Dt](const FVector2D& Stick) {
 			Drive->SetExternalDriveInput(Stick);
@@ -362,9 +378,14 @@ bool FRammsDriveHoldBackForward::RunTest(const FString& Parameters)
 		};
 		const FVector2D Stick(0.5, 1.0);
 		const FVector2D Full = Targets(Stick);
-		TestTrue(TEXT("differential: takes it"), Mode->HoldBackForward(Who, 0.5f));
+		TestTrue(TEXT("differential: takes it"), Mode->HoldBack(Who, Ways::Forward, 0.5f));
 		const FVector2D Held = Targets(Stick); // (the made-up wheels stand still)
 		TestTrue(*FString::Printf(TEXT("differential, held: turned on the spot (%.3f and %.3f rad/s)"), Held.X, Held.Y), Held.X > 0.1 && FMath::IsNearlyEqual(Held.X, -Held.Y, 1.0e-4));
+		TestTrue(TEXT("...and that way too"), Mode->CanHoldBack() && Mode->HoldBack(Who, Ways::Forward | Ways::TurnRight, 0.5f));
+		const FVector2D Still = Targets(Stick);
+		TestTrue(TEXT("differential, held from turning right as well: not driven"), Still.X == 0.0 && Still.Y == 0.0);
+		const FVector2D Left = Targets(FVector2D(-0.5, 1.0));
+		TestTrue(TEXT("...turned left all the same"), Left.X < -0.1 && FMath::IsNearlyEqual(Left.X, -Left.Y, 1.0e-4));
 		float Asked = 0.0f;
 		TestTrue(TEXT("differential, held: what is asked reads as it is"), static_cast<const IRammsControlContributor*>(Drive)->ReadControl(FName(TEXT("drive.forward")), Asked) && Asked == 1.0f);
 		TestEqual(TEXT("...and how fast that is"), Mode->GetAskedSpeedCmS() > 0.0f, true);
@@ -377,9 +398,10 @@ bool FRammsDriveHoldBackForward::RunTest(const FString& Parameters)
 		// A stick that asks for torque, and nothing that brakes the robot once it is let go.
 		Drive->ControlMode = EDriveControlMode::TorqueControl;
 		Drive->bEnableAutoBraking = false;
-		TestFalse(TEXT("differential, by torque, with no brakes: takes none"), Mode->HoldBackForward(Who, 0.5f));
+		TestFalse(TEXT("differential, by torque, with no brakes: cannot be"), Mode->CanHoldBack());
+		TestFalse(TEXT("...and takes none"), Mode->HoldBack(Who, Ways::Forward, 0.5f));
 		Drive->bEnableAutoBraking = true;
-		TestTrue(TEXT("...with them: takes it"), Mode->HoldBackForward(Who, 0.5f));
+		TestTrue(TEXT("...with them: takes it"), Mode->HoldBack(Who, Ways::Forward, 0.5f));
 		Mode->SetDriveModeActive(false);
 	}
 	{
@@ -411,11 +433,16 @@ bool FRammsDriveHoldBackForward::RunTest(const FString& Parameters)
 		};
 		const TArray<float> Aside = Rates(FVector(0.0, 0.5, 0.0));
 		Rates(FVector::ZeroVector);
-		TestTrue(TEXT("holonomic: takes it"), Mode->HoldBackForward(Who, 0.5f));
+		TestTrue(TEXT("holonomic: takes it"), Mode->HoldBack(Who, Ways::Forward, 0.5f));
 		const TArray<float> Held = Rates(FVector(1.0, 0.5, 0.0));
 		for (int32 Index = 0; Index < 4; ++Index)
 		{
 			TestEqual(FString::Printf(TEXT("holonomic, held at rest: wheel %d as for going sideways alone"), Index), Held[Index], Aside[Index], 1.0e-4f);
+		}
+		TestTrue(TEXT("holonomic: and from sliding right"), Mode->HoldBack(Who, Ways::Forward | Ways::SlideRight, 0.5f));
+		for (const float Rate : Rates(FVector(1.0, 0.5, 0.0)))
+		{
+			TestEqual(TEXT("holonomic, held from both: a wheel stands"), Rate, 0.0f, 1.0e-4f);
 		}
 		Mode->SetDriveModeActive(false);
 	}

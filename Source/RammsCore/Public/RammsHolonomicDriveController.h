@@ -18,7 +18,7 @@ class URammsRobotBaseComponent;
 
 namespace RammsDrive
 {
-	struct FForwardHold;
+	struct FDriveHold;
 	struct FSpeedScaleRequests;
 } // namespace RammsDrive
 
@@ -203,7 +203,8 @@ public:
 	 *  active, it takes no request; standing down or taking over drops them
 	 *  all. */
 	virtual void SetDriveSpeedScale(FName Requester, float Scale01, float HoldSeconds) override;
-	virtual bool HoldBackForward(FName Requester, float HoldSeconds) override;
+	virtual bool HoldBack(FName Requester, ERammsDriveWays Ways, float HoldSeconds) override;
+	virtual bool CanHoldBack() const override;
 	/** The scale the live requests leave this mode at now (1: none). */
 	float GetDriveSpeedScale() const;
 	/** The speed over the ground the command asks (forward and strafe
@@ -247,8 +248,8 @@ private:
 
 	/** The requests to go slower this mode holds (SetDriveSpeedScale). */
 	TPimplPtr<RammsDrive::FSpeedScaleRequests> SpeedRequests;
-	/** Kept from going forward (HoldBackForward). */
-	TPimplPtr<RammsDrive::FForwardHold> ForwardHold;
+	/** Held back (HoldBack). */
+	TPimplPtr<RammsDrive::FDriveHold> DriveHold;
 
 	/** True once a non-zero command has been sent, so a released stick still
 	 *  writes one zero to the motors rather than leaving them spinning. */

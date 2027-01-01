@@ -952,22 +952,61 @@ namespace RammsDrive
 		return Least;
 	}
 
-	FVector FForwardHold::Step(const FVector& Asked, double ForwardCmS, double Now)
+	void FDriveHold::Set(FName Requester, ERammsDriveWays Ways, double HoldSeconds, double Now)
 	{
-		bHolding = Requests.Get(Now) < 1.0;
-		if (!bHolding)
+		const int32 Found = Requests.IndexOfByPredicate([Requester](const FRequest& Request) { return Request.Requester == Requester; });
+		if (Ways == ERammsDriveWays::None || !FMath::IsFinite(HoldSeconds) || !FMath::IsFinite(Now) || HoldSeconds <= 0.0)
+		{
+			if (Found != INDEX_NONE)
+			{
+				Requests.RemoveAtSwap(Found);
+			}
+			return;
+		}
+		FRequest& Request = Found != INDEX_NONE ? Requests[Found] : Requests.AddDefaulted_GetRef();
+		Request.Requester = Requester;
+		Request.Ways = Ways;
+		Request.SetAt = Now;
+		Request.Until = Now + FMath::Min(HoldSeconds, MaxDriveSpeedScaleHoldSeconds);
+	}
+
+	FVector FDriveHold::Step(const FVector& Asked, double ForwardCmS, double Now)
+	{
+		Held = ERammsDriveWays::None;
+		for (int32 Index = Requests.Num() - 1; Index >= 0; --Index)
+		{
+			const FRequest& Request = Requests[Index];
+			if (!(Now >= Request.SetAt && Now < Request.Until))
+			{
+				Requests.RemoveAtSwap(Index); // run out, or made before the clock was set back
+				continue;
+			}
+			Held |= Request.Ways;
+		}
+		if (!IsHolding())
 		{
 			bStood = false;
 			return Asked;
 		}
-		bStood = bStood || !(ForwardCmS > ForwardHoldRestCmS);
-		return bStood ? FVector(FMath::Min(Asked.X, 0.0), Asked.Y, Asked.Z) : FVector::ZeroVector;
+		// Kept from going forward it is to stand first; from the sides alone it goes on ahead.
+		const bool bFromForward = EnumHasAnyFlags(Held, ERammsDriveWays::Forward);
+		bStood = bFromForward && (bStood || !(ForwardCmS > DriveHoldRestCmS));
+		if (bFromForward && !bStood)
+		{
+			return FVector::ZeroVector;
+		}
+		const auto May = [this](double Value, ERammsDriveWays Below, ERammsDriveWays Above) {
+			return EnumHasAnyFlags(Held, Value < 0.0 ? Below : Above) ? 0.0 : Value;
+		};
+		return FVector(May(Asked.X, ERammsDriveWays::None, ERammsDriveWays::Forward), May(Asked.Y, ERammsDriveWays::SlideLeft, ERammsDriveWays::SlideRight),
+			May(Asked.Z, ERammsDriveWays::TurnLeft, ERammsDriveWays::TurnRight));
 	}
 
-	void FForwardHold::Reset()
+	void FDriveHold::Reset()
 	{
 		Requests.Reset();
-		bHolding = bStood = false;
+		Held = ERammsDriveWays::None;
+		bStood = false;
 	}
 
 	FRammsDriveMotion ScaledMotion(const FRammsDriveMotion& Motion, double Scale)
