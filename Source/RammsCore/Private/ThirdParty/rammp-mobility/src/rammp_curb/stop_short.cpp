@@ -210,7 +210,7 @@ StopShortState StopShort::step(const StopShortSpec &spec, const StickSpec &stick
   const double dt = max(0.0, tick.dt);
   const double release = clamp(static_cast<double>(stick.release_fraction), 0.0, 1.0);
   const double engage = clamp(static_cast<double>(stick.engage_fraction), release, 1.0);
-  const bool pushed = tick.forward >= release; // (not a number is no push)
+  const bool pushed = is_finite(tick.forward) && tick.forward >= release;
   const Vec2d heading = unit(tick.heading);
   rested_ =
       rested_ || (state_ == StopShortState::STOPPED && abs(tick.speed_cm_s) < kStopShortRestCmS);
