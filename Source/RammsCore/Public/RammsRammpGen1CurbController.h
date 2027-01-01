@@ -476,6 +476,10 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Ramms|Curb")
 	FRammsRammpGen1CurbStats GetStats() const;
 
+	/** What the last crossing (or the one under way) did, step by step, as it was logged. */
+	UFUNCTION(BlueprintPure, Category = "Ramms|Curb")
+	TArray<FString> GetPhaseLog() const { return PhaseLog; }
+
 	/** The curb ahead's step (cm, positive up) and the crossing height the last start chose. */
 	UFUNCTION(BlueprintPure, Category = "Ramms|Curb")
 	void GetCrossing(float& OutStepCm, float& OutCrossingHeightCm) const
@@ -634,7 +638,11 @@ private:
 	float							   LaggingAlong(ESupport S) const; // the pair's hub further back
 	float							   LeadingAlong(ESupport S) const; // the pair's hub further on
 	float							   Radius(ESupport S) const;
-	float							   TouchGap(ESupport S, float LevelZ) const; // the higher wheel's bottom above the ground under its hub
+	/** The higher wheel's bottom above the ground under its hub; OutLower, the lower wheel's. */
+	float TouchGap(ESupport S, float LevelZ, float* OutLower = nullptr) const;
+	/** A touchdown's look: the higher wheel's gap, StandsAboveCm read off the lower one as it comes to stand (true: that
+	 *  has just been, by the lift having gone on). */
+	bool							   FeelForGround(ESupport S, float LevelZ, float& LowestGapCm, float& HeightAtLowestCm, float& OutGapCm);
 	float							   HeightNow(ESupport S) const;			// its table height at the joint's angle
 	float							   PitchRad() const;					// positive nose up
 	float							   ComAheadOfAxleCm() const;
@@ -724,6 +732,7 @@ private:
 		bool  bPreload = false; // contact made: on past it by the preload
 		float LevelZ = 0.0f;
 		float PlanCm = 0.0f; // the support's height for contact, as measured when it began
+		float LowestGapCm = 1.0e9f, HeightAtLowestCm = 0.0f; // RammsRammpGen1Curb::StandsOnHigherGround's
 	};
 	/** What the rolling speed law held to on a tick (the debug view's: SpeedSetBy). */
 	enum class EBlendSpeed : uint8
@@ -827,6 +836,10 @@ private:
 	/** How the road lies along the robot (rad, nose up), as read with all of it on the near level and then on the far:
 	 *  what the chassis is trimmed to. */
 	float GroundPitchRad = 0.0f;
+	/** The rear pair's gap over the ground as measured (cm, the higher wheel's), and what it was as that was read, standing:
+	 *  how far off it is, measured a little wrong or not, is the difference. */
+	float RearGapCm() const;
+	float RearStoodAtCm = 0.0f;
 	void  ReadGroundPitch();
 	/** Twice how far (cm) off the level a wheel comes down to the ground under it may be, that far past the edge: half the
 	 *  step, and more for a road that rises or falls. */
@@ -836,6 +849,7 @@ private:
 	bool		bBlended = false; // this crossing rolls (Style Blended, the front omni wheels powered)
 	EPair		PairState[3] = { EPair::Near, EPair::Near, EPair::Near };
 	FBlendTouch BlendTouch[3];
+	float		StandsAboveCm[3] = {}; // how far above the ground as measured each pair was found to stand (0: on it)
 	bool		bRaised = false;	 // the chassis at its crossing height
 	bool		bDriveFree = false;	 // the drive wheels freewheel: their arms are lifting them off the ground
 	bool		bPressed = false;	 // the drive wheels have been set down again once
@@ -874,6 +888,7 @@ private:
 	int32	 TouchStage = 0; // 0 lowering to contact, 1 preload, 2 settle
 	float	 TouchTargetCm = 0.0f;
 	float	 TouchPlanCm = 0.0f; // the first target: the search goes no more than 4 cm past it
+	float	 TouchLowestGapCm = 1.0e9f, TouchHeightAtLowestCm = 0.0f; // RammsRammpGen1Curb::StandsOnHigherGround's
 
 	// Driving (cm/s along the heading; 0 holds).
 	float		  DriveCmS = 0.0f;

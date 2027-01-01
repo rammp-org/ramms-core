@@ -202,6 +202,16 @@ namespace RammsRammpGen1Curb
 		return BottomZ - Under;
 	}
 
+	bool StandsOnHigherGround(float GapCm, float HeightCm, float& LowestGapCm, float& HeightAtLowestCm)
+	{
+		if (GapCm < LowestGapCm - 0.05f)
+		{
+			LowestGapCm = GapCm;
+			HeightAtLowestCm = HeightCm;
+		}
+		return GapCm <= 2.0f && HeightAtLowestCm - HeightCm >= StandsAfterCm;
+	}
+
 	float LandHubPastCm(float RadiusCm, float CornerCm)
 	{
 		const float R = FMath::Max(0.0f, RadiusCm);

@@ -103,6 +103,16 @@ namespace RammsRammpGen1Curb
 	float WheelGapOverGround(float BottomZ, bool bGroundFound, float GroundZ, float LevelZ, float StepCm);
 
 	/**
+	 * Whether a pair being lowered stands on ground that is higher than it was measured to be: that leaves a gap by the
+	 * numbers for good, and what the lift still goes down raises the chassis. It does once the pair's height under the
+	 * chassis (HeightCm, which falls as the lift goes down) has gone on by StandsAfterCm with its lower wheel (GapCm) no
+	 * lower, within 2 cm of the ground as measured (less than the least step: a wheel on the edge it is to clear is not
+	 * down). The last two are kept from call to call, from 1e9 and 0: the least gap so far, and the height it was at.
+	 */
+	constexpr float StandsAfterCm = 0.7f;
+	bool			StandsOnHigherGround(float GapCm, float HeightCm, float& LowestGapCm, float& HeightAtLowestCm);
+
+	/**
 	 * How far past a curb's face (cm) a wheel of RadiusCm needs its hub to be set straight down on the curb's top with
 	 * its tyre passing the corner at least CornerCm above it: sqrt(2 R c - c^2), the half chord of the tyre CornerCm up
 	 * from its lowest point (the radius for a CornerCm at or over it; 0 for none). A tyre lowered from above never

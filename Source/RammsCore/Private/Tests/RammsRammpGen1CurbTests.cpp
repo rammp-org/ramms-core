@@ -220,6 +220,30 @@ bool FRammsRammpGen1CurbTouchGroundTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsRammpGen1CurbHigherGroundTest, "Ramms.Curb.RammpGen1.HigherGround",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsRammpGen1CurbHigherGroundTest::RunTest(const FString& Parameters)
+{
+	// A pair lowered 1 mm a tick onto ground GroundCm higher than measured: the gap by the numbers stops there, and the
+	// lift goes on. How far it has gone on by when it is said to stand (under 0: never).
+	const auto GoneOn = [](float FromCm, float GroundCm, float ForCm) {
+		float Lowest = 1.0e9f, At = 0.0f;
+		for (float Down = 0.0f; Down <= ForCm; Down += 0.1f)
+		{
+			if (RammsRammpGen1Curb::StandsOnHigherGround(FMath::Max(GroundCm, FromCm - Down), -Down, Lowest, At))
+			{
+				return Down - (FromCm - GroundCm);
+			}
+		}
+		return -1.0f;
+	};
+	TestNearlyEqual(TEXT("ground 1 cm higher than measured: known by the lift going on"), GoneOn(6.0f, 1.0f, 10.0f), RammsRammpGen1Curb::StandsAfterCm, 0.15f);
+	TestNearlyEqual(TEXT("ground where it was measured, too"), GoneOn(6.0f, 0.0f, 10.0f), RammsRammpGen1Curb::StandsAfterCm, 0.15f);
+	TestEqual(TEXT("still on its way down: not"), GoneOn(6.0f, 1.0f, 5.0f), -1.0f);
+	TestEqual(TEXT("stopped by something 3 cm up (the edge it is to clear): not"), GoneOn(6.0f, 3.0f, 12.0f), -1.0f);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsRammpGen1CurbFrontLandTest, "Ramms.Curb.RammpGen1.FrontLanding",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FRammsRammpGen1CurbFrontLandTest::RunTest(const FString& Parameters)
