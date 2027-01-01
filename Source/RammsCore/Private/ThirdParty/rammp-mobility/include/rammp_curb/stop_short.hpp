@@ -41,8 +41,8 @@ struct StepInWayInput {
    *  to who drives the robot, but not what is beyond something thin. However deep it goes down, a
    *  drop is a step. */
   float most_rise_cm = 40.0f;
-  /** Only what goes down is looked for. What goes up ends the way of the wheel that comes to it, and is
-   *  no step. */
+  /** Only what goes down is looked for. What goes up is no step, and ends the way of the wheel that comes
+   *  to it; unless it is thin, as a rail or a board along an edge is: it is looked past. */
   bool drops_only = false;
 };
 

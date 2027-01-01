@@ -54,6 +54,8 @@ constexpr double kWayEdgeSlope = 3.73;
 /** A wheel that hangs over an edge is on its way back where there is ground under it again within its way
  *  and this (cm). */
 constexpr double kWayBackCm = 20.0;
+/** No further ahead or behind each other than this, two wheels are abreast (cm). */
+constexpr double kWayAbreastCm = 20.0;
 /** Nothing is looked for further ahead than this (cm). */
 constexpr double kWayFurthestCm = 2000.0;
 /** At rest once it has gone slower than this (cm/s) for this long (s), and until it goes faster than
@@ -79,11 +81,15 @@ struct WayLine {
   double tyre = 0.0;
   /** Looked along this closely for so many samples. */
   int near = kWayNear;
-  /** The highest ground under the tyre: where that under this part of it is lower, it hangs over an edge
-   *  (none: not known). */
+  /** The ground under the wheel's centre: where that under this part of its tyre is lower, it hangs over an
+   *  edge (none: not known). */
   double stands = kNoGround;
-  /** How high the wheel hangs over an edge (hung_wheels). */
+  /** How high the wheel hangs over an edge, moved aside (hung_wheels), and how high the ground that it came
+   *  from may be: where it has sagged, higher than that. */
   double foot = kNoGround;
+  double rest = kNoGround;
+  /** What is higher than this where it begins is over the wheel, not under it: a table. */
+  double top = -kNoGround;
 };
 
 /** The first step along a line at a time, and the nearest of them all to its tyre. */
@@ -95,8 +101,9 @@ public:
       , least_(max(0.1, static_cast<double>(in.least_cm))) {}
 
   void along(const WayLine &line);
-  /** A wheel that hangs over an edge, moved aside: back over the ground it came from, or not. */
-  void hung(const WayLine &line);
+  /** A wheel that hangs over an edge, moved aside: found, unless that is back over the ground it came
+   *  from. False: it is over no edge, but over ground that falls away. */
+  bool hung(const WayLine &line);
 
   StepInWay get() const {
     StepInWay out = out_;
@@ -167,16 +174,23 @@ private:
   StepInWay out_;
 };
 
-void WayLook::hung(const WayLine &line) {
+bool WayLook::hung(const WayLine &line) {
   line_ = line;
   for (double ahead = kWaySampleCm; ahead <= line.length + kWayBackCm; ahead += kWaySampleCm) {
     if (const WaySample s = look(ahead); s.hit && s.z > line.foot - least_) {
-      return;
+      // Up over the edge it came from, and no higher: not a slope that comes up to it, nor a curb.
+      const WaySample before = look(ahead - 2.0 * kWaySampleCm);
+      if ((!before.hit || s.z - before.z >= least_) && s.z < line.rest + least_) {
+        return true;
+      }
+      break;
     }
   }
-  // (An edge it has come over, not a slope that falls away under it.)
   const WaySample under = look(0.0);
-  WayLook back(in_, surface_at_);
+  // (The edge behind it is a step up from here.)
+  StepInWayInput any = in_;
+  any.drops_only = false;
+  WayLook back(any, surface_at_);
   WayLine way = line;
   way.along = line.along * -1.0;
   way.length = kWayBackCm;
@@ -185,7 +199,9 @@ void WayLook::hung(const WayLine &line) {
   const StepInWay edge = back.get();
   if (!under.hit || (edge.found && edge.height_cm > 0.0f)) {
     found(0.0, under.hit ? -edge.height_cm : 0.0, !under.hit);
+    return true;
   }
+  return false;
 }
 
 void WayLook::along(const WayLine &line) {
@@ -201,7 +217,11 @@ void WayLook::along(const WayLine &line) {
     ground[1] = ground[0];
     ground[0] = k;
   };
-  for (int k = -kWayBehind; k <= last; ++k) {
+  int first = -kWayBehind;
+  while (first <= last && at(first).hit && at(first).z > line_.top) {
+    ++first;
+  }
+  for (int k = first; k <= last; ++k) {
     if (out_.found && kWaySampleCm * (k - 1) - line_.tyre >= out_.ahead_cm - out_.tyre_cm) {
       return;
     }
@@ -222,10 +242,6 @@ void WayLook::along(const WayLine &line) {
     const WaySample from = at(from_k);
     const double rise = there.z - from.z;
     const bool up = there.hit && rise > 0.0;
-    if (up && there.z <= line_.foot + least_) {
-      on_ground(k); // back onto what a wheel that hangs over an edge came from
-      continue;
-    }
     if (up ? bridged(from_k, there.z) : bridged(k, from.z)) {
       if (up) {
         on_ground(k); // up out of a joint
@@ -251,9 +267,6 @@ void WayLook::along(const WayLine &line) {
         continue;
       }
     }
-    if (k > 0 && up && in_.drops_only) {
-      return;
-    }
     if (k <= 0) {
       if (there.hit) {
         // Behind the wheel's centre: it stands on what comes after, and what was before that is past.
@@ -278,10 +291,12 @@ void WayLook::along(const WayLine &line) {
         seen = true;
       }
     }
-    if (height > in_.most_rise_cm) {
-      // A wall, and nothing behind it is in the way before it is. A post, or a leg: the ground
-      // behind it may be a step from that before it.
-      auto wall = [&](int n) { return at(n).hit && at(n).z - from.z > in_.most_rise_cm; };
+    if (height > in_.most_rise_cm || (up && in_.drops_only)) {
+      // A wall, and nothing behind it is in the way before it is. A post, a leg, a rail along an edge:
+      // the ground behind it may be a step from that before it. (So may that behind a lip or a board,
+      // and where no rise is looked for, a curb ends the way as a wall does.)
+      const double most = height > in_.most_rise_cm ? in_.most_rise_cm : 0.5 * height;
+      auto wall = [&](int n) { return at(n).hit && at(n).z - from.z > most; };
       int past = k;
       while (!wall(past)) {
         ++past; // (up its face: it is so high within kWayStays)
@@ -290,13 +305,21 @@ void WayLook::along(const WayLine &line) {
         ++past;
       }
       if (past > k + kWayThin) {
-        hidden_ = hidden_ || kWaySampleCm * (k - 1) <= line_.length;
+        hidden_ = hidden_ || (height > in_.most_rise_cm && kWaySampleCm * (k - 1) <= line_.length);
         return;
+      }
+      // (Down its far side, bevelled or round, to the ground behind it.)
+      while (in_.drops_only && at(past).hit && at(past + 1).hit && at(past).z > from.z &&
+             at(past).z - at(past + 1).z >= 0.5 * kWayLevelCm) {
+        ++past;
       }
       const WaySample behind = at(past), on = at(past + 1);
       const double slopes = least_ + kWayThinSlope * kWaySampleCm * (past - from_k);
       auto other = [&](const WaySample &s) { return !s.hit || abs(s.z - from.z) >= slopes; };
       if (other(behind) && other(on)) {
+        if (in_.drops_only && behind.hit && behind.z > from.z) {
+          return;
+        }
         found(kWaySampleCm * (past - 1), behind.hit ? behind.z - from.z : 0.0, !behind.hit);
         return;
       }
@@ -316,30 +339,46 @@ void WayLook::along(const WayLine &line) {
   }
 }
 /** A line along a tyre: how far to the robot's left or right and how far ahead of its origin it begins
- *  (cm), the wheel's radius, and the highest ground under the tyre. */
+ *  (cm), the wheel's radius, and how high the ground is under the wheel's centre. */
 struct TyreLine {
-  double offset, start, tyre, stands, foot;
+  double offset, start, tyre, stands;
 };
 
-/** For each wheel how high it hangs (its tyre's lowest point), where there is no ground at that height under
- *  its centre, and lower ground than under another wheel: over an edge. (One that is carried above the
- *  ground that the others stand on hangs over nothing.) kNoGround: it does not. */
-std::vector<double> hung_wheels(const StepInWayInput &in,
-                                const std::function<bool(const Vec2d &, double &)> &surface_at) {
+/** A wheel over an edge: how high it hangs (its tyre's lowest point; kNoGround: over none), and how high the
+ *  ground it came from may be. */
+struct HungWheel {
+  double foot = kNoGround, rest = kNoGround;
+};
+
+/** Which wheels hang where there is no ground as high as their tyre's lowest point under their centre, and
+ *  lower ground than under another wheel: over an edge, it may be. (Not one that is carried above the
+ *  ground that the others stand on.) The ground they came from is as high as that under the wheel abreast
+ *  of them, or they have not sagged. */
+std::vector<HungWheel> hung_wheels(const StepInWayInput &in, const Vec2d &h,
+                                   const std::function<bool(const Vec2d &, double &)> &surface_at) {
   const double least = max(0.1, static_cast<double>(in.least_cm));
-  std::vector<double> ground(in.wheels.size(), kNoGround), out(in.wheels.size(), kNoGround);
+  std::vector<double> ground(in.wheels.size(), kNoGround);
+  std::vector<HungWheel> out(in.wheels.size());
   double highest = kNoGround;
   for (std::size_t i = 0; i < in.wheels.size(); ++i) {
+    const TerrainWheel &w = in.wheels[i];
     double z = 0.0;
-    if (surface_at(xy(in.wheels[i].centre), z) && is_finite(z)) {
+    // (A table over it is no ground.)
+    if (surface_at(xy(w.centre), z) && is_finite(z) && !(z > w.centre.z() + w.radius_cm)) {
       ground[i] = z;
       highest = max(highest, z);
     }
   }
   for (std::size_t i = 0; i < in.wheels.size(); ++i) {
-    const double foot = in.wheels[i].centre.z() - in.wheels[i].radius_cm;
-    if (is_finite(foot) && ground[i] <= min(foot, highest) - least) {
-      out[i] = foot;
+    const TerrainWheel &w = in.wheels[i];
+    const double foot = w.centre.z() - w.radius_cm;
+    if (is_finite(foot) && foot < highest + least && ground[i] <= min(foot, highest) - least) {
+      out[i].foot = out[i].rest = foot;
+      for (std::size_t j = 0; j < in.wheels.size(); ++j) {
+        if (abs(dot(xy(in.wheels[j].centre) - xy(w.centre), h)) < kWayAbreastCm) {
+          out[i].rest = max(out[i].rest, ground[j]);
+        }
+      }
     }
   }
   return out;
@@ -349,28 +388,19 @@ std::vector<double> hung_wheels(const StepInWayInput &in,
 std::vector<TyreLine> tyre_lines(const StepInWayInput &in, const Vec2d &h, const Vec2d &side,
                                  const std::function<bool(const Vec2d &, double &)> &surface_at) {
   std::vector<TyreLine> all;
-  const std::vector<double> hung = hung_wheels(in, surface_at);
-  for (std::size_t at = 0; at < in.wheels.size(); ++at) {
-    const TerrainWheel &w = in.wheels[at];
+  for (const TerrainWheel &w : in.wheels) {
     const Vec2d d = xy(w.centre) - in.origin;
     const int parts = max(1, static_cast<int>(ceil(w.tyre_width_cm / kWayTyreGapCm - 1e-3)));
-    const std::size_t first = all.size();
-    double stands = kNoGround;
+    double stands = 0.0;
+    if (!surface_at(xy(w.centre), stands) || !is_finite(stands)) {
+      stands = kNoGround;
+    }
     for (int i = 0; i <= parts; ++i) {
       const TyreLine line{dot(d, side) + w.tyre_width_cm * (static_cast<double>(i) / parts - 0.5),
-                          dot(d, h), w.radius_cm, 0.0, hung[at]};
+                          dot(d, h), w.radius_cm, stands};
       if (is_finite(line.offset) && is_finite(line.start) && is_finite(line.tyre)) {
         all.push_back(line);
-        double z = 0.0;
-        // (Not what rises beside the tyre, and its edge is over.)
-        if (surface_at(in.origin + h * line.start + side * line.offset, z) && is_finite(z) &&
-            z < w.centre.z() - w.radius_cm + in.least_cm) {
-          stands = max(stands, z);
-        }
       }
-    }
-    for (std::size_t i = first; i < all.size(); ++i) {
-      all[i].stands = stands;
     }
   }
   std::stable_sort(all.begin(), all.end(),
@@ -403,7 +433,6 @@ StepInWay step_in_way(const StepInWayInput &in,
       }
     }
     way.stands = line.stands;
-    way.foot = line.foot;
     if (towards > 0.05) {
       way.length = min(way.length,
                        (in.until_cm - dot(way.from - in.origin, normal)) / towards - kWayUntilCm);
@@ -431,7 +460,6 @@ double way_over(const StepInWayInput &in,
     WayLook look(in, surface_at);
     WayLine way{in.origin + h * line.start + side * line.offset, h, in.range_cm, line.tyre};
     way.stands = line.stands;
-    way.foot = line.foot;
     look.along(way);
     if (const StepInWay step = look.get(); step.found) {
       met.push_back(Vec2d(line.offset, line.start + step.ahead_cm));
@@ -479,7 +507,7 @@ StepInWay step_beside(const StepInWayInput &in, const Vec2d &pivot, double turn,
     furthest = max(furthest, length(xy(w.centre) - pivot));
   }
   WayLook look(in, surface_at);
-  const std::vector<double> hung = hung_wheels(in, surface_at);
+  const std::vector<HungWheel> hung = hung_wheels(in, h, surface_at);
   for (std::size_t at = 0; at < in.wheels.size(); ++at) {
     const TerrainWheel &w = in.wheels[at];
     const Vec2d arm = xy(w.centre) - pivot;
@@ -493,10 +521,10 @@ StepInWay step_beside(const StepInWayInput &in, const Vec2d &pivot, double turn,
     const double on = abs(dot(way.along, h));
     way.tyre = 0.5 * w.tyre_width_cm * sqrt(max(0.0, 1.0 - on * on)) + w.radius_cm * on;
     way.length = way.tyre + in.range_cm * (turn == 0.0 ? 1.0 : length(arm) / max(1.0, furthest));
-    way.foot = hung[at];
-    if (way.foot > kNoGround) {
-      look.hung(way);
-    } else {
+    way.foot = hung[at].foot;
+    way.rest = hung[at].rest;
+    way.top = w.centre.z() + w.radius_cm;
+    if (way.foot == kNoGround || !look.hung(way)) {
       look.along(way);
     }
   }
