@@ -626,6 +626,8 @@ private:
 	void StowArm();				   // arm.stow, and the arm's rate axes gathered for HoldArm
 	void HoldArm();				   // those axes at rest under this controller's source: no operator input moves the arm
 	bool SwitchedToByHand() const; // activated by a switch from another mode, not as the initial mode
+	/** The front omni wheels on their way down off an edge, and it has not rolled far enough on for them to go lower. */
+	bool FrontArmWaits() const;
 	void StepLifts(float Dt);
 
 	// Sensing.
@@ -641,8 +643,8 @@ private:
 	/** The higher wheel's bottom above the ground under its hub; OutLower, the lower wheel's. */
 	float TouchGap(ESupport S, float LevelZ, float* OutLower = nullptr) const;
 	/** A touchdown's look: the higher wheel's gap, StandsAboveCm read off the lower one as it comes to stand (true: that
-	 *  has just been, by the lift having gone on). */
-	bool							   FeelForGround(ESupport S, float LevelZ, float& LowestGapCm, float& HeightAtLowestCm, float& OutGapCm);
+	 *  has just been, by the lift having gone on; once its move has ended, less far on will do). */
+	bool							   FeelForGround(ESupport S, float LevelZ, float& LowestGapCm, float& HeightAtLowestCm, float& OutGapCm, bool bEnded = false);
 	float							   HeightNow(ESupport S) const;			// its table height at the joint's angle
 	float							   PitchRad() const;					// positive nose up
 	float							   ComAheadOfAxleCm() const;

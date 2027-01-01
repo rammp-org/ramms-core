@@ -202,14 +202,14 @@ namespace RammsRammpGen1Curb
 		return BottomZ - Under;
 	}
 
-	bool StandsOnHigherGround(float GapCm, float HeightCm, float& LowestGapCm, float& HeightAtLowestCm)
+	bool StandsOnHigherGround(float GapCm, float HeightCm, float& LowestGapCm, float& HeightAtLowestCm, float AfterCm)
 	{
 		if (GapCm < LowestGapCm - 0.05f)
 		{
 			LowestGapCm = GapCm;
 			HeightAtLowestCm = HeightCm;
 		}
-		return GapCm <= 2.0f && HeightAtLowestCm - HeightCm >= StandsAfterCm;
+		return GapCm <= 2.0f && HeightAtLowestCm - HeightCm >= AfterCm;
 	}
 
 	float LandHubPastCm(float RadiusCm, float CornerCm)
