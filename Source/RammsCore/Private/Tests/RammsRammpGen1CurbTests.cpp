@@ -74,11 +74,18 @@ bool FRammsRammpGen1CurbHeightTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("a step down is the same band"), RammsRammpGen1Curb::CrossingHeight(Both, -12.0f, 3.0f, 5.0f, 2.0f, H, Why));
 	TestNearlyEqual(TEXT("down"), H, 11.0f, 1e-3f);
 	// Over ground that falls away past the edge, with the frame 3 cm nearer it half way: 12 to clear it, and half the 3
-	// again while the reach allows, 0.3 cm short of its end going up and 1.5 going down.
+	// again while the reach allows, 0.3 cm short of its end.
 	TestTrue(TEXT("over a crest"), RammsRammpGen1Curb::CrossingHeight(Both, 12.0f, 3.0f, 5.0f, 2.0f, H, Why, 3.0f));
-	TestNearlyEqual(TEXT("high enough for it, going up"), H, 13.5f, 1e-3f);
-	TestTrue(TEXT("down over a crest"), RammsRammpGen1Curb::CrossingHeight(Both, -12.0f, 3.0f, 5.0f, 2.0f, H, Why, 3.0f));
-	TestNearlyEqual(TEXT("no nearer the end of its reach, going down"), H, 12.5f, 1e-3f);
+	TestNearlyEqual(TEXT("high enough for it"), H, 13.5f, 1e-3f);
+	// Down, the front wheels have a centimetre further to go for it: in reach from 13.
+	TestTrue(TEXT("down over a crest"), RammsRammpGen1Curb::CrossingHeight(Both, -12.0f, 3.0f, 5.0f, 2.0f, H, Why, 3.0f, 1.0f));
+	TestNearlyEqual(TEXT("within that reach"), H, 12.7f, 1e-3f);
+	TestTrue(TEXT("the frame a little short of its margin, if need be"), RammsRammpGen1Curb::CrossingHeight(Both, -12.0f, 3.0f, 5.0f, 2.0f, H, Why, 3.0f, 2.4f));
+	TestNearlyEqual(TEXT("at the end of it"), H, 11.6f, 1e-3f);
+	// (The lifts' own need, 10, has as much leave.)
+	TestTrue(TEXT("the lifts' need within half a centimetre of it"), RammsRammpGen1Curb::CrossingHeight(Both, -12.0f, 3.0f, 5.0f, 2.0f, H, Why, 0.5f, 4.3f));
+	TestNearlyEqual(TEXT("at what they need"), H, 10.0f, 1e-3f);
+	TestFalse(TEXT("no more than a little"), RammsRammpGen1Curb::CrossingHeight(Both, -12.0f, 3.0f, 5.0f, 2.0f, H, Why, 3.0f, 2.6f));
 	TestTrue(TEXT("a slight one is within the band"), RammsRammpGen1Curb::CrossingHeight(Both, 12.0f, 3.0f, 5.0f, 2.0f, H, Why, 0.5f));
 	TestNearlyEqual(TEXT("as without it"), H, 11.0f, 1e-3f);
 	TestFalse(TEXT("one too much for its reach"), RammsRammpGen1Curb::CrossingHeight(Both, 12.0f, 3.0f, 5.0f, 2.0f, H, Why, 5.5f));

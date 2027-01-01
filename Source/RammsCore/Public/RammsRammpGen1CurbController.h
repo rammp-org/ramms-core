@@ -615,6 +615,8 @@ private:
 	/** A lifted pair whose move has ended short of clear of the upper level -- the lifts that carry the robot meanwhile have
 	 *  sagged (a heavy rider, a grade) -- sent on up by what is wanting. False: it is clear, or has no further to go. */
 	bool RaisedFurther(ESupport S);
+	/** That, for a lifted pair on its way across in the stepped style: as the robot rolls on downhill its chassis sinks. */
+	void KeepClear(ESupport S);
 	bool Moving() const;
 	void StartTouchdown(ESupport Support, float LevelZ);
 	bool StepTouchdown(float Dt);

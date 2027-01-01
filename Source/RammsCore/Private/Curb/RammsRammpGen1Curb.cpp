@@ -66,7 +66,7 @@ namespace RammsRammpGen1Curb
 	}
 
 	bool CrossingHeight(TConstArrayView<FSupportTableView> Supports, float StepCm, float ClearanceCm, float BellyCm,
-		float FrameMarginCm, float& OutHeightCm, FString& OutReason, float CrestCm)
+		float FrameMarginCm, float& OutHeightCm, FString& OutReason, float CrestCm, float ReachLostCm)
 	{
 		const float Step = FMath::Abs(StepCm);
 		float		Lo = Step + FrameMarginCm - BellyCm;
@@ -88,16 +88,20 @@ namespace RammsRammpGen1Curb
 			return false;
 		}
 		const float OverCrest = Step + FrameMarginCm - BellyCm + CrestCm;
-		if (OverCrest > Hi)
+		const float Reach = Hi - ReachLostCm;
+		const float Need = FMath::Max(Lo, OverCrest);
+		if (Need > Reach + (ReachLostCm > 0.0f ? 0.5f : 0.0f))
 		{
-			OutReason = FString::Printf(TEXT("no crossing height works for a %.1f cm step where the ground falls away past it: the frame needs %.1f cm (%.1f of it for that), the supports reach the lower level only from %.1f cm"),
-				Step, OverCrest, CrestCm, Hi);
+			OutReason = FString::Printf(TEXT("no crossing height works for a %.1f cm step where the ground falls away past it: %s %.1f cm, the supports reach the lower level only from %.1f cm"),
+				Step, OverCrest > Lo ? TEXT("with that the frame needs") : TEXT("the frame and the lifts need"), Need, Reach);
 			return false;
 		}
-		// (Half as much again where that leaves the supports their reach: going down the front ones have further to go, by
-		// the same bend.)
-		const float Roomy = FMath::Min(OverCrest + 0.5f * CrestCm, Hi - (StepCm < 0.0f ? 1.5f : 0.3f));
-		OutHeightCm = FMath::Max(Lo + 0.25f * (Hi - Lo), FMath::Max(OverCrest, CrestCm > 0.0f ? Roomy : OverCrest));
+		OutHeightCm = Lo + 0.25f * (Hi - Lo);
+		if (CrestCm > 0.0f)
+		{
+			// (Half as much again where the reach allows: the ground is seldom just where it was measured.)
+			OutHeightCm = FMath::Min(FMath::Max(Lo, Reach), FMath::Max(OutHeightCm, FMath::Max(OverCrest, FMath::Min(OverCrest + 0.5f * CrestCm, Reach - 0.3f))));
+		}
 		return true;
 	}
 

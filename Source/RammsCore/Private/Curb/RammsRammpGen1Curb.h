@@ -49,11 +49,12 @@ namespace RammsRammpGen1Curb
 	 * the upper level by ClearanceCm, and the frame (BellyCm off the ground at the reference pose) clears
 	 * the upper level by FrameMarginCm. The band's top is what a sprung support's sag and the touchdowns
 	 * eat into, so the height stays near its bottom. Over ground that falls away past the edge the frame comes
-	 * CrestCm nearer it half way: no lower than clears it by the margin then too. False, with the reason, when no
-	 * height works.
+	 * CrestCm nearer it half way: no lower than clears it by the margin then too. Going down there, the front wheels have
+	 * ReachLostCm further to go: no higher than lets them (the frame half a centimetre short of its margin, if need be).
+	 * False, with the reason, when no height works.
 	 */
 	bool CrossingHeight(TConstArrayView<FSupportTableView> Supports, float StepCm, float ClearanceCm, float BellyCm,
-		float FrameMarginCm, float& OutHeightCm, FString& OutReason, float CrestCm = 0.0f);
+		float FrameMarginCm, float& OutHeightCm, FString& OutReason, float CrestCm = 0.0f, float ReachLostCm = 0.0f);
 
 	/** Where the ground steps, along a line: SurfaceAt(distance, OutZ) samples it (false: nothing there). */
 	struct FStep
