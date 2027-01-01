@@ -1008,12 +1008,14 @@ bool fit_terrain_core(const TerrainFitInput &in, Tracer &trace, Terrain &out_ter
   // What stands on it in the robot's way ends it there, however thin (a pole is one sample, and to
   // the scan for edges a spike), and on the lane left out of the edge line too: a sample above it by
   // more than the robot passes over, seen again beside itself.
+  // (Looked for to the end of each lane's own view: another's may end short of it.)
+  double stands_at = std::numeric_limits<double>::max();
   for (int l = track_lanes[0]; l <= track_lanes[1]; ++l) {
     const Lane &lane = lanes[l];
     for (int k = 0; k < count(lane.t); ++k) {
       const Vec2d p = f.at(lane.offset, lane.t[k]);
       const double d = t.distance_past_edge(p);
-      if (d >= t.far_depth_cm) {
+      if (d >= stands_at || (lane.second && lane.t[k] >= lane.end_t)) {
         break;
       }
       if (d < kMaxFaceWidthCm || !lane.hit[k] ||
@@ -1027,17 +1029,20 @@ bool fit_terrain_core(const TerrainFitInput &in, Tracer &trace, Terrain &out_ter
         again = again || (trace(q, z) && z - far_side.height_at(q) > kPassedOverCm);
       }
       if (again) {
-        t.far_depth_cm = static_cast<float>(d);
-        t.far_depth_observed = true;
+        stands_at = d;
         rep.lanes[l].second_edge = true;
         rep.lanes[l].far_depth_cm = static_cast<float>(d);
         break;
       }
     }
   }
-  if (needed > 0.0 && t.far_depth_observed && t.far_depth_cm < needed) {
+  if (stands_at < t.far_depth_cm) {
+    t.far_depth_cm = static_cast<float>(stands_at);
+    t.far_depth_observed = true;
+  }
+  if (needed > 0.0 && stands_at < needed) {
     out_why = text("something stands %.0f cm past the edge, in the robot's way; it needs %.0f",
-                   t.far_depth_cm, needed);
+                   stands_at, needed);
     out_terrain = Terrain();
     return false;
   }

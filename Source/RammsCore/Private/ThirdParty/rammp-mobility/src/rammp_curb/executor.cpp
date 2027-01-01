@@ -505,6 +505,8 @@ constexpr double kSeatSettleCm = 2.0;
 constexpr double kSeatSettleCmS = 2.0;
 /** Settling on a far side seen to end, every wheel's rim is kept this far (cm) short of its end. */
 constexpr double kFarEndCm = 5.0;
+/** Turning with the rider's stick, it finishes where it stands once it is this near that (cm). */
+constexpr double kFarEndTurnCm = 1.0;
 /**
  * With the centre hand-off (up or down a curb): a carrying centre wheel walks aft up to this
  * much (cm/s) faster than kMaxAftWalkPerCm of the chassis' speed (so that it
@@ -754,7 +756,7 @@ bool Executor::begin(const PlannerInput &in_input, const CurbSchedule &in_plan,
   yaw_told_ = Vec2d{};
   turned_end_at_ = -1.0;
   seat_height_wait_said_ = false;
-  finish_in_place_ = false;
+  finish_in_place_ = at_far_end_ = false;
   finish_attitude_ = Vec2d{};
   finish_sent_at_ = -1.0;
   finish_wait_for_ = 0.0;
@@ -899,7 +901,7 @@ void Executor::set_operator(double scale, bool paused, double turn) {
 
 bool Executor::can_steer() const {
   if (!running_ || halted_ || going_back_ || phase_ == ExecPhase::DONE || turns_on_its_own_ ||
-      !(in_.tuning.steer_out_deg_per_sec > 0.0f) || count(wheels_) == 0 ||
+      at_far_end_ || !(in_.tuning.steer_out_deg_per_sec > 0.0f) || count(wheels_) == 0 ||
       (finish_in_place_ && phase_ != ExecPhase::SETTLE)) {
     return false;
   }
@@ -5211,10 +5213,14 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
       last_loaded = max(last_loaded, plan_.wheels[i].s_loaded);
     }
     room = max(0.0, room / cos);
-    if (phase_ == ExecPhase::SETTLE && room < s_end_ - s_ && !finish_in_place_ && !steering_) {
-      finish_in_place(text("the far side ends %.0f cm past the edge", ground.far_depth_cm));
+    // (Turning with the rider's stick, it turns on until it is all but there.)
+    const bool ends_short = phase_ == ExecPhase::SETTLE && room < s_end_ - s_;
+    if (ends_short && !finish_in_place_ && (!steering_ || room <= kFarEndTurnCm)) {
+      // (And no further turn: its corners would swing out over the end.)
+      at_far_end_ =
+          finish_in_place(text("the far side ends %.0f cm past the edge", ground.far_depth_cm));
     }
-    if (!finish_in_place_) {
+    if (!finish_in_place_ && !(ends_short && steering_)) {
       room = max(room, (phase_ == ExecPhase::SETTLE ? s_end_ : last_loaded) + 0.5 - s_);
     }
     limit(braking_speed(lag_braking_distance(static_cast<float>(min(room, 1.0e4)),
@@ -5560,7 +5566,10 @@ void Executor::tick_ahead(const ExecMeasure &measured, LevelState &level, ExecCo
     }
     // Finishing in place, the wait over (above): done as it stands, saying
     // what was not there.
-    if (!settled && finish_in_place_ && finish_wait_over) {
+    // (But with the seat at rest: handed over on its way, it is stopped dead.)
+    const bool seat_moves =
+        in_.model.seat.shifts() && seat_cmd_ && abs(seat_cmd_rate_) > kSeatSettleCmS;
+    if (!settled && finish_in_place_ && finish_wait_over && !seat_moves) {
       std::vector<std::string> Short;
       if (!finish_there) {
         Short.push_back(

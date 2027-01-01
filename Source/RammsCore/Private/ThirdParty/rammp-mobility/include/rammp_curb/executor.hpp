@@ -1914,6 +1914,8 @@ private:
    * end.
    */
   bool finish_in_place_ = false;
+  /** ...at the end of the far side, where it is not turned with the rider's stick either. */
+  bool at_far_end_ = false;
   Vec2d finish_attitude_ = Vec2d{};
   /**
    * Finishing in place: when (s since Begin) the robot was at rest with every wheel down and the
