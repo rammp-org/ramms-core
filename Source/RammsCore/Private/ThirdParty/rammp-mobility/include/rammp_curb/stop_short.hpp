@@ -28,7 +28,7 @@ struct StepInWayInput {
   Vec2d heading = Vec2d(1.0, 0.0);
   /** Every wheel, measured. */
   std::vector<TerrainWheel> wheels;
-  /** How far ahead of the foremost wheel's centre (cm). */
+  /** How far ahead of the foremost wheel's centre (cm): 20 m at the most. */
   float range_cm = 150.0f;
   /** A step lower than this, up or down, is driven over (cm). */
   float least_cm = 3.0f;
@@ -50,10 +50,10 @@ struct StepInWay {
 
 /**
  * The nearest step that the robot runs up against or off, going straight on: along the outer edges of
- * its outermost tyres, and where there is one on either, between them too. A step is a change of
- * height of least_cm or more within 4 cm of the way, that stays or that is seen again beside itself;
- * ground that slopes, however it bends, is none. surface_at(p, z) gives the height of the topmost
- * surface over the world point p, false where there is none.
+ * its outermost tyres and the middle of every tyre, and where there is one on any, between them too.
+ * A step is a change of height of least_cm or more within 4 cm of the way, that stays or that is seen
+ * again beside itself; ground that slopes, however it bends, is none. surface_at(p, z) gives the height
+ * of the topmost surface over the world point p, false where there is none.
  */
 StepInWay step_in_way(const StepInWayInput &in,
                       const std::function<bool(const Vec2d &, double &)> &surface_at);

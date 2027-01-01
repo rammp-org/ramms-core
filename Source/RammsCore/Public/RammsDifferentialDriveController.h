@@ -690,6 +690,8 @@ public:
 	 *  slope the robot is on. Not active, it takes no request; standing down
 	 *  or taking over drops them all. */
 	virtual void SetDriveSpeedScale(FName Requester, float Scale01, float HoldSeconds) override;
+	/** Not taken where nothing would brake it: in torque control, with neither
+	 *  bEnableAutoBraking nor bHoldWhenIdle. */
 	virtual bool HoldBackForward(FName Requester, float HoldSeconds) override;
 	/** The scale the live requests leave this mode at now (1: none). */
 	float GetDriveSpeedScale() const;
@@ -747,6 +749,9 @@ private:
 
 	/** The requests to go slower this mode holds (SetDriveSpeedScale). */
 	TPimplPtr<RammsDrive::FSpeedScaleRequests> SpeedRequests;
+
+	/** Whether the robot is braked to rest once its operator asks for nothing. */
+	bool BrakesLetGo() const;
 
 	/** Kept from going forward (HoldBackForward), and what it drives of the operator's input meanwhile, as of this tick. */
 	TPimplPtr<RammsDrive::FForwardHold> ForwardHold;

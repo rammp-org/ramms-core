@@ -282,10 +282,15 @@ bool FRammsCurbAssistStopTest::RunTest(const FString& Parameters)
 		For(R, 1.2f, 1.0f);
 		TestTrue(TEXT("held for a second: on, slowly"), R.Stop.IsDrivingOn() && R.Drive.X > At && R.Drive.Speed > 39.0f && R.Drive.Speed < 41.0f);
 		TestTrue(TEXT("...and says so: ") + R.Stop.Words(Assist), R.Stop.Words(Assist).Contains(TEXT("Driving on")));
-		For(R, 5.0f, 1.0f);
-		TestTrue(TEXT("most of two metres past it: still"), R.Stop.IsDrivingOn() && R.Drive.X > R.StepAt + 130.0f);
-		For(R, 3.0f, 1.0f);
-		TestTrue(TEXT("two metres past it is over: at the stick's speed again"), !R.Stop.IsDrivingOn() && R.Drive.Speed == 100.0f && R.Stop.Words(Assist).IsEmpty());
+		R.Stop.TakeNews(News);
+		for (int32 i = 0; i < 1200 && R.Stop.IsDrivingOn(); ++i)
+		{
+			For(R, Dt, 1.0f);
+		}
+		TestTrue(FString::Printf(TEXT("over %.0f cm past it (200)"), R.Drive.X - R.StepAt), FMath::Abs(R.Drive.X - R.StepAt - 200.0f) < 5.0f);
+		For(R, 1.0f, 1.0f);
+		TestTrue(TEXT("...at the stick's speed again"), !R.Stop.IsStopped() && R.Drive.Speed == 100.0f && R.Stop.Words(Assist).IsEmpty());
+		TestFalse(TEXT("...and not stopped for what is behind it: ") + News, R.Stop.TakeNews(News));
 	}
 	{
 		FRide R;
@@ -298,6 +303,15 @@ bool FRammsCurbAssistStopTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("...as fast as asked, where that is set"), R.Drive.X > At && R.Drive.Speed == 100.0f);
 		Assist.OverrideSpeedCmS = FRammsCurbAssist().OverrideSpeedCmS;
 		TestFalse(TEXT("nothing stopped: nothing to drive on over"), FRide().Stop.DriveOn());
+		// Pressed before the robot was ever held back: no faster for that.
+		FRide				   Soon;
+		rammp::curb::StepInWay Step;
+		Step.found = true;
+		Step.ahead_cm = 40.0f;
+		Soon.Stop.Refused(Step, TEXT("it is too high"));
+		TestTrue(TEXT("stopped, and driven on at once"), Soon.Stop.DriveOn());
+		For(Soon, 0.5f, 1.0f);
+		TestTrue(FString::Printf(TEXT("...at %.0f cm/s"), Soon.Drive.Speed), Soon.Stop.IsDrivingOn() && Soon.Drive.Speed > 39.0f && Soon.Drive.Speed < 41.0f);
 	}
 	{
 		FRide R;

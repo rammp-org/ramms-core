@@ -14,9 +14,15 @@ constexpr double kWaySampleCm = 2.0;
 constexpr int kWayAcross = 2;
 constexpr int kWayStays = 3;
 constexpr double kWayStaysShare = 0.75;
-/** A drop or a rise that does not stay is looked at again this far to either side (cm). */
+/** A drop or a rise that does not stay is looked at again this far to either side (cm); lines no
+ *  further apart than this are one. */
 constexpr double kWayBesideCm = 1.0;
 constexpr int kWayHalvings = 6;
+/** Up the face and no higher by this much from one sample to the next, it is on top of the step: what
+ *  rises from there is another (cm). */
+constexpr double kWayLevelCm = 1.0;
+/** Nothing is looked for further ahead than this (cm). */
+constexpr double kWayFurthestCm = 2000.0;
 /** Going slower than this it is at rest (cm/s). */
 constexpr double kStopShortRestCmS = 3.0;
 
@@ -42,14 +48,27 @@ StepInWay step_in_way(const StepInWayInput &in,
     low = min(low, dot(d, side) - 0.5 * w.tyre_width_cm);
     high = max(high, dot(d, side) + 0.5 * w.tyre_width_cm);
   }
+  // The lines looked along: the outermost tyres' outer edges, and each tyre's middle.
+  std::vector<double> lines{low, high};
+  for (const TerrainWheel &w : in.wheels) {
+    const double middle = dot(xy(w.centre) - in.origin, side);
+    bool known = false;
+    for (const double line : lines) {
+      known = known || abs(line - middle) < kWayBesideCm;
+    }
+    if (!known) {
+      lines.push_back(middle);
+    }
+  }
   const double least = max(0.1, static_cast<double>(in.least_cm));
+  const double range = min(static_cast<double>(in.range_cm), kWayFurthestCm);
   auto look = [&](double offset, double ahead) {
     WaySample s;
     s.hit = surface_at(in.origin + h * (front + ahead) + side * offset, s.z);
     return s;
   };
   std::vector<WaySample> way;
-  const int last = static_cast<int>(in.range_cm / kWaySampleCm) + 1;
+  const int last = static_cast<int>(range / kWaySampleCm) + 1;
   // The first step along one line: what it finds nearer than what is known already counts.
   auto along = [&](double offset) {
     way.clear();
@@ -109,8 +128,13 @@ StepInWay step_in_way(const StepInWayInput &in,
       // How high it is once past its face, what is beyond it in view or not.
       double height = there.hit ? rise : 0.0;
       bool seen = there.hit;
+      WaySample before = there;
       for (int m = 1; m <= kWayStays; ++m) {
         const WaySample s = at(k + m);
+        if (before.hit && s.hit && abs(s.z - before.z) < kWayLevelCm) {
+          break;
+        }
+        before = s;
         if (s.hit && (!seen || (stays && (s.z - from.z) * height > 0.0 &&
                                 abs(s.z - from.z) > abs(height)))) {
           height = s.z - from.z;
@@ -126,7 +150,7 @@ StepInWay step_in_way(const StepInWayInput &in,
         const double mid = 0.5 * (lo + hi);
         (steps(look(offset, mid), from.z) ? hi : lo) = mid;
       }
-      if (hi <= in.range_cm && (!out.found || hi < out.ahead_cm)) {
+      if (hi <= range && (!out.found || hi < out.ahead_cm)) {
         out.found = true;
         out.ahead_cm = static_cast<float>(hi);
         out.height_cm = static_cast<float>(height);
@@ -135,8 +159,9 @@ StepInWay step_in_way(const StepInWayInput &in,
       return;
     }
   };
-  along(low);
-  along(high);
+  for (const double line : lines) {
+    along(line);
+  }
   if (out.found) {
     for (const double share : {0.25, 0.5, 0.75}) {
       along(low + share * (high - low));
@@ -149,7 +174,7 @@ double stop_room(double speed_cm_s, double decel_cm_s2, double ease_in_seconds,
                  double run_on_seconds, double short_cm) {
   const double v = max(0.0, speed_cm_s);
   return v * (max(0.0, run_on_seconds) + 0.5 * max(0.0, ease_in_seconds)) +
-         v * v / (2.0 * max(1.0, decel_cm_s2)) + max(0.0, short_cm);
+         v * v / (2.0 * (decel_cm_s2 > 0.0 ? decel_cm_s2 : 1.0)) + max(0.0, short_cm);
 }
 
 void StopShort::set(StopShortState state) {
@@ -185,6 +210,7 @@ StopShortState StopShort::step(const StopShortSpec &spec, const StickSpec &stick
   const double dt = max(0.0, tick.dt);
   const double release = clamp(static_cast<double>(stick.release_fraction), 0.0, 1.0);
   const double engage = clamp(static_cast<double>(stick.engage_fraction), release, 1.0);
+  const bool pushed = tick.forward >= release; // (not a number is no push)
   const Vec2d heading = unit(tick.heading);
   rested_ =
       rested_ || (state_ == StopShortState::STOPPED && abs(tick.speed_cm_s) < kStopShortRestCmS);
@@ -197,7 +223,7 @@ StopShortState StopShort::step(const StopShortSpec &spec, const StickSpec &stick
   const double off = length(tick.at - at_);
   const bool turned = dot(heading, heading_) < cos(deg_to_rad(spec.turned_deg));
   if (state_ == StopShortState::OVERRIDDEN) {
-    idle_seconds_ = tick.forward < release ? idle_seconds_ + dt : 0.0;
+    idle_seconds_ = pushed ? 0.0 : idle_seconds_ + dt;
     if (turned || off > spec.override_reach_cm || idle_seconds_ > spec.override_lapse_seconds) {
       set(StopShortState::CLEAR);
     }
@@ -207,8 +233,7 @@ StopShortState StopShort::step(const StopShortSpec &spec, const StickSpec &stick
     set(StopShortState::CLEAR);
     return state_;
   }
-  // (Not a number is no push.)
-  if (!(tick.forward >= release)) {
+  if (!pushed) {
     let_go_ = true;
     held_seconds_ = 0.0;
   } else if (let_go_ && rested_ && tick.forward >= engage) {

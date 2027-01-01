@@ -1158,9 +1158,12 @@ private:
 	 *  the checks a crossing makes before it starts -- the robot stands on the
 	 *  near side, short of the edge, and the far side is deep enough for it,
 	 *  or enough of it in view to start; a look again on the approach only
-	 *  measures, and the controller judges the far depth itself. */
+	 *  measures, and the controller judges the far depth itself. It looks as
+	 *  far as Tuning.DetectRange, and no less than AtLeastCm. */
 	bool DetectTerrain(bool bBeforeStart, FRammsCurbTerrain& OutTerrain, FString& OutReason,
-		rammp::curb::TerrainFitInput* OutInput) const;
+		rammp::curb::TerrainFitInput* OutInput, float AtLeastCm = 0.0f) const;
+	/** DetectStepAhead's work, looking no less far than AtLeastCm. */
+	bool LookForStep(float AtLeastCm, FRammsCurbProfile& OutProfile, FString& OutReason) const;
 
 	/** Every wheel as the terrain detection sees it, from the last
 	 *  measurement. */
@@ -1168,9 +1171,9 @@ private:
 	/** Where a look ahead is from: every wheel, the chassis' middle and heading, and the lowest wheel's bottom. False, with
 	 *  why, when one cannot be located. */
 	bool LocateForLook(const URammsRobotBaseComponent& Base, rammp::curb::TerrainFitInput& Out, double& OutGround, FString& OutReason) const;
-	/** How far above and below that it traces (cm): enough for the steepest surfaces the detection accepts across the whole
-	 *  scan, and the largest step. */
-	double LookReachCm() const;
+	/** How far above and below that it traces (cm), looking RangeCm ahead or as far as Tuning.DetectRange: enough for the
+	 *  steepest surfaces the detection accepts across the whole scan, and the largest step. */
+	double LookReachCm(float RangeCm) const;
 	/** The last look before a start (DetectStepAhead) found no step at all, rather than one it does not cross. */
 	mutable bool bLookFoundNoStep = false;
 
@@ -1779,8 +1782,9 @@ private:
 	/** Another drive mode has the robot: with curb assist on and the rider
 	 *  driving forward, look for a curb to cross and begin it. */
 	void StepAssist(float DeltaTime);
-	/** The watch looks: a crossing of the step ahead begun, if it is one to cross; why not, if it is not. */
-	RammsCurb::EAssistFound LookToCross(FString& Why);
+	/** The watch looks: a crossing of the step ahead begun, if it is one to cross; why not, if it is not. StopReachCm: how
+	 *  far ahead one that is not matters by now. */
+	RammsCurb::EAssistFound LookToCross(float StopReachCm, FString& Why);
 	/** The nearest step in the way of the wheels, within RangeCm of the foremost one's centre, whether or not the detection
 	 *  makes a curb of it (rammp::curb::step_in_way). */
 	rammp::curb::StepInWay StepInTheWay(float RangeCm) const;

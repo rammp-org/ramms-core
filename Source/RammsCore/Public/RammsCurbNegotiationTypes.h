@@ -468,7 +468,8 @@ struct RAMMSCORE_API FRammsCurbAssist
 	float OverrideHoldSeconds = 1.0f;
 
 	/** Driving on at the rider's word, the robot goes no faster than this (cm/s), until it is two metres past it, has turned
-	 *  away or the stick has been let go for three seconds. 0: as fast as the stick asks. */
+	 *  away or the stick has been let go for three seconds. 0: as fast as the stick asks. No slower than a tenth of that in
+	 *  any case, and a drive whose stick asks for torque rather than a speed is not slowed (IRammsDriveMode::SetDriveSpeedScale). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Assist|Stop", meta = (ClampMin = "0.0"))
 	float OverrideSpeedCmS = 40.0f;
 };

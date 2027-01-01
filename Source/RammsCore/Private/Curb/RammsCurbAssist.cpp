@@ -154,6 +154,8 @@ namespace RammsCurb
 		constexpr double SetsOffCmS2 = 150.0;
 		/** How long after it is asked to a differential drive's stop takes hold (s). */
 		constexpr double StopLagSeconds = 0.05;
+		/** No look goes further ahead than this (cm): where a robot that hardly brakes needs more, it is stopped for what it sees. */
+		constexpr double FurthestLookCm = 1000.0;
 		/** Stopped, what it is stopped for may read this much further off at the next look (cm): the robot rocks as it stops. */
 		constexpr float StoppedMoreCm = 10.0f;
 	} // namespace
@@ -211,7 +213,8 @@ namespace RammsCurb
 		}
 		else if (const URammsHolonomicDriveController* Holonomic = Cast<URammsHolonomicDriveController>(Mode))
 		{
-			Out.DecelCmS2 = Holonomic->HandOverAcceleration; // (its stop is never softer)
+			// (Its stop is never softer, but where one that is has been set.)
+			Out.DecelCmS2 = Holonomic->StopDeceleration > 0.0f ? FMath::Min(Holonomic->StopDeceleration, Holonomic->HandOverAcceleration) : Holonomic->HandOverAcceleration;
 		}
 		return Out;
 	}
@@ -241,6 +244,10 @@ namespace RammsCurb
 			SpeedCmS = bDrove ? Along / Tick.Dt : 0.0;
 			Seen.bValid = Seen.bValid && bDrove;
 			Seen.Step.ahead_cm -= static_cast<float>(Along);
+			if (Core.is_stopped())
+			{
+				StoppedAheadCm = FMath::Max(0.0f, StoppedAheadCm - static_cast<float>(Along)); // (on, while it is braked; or back)
+			}
 			TickSeconds = Tick.Dt;
 			LastAt = Tick.At;
 			bPlaced = true;
@@ -248,7 +255,7 @@ namespace RammsCurb
 		const rammp::curb::StopShortState Was = Core.get_state();
 		rammp::curb::StopShortSpec		  Spec;
 		Spec.override_hold_seconds = Assist.OverrideHoldSeconds;
-		Spec.override_reach_cm += StoppedAheadCm; // (past it: wherever the robot was stopped)
+		Spec.override_reach_cm += StoppedAheadCm; // (past it: wherever the robot drives on from)
 		rammp::curb::StopShort::Tick T;
 		T.dt = Tick.Dt;
 		T.forward = Tick.Forward;
@@ -256,9 +263,15 @@ namespace RammsCurb
 		T.at = ToLib(Tick.At);
 		T.heading = ToLib(Tick.Heading);
 		Core.step(Spec, ToLib(Stick), T);
-		if (Was != Core.get_state() && Core.is_overridden())
+		if (Was != Core.get_state())
 		{
-			News = TEXT("the stick held forward: driving on over it");
+			if (Core.is_overridden())
+			{
+				News = TEXT("the stick held forward: driving on over it");
+			}
+			// What was seen is behind the robot, to one side of it, or what the rider drives on over: looked at afresh.
+			Seen = FSeen();
+			LookLeft = 0.0;
 		}
 		const bool bDriven = Tick.Forward > DrivesForward;
 		AskedCmS = Mode->GetAskedSpeedCmS();
@@ -292,7 +305,7 @@ namespace RammsCurb
 			}
 			return;
 		}
-		if (!bAsking)
+		if (!bAsking && !Core.is_overridden())
 		{
 			return;
 		}
@@ -308,7 +321,7 @@ namespace RammsCurb
 		GainCmS2 = FMath::Max(SetsOffCmS2, (SpeedCmS - LookSpeedCmS) / FMath::Max(0.02, static_cast<double>(Assist.ScanIntervalSeconds)));
 		LookSpeedCmS = SpeedCmS;
 		Braked = Brakes;
-		const double Need = RoomCm(Assist, Assist.ScanIntervalSeconds);
+		const double Need = FMath::Min(RoomCm(Assist, Assist.ScanIntervalSeconds), FurthestLookCm);
 		return static_cast<float>(Core.is_stopped() ? FMath::Max(Need, static_cast<double>(StoppedAheadCm + StoppedMoreCm)) : Need);
 	}
 

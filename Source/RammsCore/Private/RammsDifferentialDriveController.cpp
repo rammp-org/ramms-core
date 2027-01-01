@@ -2117,11 +2117,17 @@ void URammsDifferentialDriveController::SetDriveSpeedScale(FName Requester, floa
 
 bool URammsDifferentialDriveController::HoldBackForward(FName Requester, float HoldSeconds)
 {
-	if (bDriveModeActive)
+	const bool bTakes = bDriveModeActive && BrakesLetGo();
+	if (bTakes || HoldSeconds <= 0.0f)
 	{
 		ForwardHold->Set(Requester, HoldSeconds, Now());
 	}
-	return bDriveModeActive;
+	return bTakes;
+}
+
+bool URammsDifferentialDriveController::BrakesLetGo() const
+{
+	return ControlMode == EDriveControlMode::VelocityControl || bEnableAutoBraking || (bHoldWhenIdle && UsesBase() && RammsDrive::HoldWhenIdleEnabled());
 }
 
 float URammsDifferentialDriveController::GetDriveSpeedScale() const

@@ -4721,7 +4721,9 @@ void URammsCurbNegotiationController::StepAssist(float DeltaTime)
 	}
 	if (AssistStop->IsDrivingOn())
 	{
-		EndAssistSlowDown(); // (asked as slowly as Assist.OverrideSpeedCmS says instead)
+		// (Asked as slowly as Assist.OverrideSpeedCmS says instead, as the same requester: nothing to withdraw.)
+		bAssistSlowing = false;
+		AssistSlowLastTime = -1.0;
 		return;
 	}
 	// Slowing for a step seen at the last look, between looks.
@@ -4737,7 +4739,7 @@ void URammsCurbNegotiationController::StepAssist(float DeltaTime)
 	}
 	const float					  Reach = bLook ? AssistStop->BeginLook(Assist, RammsCurb::BrakesOf(Mode, Tuning.Deceleration, 2.0 * rammp::curb::kDriveLagSeconds, DeltaTime, FrontRadius)) : 0.0f;
 	FString						  Why;
-	const RammsCurb::EAssistFound Found = Tick.bWatchLooks ? LookToCross(Why) : RammsCurb::EAssistFound::NotAsked;
+	const RammsCurb::EAssistFound Found = Tick.bWatchLooks ? LookToCross(Reach, Why) : RammsCurb::EAssistFound::NotAsked;
 	if (!bLook)
 	{
 		return; // (nobody to be stopped: no other drive mode has the robot)
@@ -4749,15 +4751,15 @@ void URammsCurbNegotiationController::StepAssist(float DeltaTime)
 	}
 }
 
-RammsCurb::EAssistFound URammsCurbNegotiationController::LookToCross(FString& Why)
+RammsCurb::EAssistFound URammsCurbNegotiationController::LookToCross(float StopReachCm, FString& Why)
 {
 	// The rider drives forward with curb assist on: a step this controller crosses, within reach, is begun. One it
 	// will not cross the robot is stopped short of (StepAssist: the status says why); none in range, nothing.
 	FRammsCurbProfile Profile;
-	if (!DetectStepAhead(Profile, Why))
+	if (!LookForStep(StopReachCm, Profile, Why))
 	{
 		EndAssistSlowDown();
-		return bLookFoundNoStep ? RammsCurb::EAssistFound::Clear : RammsCurb::EAssistFound::Refused;
+		return bLookFoundNoStep ? RammsCurb::EAssistFound::NoneAcross : RammsCurb::EAssistFound::Refused;
 	}
 	// A step ahead: faster than a crossing can be begun from, the robot is slowed for it from here, to be at
 	// Assist.EntrySpeedCmS by the time it is within reach (StepAssistSlowDown, every tick until the next look).
@@ -9115,9 +9117,14 @@ bool URammsCurbNegotiationController::TraceSurface(const FVector& At, double Abo
 
 bool URammsCurbNegotiationController::DetectStepAhead(FRammsCurbProfile& OutProfile, FString& OutReason) const
 {
+	return LookForStep(0.0f, OutProfile, OutReason);
+}
+
+bool URammsCurbNegotiationController::LookForStep(float AtLeastCm, FRammsCurbProfile& OutProfile, FString& OutReason) const
+{
 	FRammsCurbTerrain			Terrain;
 	rammp::curb::TerrainFitInput In;
-	const bool					bFound = DetectTerrain(/*bBeforeStart=*/true, Terrain, OutReason, &In);
+	const bool					 bFound = DetectTerrain(/*bBeforeStart=*/true, Terrain, OutReason, &In, AtLeastCm);
 	DetectionText = OutReason;
 	bLookFoundNoStep = !bFound && OutReason.StartsWith(TEXT("no step within"));
 	if (!bFound)
@@ -9275,10 +9282,10 @@ bool URammsCurbNegotiationController::LocateForLook(const URammsRobotBaseCompone
 	return true;
 }
 
-double URammsCurbNegotiationController::LookReachCm() const
+double URammsCurbNegotiationController::LookReachCm(float RangeCm) const
 {
 	return Tuning.MaxStepHeight
-		+ (Tuning.DetectRange + DetectBehindCm) * FMath::Tan(FMath::DegreesToRadians(FMath::Min(Tuning.MaxSurfaceSlopeDeg, 45.0f)))
+		+ (FMath::Max(Tuning.DetectRange, RangeCm) + DetectBehindCm) * FMath::Tan(FMath::DegreesToRadians(FMath::Min(Tuning.MaxSurfaceSlopeDeg, 45.0f)))
 		+ DetectTraceMarginCm;
 }
 
@@ -9301,7 +9308,7 @@ rammp::curb::StepInWay URammsCurbNegotiationController::StepInTheWay(float Range
 	In.least_cm = Assist.StopLeastStepCm;
 	In.most_rise_cm = Assist.StopMostRiseCm;
 	const RammsCurb::FSurfaceTraceBatch Batch(SurfaceTraceParams, GetOwner());
-	const double						Reach = LookReachCm();
+	const double						Reach = LookReachCm(RangeCm);
 	return rammp::curb::step_in_way(In, [this, World, Ground, Reach](const rammp::Vec2d& At, double& OutZ) {
 		FHitResult Hit;
 		if (!World->LineTraceSingleByChannel(Hit, FVector(At.x(), At.y(), Ground + Reach), FVector(At.x(), At.y(), Ground - Reach), ECC_Visibility, *SurfaceTraceParams))
@@ -9314,7 +9321,7 @@ rammp::curb::StepInWay URammsCurbNegotiationController::StepInTheWay(float Range
 }
 
 bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCurbTerrain& OutTerrain, FString& OutReason,
-	rammp::curb::TerrainFitInput* OutInput) const
+	rammp::curb::TerrainFitInput* OutInput, float AtLeastCm) const
 {
 	OutTerrain = FRammsCurbTerrain();
 	URammsRobotBaseComponent* Base = EnsureBase();
@@ -9331,6 +9338,7 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 	rammp::curb::TerrainFitInput In;
 	In.set_tuning(RammsCurb::ToLib(Tuning));
 	In.check_wheels = bBeforeStart;
+	In.detect_range_cm = FMath::Max(In.detect_range_cm, AtLeastCm);
 	if (!bBeforeStart)
 	{
 		// (What was taken on at a limit is not in doubt for reading a little past it from nearer by.)
@@ -9352,7 +9360,7 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 	// Trace straight down past the robot itself, over a band about the lowest
 	// wheel bottom wide enough for the steepest surfaces the detection accepts
 	// across the whole scan, and the largest step.
-	const double				 Reach = LookReachCm();
+	const double				 Reach = LookReachCm(AtLeastCm);
 	const FCollisionQueryParams& Params = *SurfaceTraceParams;
 	// The debug view's sensing and terrain layers draw every trace a scan
 	// makes; recorded only while one of them is on.

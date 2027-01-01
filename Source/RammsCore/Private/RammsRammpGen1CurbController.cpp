@@ -3223,14 +3223,17 @@ void URammsRammpGen1CurbController::StepAssist(float Dt)
 	// A tick's step on the backend's clock (a simulator behind real time, or locked to the frame, steps by its own), which
 	// a crossing's take-over is timed by below; the game's where it keeps none.
 	const double Now = Base ? Base->GetSimulationTime() : -1.0;
-	const float	 TickSeconds = Now >= 0.0 && AssistLastSim >= 0.0 && Now > AssistLastSim ? static_cast<float>(FMath::Min(Now - AssistLastSim, 0.1)) : Dt;
+	const bool	 bClock = Now >= 0.0 && AssistLastSim >= 0.0;
+	const float	 TickSeconds = bClock && Now > AssistLastSim ? static_cast<float>(FMath::Min(Now - AssistLastSim, 0.1)) : Dt;
+	// (A frame the simulation took no step in is no time to the stop short of a curb, nor to a stick held to drive on.)
+	const bool bStepped = !bClock || Now != AssistLastSim;
 	AssistLastSim = Now;
 	if (!AssistStop.IsValid())
 	{
 		AssistStop = MakePimpl<RammsCurb::FAssistStop>();
 	}
 	RammsCurb::FAssistStop::FTick Tick;
-	Tick.Dt = TickSeconds;
+	Tick.Dt = bStepped ? TickSeconds : 0.0;
 	Tick.Forward = RiderForward();
 	Tick.bWatchLooks = AssistWatch->Step(Assist, Stick, Tick.Forward, Dt);
 	// The stop short of a curb that is not crossed: held, or let go at the rider's word. (Nothing of it, nor of the way the

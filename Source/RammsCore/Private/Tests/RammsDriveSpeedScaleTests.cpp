@@ -374,6 +374,12 @@ bool FRammsDriveHoldBackForward::RunTest(const FString& Parameters)
 		Mode->SetDriveModeActive(true);
 		const FVector2D Again = Targets(Stick);
 		TestTrue(TEXT("differential, active again: nothing held"), Again.X == Full.X && Again.Y == Full.Y);
+		// A stick that asks for torque, and nothing that brakes the robot once it is let go.
+		Drive->ControlMode = EDriveControlMode::TorqueControl;
+		Drive->bEnableAutoBraking = false;
+		TestFalse(TEXT("differential, by torque, with no brakes: takes none"), Mode->HoldBackForward(Who, 0.5f));
+		Drive->bEnableAutoBraking = true;
+		TestTrue(TEXT("...with them: takes it"), Mode->HoldBackForward(Who, 0.5f));
 		Mode->SetDriveModeActive(false);
 	}
 	{
