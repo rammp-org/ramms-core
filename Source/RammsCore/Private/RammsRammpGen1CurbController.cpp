@@ -1225,12 +1225,16 @@ bool URammsRammpGen1CurbController::PlanAhead(FPlan& OutPlan, FString& OutReason
 	}
 	if (!bPowered)
 	{
+		// (Of the road before the edge and of what is past it: with the front omni wheels across, they stand on that.)
+		const auto GradeTo = [this](const FVector& A, const FVector& B) {
+			float		Za = 0.0f, Zb = 0.0f;
+			const float Length = static_cast<float>(FVector::Dist2D(A, B));
+			return Length > 1.0f && SurfaceZ(A, Za) && SurfaceZ(B, Zb) ? FMath::RadiansToDegrees(FMath::Atan2(Zb - Za, Length)) : 0.0f;
+		};
 		const FVector RearAt = 0.5 * (BodyPos(Config.RearOmniLeftBody) + BodyPos(Config.RearOmniRightBody));
-		const float	  Length = static_cast<float>(FVector::Dist2D(FrontHubs, RearAt));
-		float		  FrontZ = 0.0f, RearZ = 0.0f;
-		const float	  Grade = !RetryHere() && Length > 1.0f && SurfaceZ(FrontHubs, FrontZ) && SurfaceZ(RearAt, RearZ)
-			  ? FMath::RadiansToDegrees(FMath::Atan2(FrontZ - RearZ, Length))
-			  : 0.0f;
+		const float	  Near = RetryHere() ? 0.0f : GradeTo(RearAt, FrontHubs);
+		const float	  Far = GradeTo(From + Fwd * (Found.EdgeDistCm + 6.0f), From + Fwd * (Found.EdgeDistCm + 60.0f));
+		const float	  Grade = FMath::Abs(Far) > FMath::Abs(Near) ? Far : Near;
 		if (FMath::Abs(Grade) > RammpGen1CurbFreeGradeDeg || FMath::Abs(Edge.OffSquareDeg) > RammpGen1CurbFreeApproachDeg)
 		{
 			OutReason = FMath::Abs(Grade) > RammpGen1CurbFreeGradeDeg

@@ -9429,7 +9429,7 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 		ActiveTerrain.bFarDepthObserved = Blended.bFarDepthObserved;
 	}
 
-	if (bBeforeLift && ActiveTerrain.bFarDepthObserved && ActiveTerrain.FarDepthCm < FarDepthNeededCm)
+	if (bCanStop && ActiveTerrain.bFarDepthObserved && ActiveTerrain.FarDepthCm < FarDepthNeededCm)
 	{
 		// Its end in view now, nearer than the robot needs: taken to be deep enough before, it is not any more, and the
 		// robot stops at the commit point.
