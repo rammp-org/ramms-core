@@ -67,6 +67,9 @@ namespace
 	constexpr float RammpGen1CurbLeastRoomCm = 1.2f;
 	/** The steepest road (deg) the chassis is trimmed to lie along: steeper is a reading that is wrong. */
 	constexpr float RammpGen1CurbMostGradeDeg = 6.0f;
+	/** How much nearer the edge the frame comes half way over ground that falls away past it, by the robot's length and the
+	 *  bend: a quarter by its wheels alone, and more as it leans. */
+	constexpr float RammpGen1CurbCrestShare = 0.35f;
 	/** How far (cm) off the ground one of a pair may be left with the other down. */
 	constexpr float RammpGen1CurbOneWheelCm = 2.0f;
 	/** Going down, the front omni wheels are let down no faster than it rolls on: this far (cm) for each cm past the edge,
@@ -1297,25 +1300,24 @@ bool URammsRammpGen1CurbController::PlanAhead(FPlan& OutPlan, FString& OutReason
 		RammpGen1CurbTable(Config.RearTable) };
 	// Where the ground falls away past the edge more than before it, the edge stands up between the wheels: the frame is
 	// that much nearer it half way over.
-	float Crest = 0.0f;
-	if (!RetryHere())
-	{
-		const auto GradeBetween = [this, &From, &Fwd](float A, float B) {
-			float Za = 0.0f, Zb = 0.0f;
-			return B - A > 10.0f && SurfaceZ(From + Fwd * A, Za) && SurfaceZ(From + Fwd * B, Zb) ? (Zb - Za) / (B - A) : 0.0f;
-		};
-		const float RearAt = static_cast<float>((RearHubs - From) | Fwd);
-		const float Bend = GradeBetween(RearAt, Found.EdgeDistCm - 4.0f) - GradeBetween(Found.EdgeDistCm + 6.0f, Found.EdgeDistCm + NeedCm);
-		Crest = FMath::Clamp(0.35f * (static_cast<float>((FrontHubs - RearHubs) | Fwd)) * Bend, 0.0f, 5.0f);
-	}
-	float Height = 0.0f;
-	if (!RammsRammpGen1Curb::CrossingHeight(Tables, Found.HeightCm, Config.ClearanceCm, Config.BellyClearanceCm, Config.FrameMarginCm + Crest, Height,
-			OutReason))
-	{
-		if (Crest > 0.5f)
+	const auto GradeBetween = [this, &From, &Fwd](float A, float B, float& OutGrade) {
+		float Za = 0.0f, Zb = 0.0f;
+		if (B - A < 10.0f || !SurfaceZ(From + Fwd * A, Za) || !SurfaceZ(From + Fwd * B, Zb))
 		{
-			OutReason += FString::Printf(TEXT(" (%.1f cm of it for the ground that falls away past the edge)"), Crest);
+			return false;
 		}
+		OutGrade = (Zb - Za) / (B - A);
+		return true;
+	};
+	float Before = 0.0f, Past = 0.0f, Crest = 0.0f, Height = 0.0f;
+	if (GradeBetween(static_cast<float>((RearHubs - From) | Fwd), Found.EdgeDistCm - 4.0f, Before)
+		&& GradeBetween(Found.EdgeDistCm + 6.0f, Found.EdgeDistCm + NeedCm, Past))
+	{
+		Crest = FMath::Clamp(RammpGen1CurbCrestShare * static_cast<float>((FrontHubs - RearHubs) | Fwd) * (Before - Past), 0.0f, 5.0f);
+	}
+	if (!RammsRammpGen1Curb::CrossingHeight(Tables, Found.HeightCm, Config.ClearanceCm, Config.BellyClearanceCm, Config.FrameMarginCm, Height,
+			OutReason, Crest))
+	{
 		return false;
 	}
 
@@ -1658,8 +1660,12 @@ void URammsRammpGen1CurbController::Begin()
 		Finish(true, TEXT("the stopped crossing could not be taken up: ") + Why);
 		return;
 	}
-	// A crossing begun afresh: one a stop ended before is not taken up any more.
+	// A crossing begun afresh: one a stop ended before is not taken up any more, nor a touchdown it was in.
 	Stopped = FStoppedCrossing();
+	for (FBlendTouch& T : BlendTouch)
+	{
+		T = FBlendTouch();
+	}
 	if (!Meter.IsValid())
 	{
 		Meter = MakePimpl<RammsRammpGen1Curb::FCrossingMeter>();
@@ -2865,7 +2871,8 @@ bool URammsRammpGen1CurbController::StepBlendTouch(ESupport S)
 																						   : TEXT("rear omni wheels");
 	// (Felt for to the end of the preload: a pair let down by the numbers, just within the tolerance, may stand so too.)
 	float	   Gap = 0.0f;
-	const bool bStands = FeelForGround(S, T.LevelZ, T.LowestGapCm, T.HeightAtLowestCm, Gap, bArrived);
+	bool	   bOneStands = false;
+	const bool bStands = FeelForGround(S, T.LevelZ, T.LowestGapCm, T.HeightAtLowestCm, Gap, bOneStands, bArrived);
 	if (!T.bPreload)
 	{
 		if (Gap <= Config.TouchToleranceCm)
@@ -2893,9 +2900,7 @@ bool URammsRammpGen1CurbController::StepBlendTouch(ESupport S)
 		{
 			// One of the pair on the ground and pressed onto it, the other a little off: ground that falls across its path
 			// one way before the edge and the other way past it, which a pair on one arm cannot follow. It bears on the one.
-			float Lower = 0.0f;
-			TouchGap(S, T.LevelZ, &Lower);
-			if (S != ESupport::Drive && Lower - StandsAboveCm[static_cast<int32>(S)] <= Config.TouchToleranceCm && Gap <= RammpGen1CurbOneWheelCm)
+			if (S != ESupport::Drive && bOneStands && Gap <= RammpGen1CurbOneWheelCm)
 			{
 				PhaseLog.Add(FString::Printf(TEXT("        the %s are down on one, the other %.1f cm off the ground"), Name, Gap));
 				T.bActive = false;
@@ -3334,7 +3339,7 @@ bool URammsRammpGen1CurbController::FrontArmWaits() const
 {
 	const FBlendTouch& T = BlendTouch[static_cast<int32>(ESupport::Front)];
 	// (With its drive wheels come to where they wait for these to be down, it rolls no further.)
-	if (bClimb || !IsCrossing() || !T.bActive || T.bPreload || LeadingAlong(ESupport::Drive) > -RammpGen1CurbDriveDownStopCm - 2.0f)
+	if (!bBlended || bClimb || !IsCrossing() || !T.bActive || T.bPreload || LeadingAlong(ESupport::Drive) > -RammpGen1CurbDriveDownStopCm - 2.0f)
 	{
 		return false;
 	}
@@ -3413,7 +3418,8 @@ bool URammsRammpGen1CurbController::StepTouchdown(float Dt)
 		return false;
 	}
 	float	   G = 0.0f;
-	const bool bStands = FeelForGround(TouchSupport, TouchLevelZ, TouchLowestGapCm, TouchHeightAtLowestCm, G);
+	bool	   bOne = false;
+	const bool bStands = FeelForGround(TouchSupport, TouchLevelZ, TouchLowestGapCm, TouchHeightAtLowestCm, G, bOne);
 	if (TouchStage == 0)
 	{
 		if (G <= Config.TouchToleranceCm)
@@ -3677,12 +3683,17 @@ float URammsRammpGen1CurbController::TouchGap(ESupport S, float LevelZ, float* O
 	return Highest;
 }
 
-bool URammsRammpGen1CurbController::FeelForGround(ESupport S, float LevelZ, float& LowestGapCm, float& HeightAtLowestCm, float& OutGapCm, bool bEnded)
+bool URammsRammpGen1CurbController::FeelForGround(ESupport S, float LevelZ, float& LowestGapCm, float& HeightAtLowestCm, float& OutGapCm, bool& bOutOneStands, bool bEnded)
 {
-	float& Above = StandsAboveCm[static_cast<int32>(S)];
-	float  Lower = 0.0f;
-	OutGapCm = TouchGap(S, LevelZ, &Lower) - Above;
-	if (Above > 0.0f || Lower <= 0.1f || !RammsRammpGen1Curb::StandsOnHigherGround(Lower, HeightNow(S), LowestGapCm, HeightAtLowestCm, bEnded ? 0.2f : RammsRammpGen1Curb::StandsAfterCm))
+	float&		Above = StandsAboveCm[static_cast<int32>(S)];
+	float		Lower = 0.0f;
+	const float Higher = TouchGap(S, LevelZ, &Lower);
+	const bool	bGoneOn = RammsRammpGen1Curb::StandsOnHigherGround(Lower, HeightNow(S), LowestGapCm, HeightAtLowestCm, bEnded ? 0.2f : RammsRammpGen1Curb::StandsAfterCm);
+	Above = FMath::Min(Above, FMath::Max(0.0f, Lower)); // (lower than where it stood, it did not stand there)
+	OutGapCm = Higher - Above;
+	bOutOneStands = bGoneOn;
+	bool bLoaded = true;
+	if (Above > 0.0f || Lower <= 0.1f || !bGoneOn || (S == ESupport::Drive && ReadDriveWheelLoads(bLoaded) && !bLoaded))
 	{
 		return false;
 	}

@@ -643,8 +643,9 @@ private:
 	/** The higher wheel's bottom above the ground under its hub; OutLower, the lower wheel's. */
 	float TouchGap(ESupport S, float LevelZ, float* OutLower = nullptr) const;
 	/** A touchdown's look: the higher wheel's gap, StandsAboveCm read off the lower one as it comes to stand (true: that
-	 *  has just been, by the lift having gone on; once its move has ended, less far on will do). */
-	bool							   FeelForGround(ESupport S, float LevelZ, float& LowestGapCm, float& HeightAtLowestCm, float& OutGapCm, bool bEnded = false);
+	 *  has just been, by the lift having gone on; once its move has ended, less far on will do).
+	 *  bOutOneStands: the lower one does, by the same. */
+	bool							   FeelForGround(ESupport S, float LevelZ, float& LowestGapCm, float& HeightAtLowestCm, float& OutGapCm, bool& bOutOneStands, bool bEnded = false);
 	float							   HeightNow(ESupport S) const;			// its table height at the joint's angle
 	float							   PitchRad() const;					// positive nose up
 	float							   ComAheadOfAxleCm() const;

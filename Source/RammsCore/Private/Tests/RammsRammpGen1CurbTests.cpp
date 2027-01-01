@@ -73,6 +73,16 @@ bool FRammsRammpGen1CurbHeightTest::RunTest(const FString& Parameters)
 	TestNearlyEqual(TEXT("a quarter up the band"), H, 11.0f, 1e-3f);
 	TestTrue(TEXT("a step down is the same band"), RammsRammpGen1Curb::CrossingHeight(Both, -12.0f, 3.0f, 5.0f, 2.0f, H, Why));
 	TestNearlyEqual(TEXT("down"), H, 11.0f, 1e-3f);
+	// Over ground that falls away past the edge, with the frame 3 cm nearer it half way: 12 to clear it, and half the 3
+	// again while the reach allows, 0.3 cm short of its end going up and 1.5 going down.
+	TestTrue(TEXT("over a crest"), RammsRammpGen1Curb::CrossingHeight(Both, 12.0f, 3.0f, 5.0f, 2.0f, H, Why, 3.0f));
+	TestNearlyEqual(TEXT("high enough for it, going up"), H, 13.5f, 1e-3f);
+	TestTrue(TEXT("down over a crest"), RammsRammpGen1Curb::CrossingHeight(Both, -12.0f, 3.0f, 5.0f, 2.0f, H, Why, 3.0f));
+	TestNearlyEqual(TEXT("no nearer the end of its reach, going down"), H, 12.5f, 1e-3f);
+	TestTrue(TEXT("a slight one is within the band"), RammsRammpGen1Curb::CrossingHeight(Both, 12.0f, 3.0f, 5.0f, 2.0f, H, Why, 0.5f));
+	TestNearlyEqual(TEXT("as without it"), H, 11.0f, 1e-3f);
+	TestFalse(TEXT("one too much for its reach"), RammsRammpGen1Curb::CrossingHeight(Both, 12.0f, 3.0f, 5.0f, 2.0f, H, Why, 5.5f));
+	TestTrue(TEXT("and says so"), Why.Contains(TEXT("falls away")));
 	// 17 cm: Short's lift needs 15, the reach stops at 14.
 	TestFalse(TEXT("17 cm does not"), RammsRammpGen1Curb::CrossingHeight(Both, 17.0f, 3.0f, 5.0f, 2.0f, H, Why));
 	TestTrue(TEXT("and says why"), Why.Contains(TEXT("no crossing height")));
