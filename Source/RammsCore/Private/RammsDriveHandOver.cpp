@@ -952,6 +952,24 @@ namespace RammsDrive
 		return Least;
 	}
 
+	FVector FForwardHold::Step(const FVector& Asked, double ForwardCmS, double Now)
+	{
+		bHolding = Requests.Get(Now) < 1.0;
+		if (!bHolding)
+		{
+			bStood = false;
+			return Asked;
+		}
+		bStood = bStood || !(ForwardCmS > ForwardHoldRestCmS);
+		return bStood ? FVector(FMath::Min(Asked.X, 0.0), Asked.Y, Asked.Z) : FVector::ZeroVector;
+	}
+
+	void FForwardHold::Reset()
+	{
+		Requests.Reset();
+		bHolding = bStood = false;
+	}
+
 	FRammsDriveMotion ScaledMotion(const FRammsDriveMotion& Motion, double Scale)
 	{
 		if (!(Scale < 1.0))

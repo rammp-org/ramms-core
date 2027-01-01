@@ -4,6 +4,7 @@
 #include "Curb/RammsCurbAssist.h"
 #include "Misc/AutomationTest.h"
 #include "RammsCurbNegotiationTypes.h"
+#include "RammsDriveMode.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -172,6 +173,172 @@ bool FRammsCurbAssistRoomTest::RunTest(const FString& Parameters)
 			C <= Lagged + 1e-3f && T2 >= 3.0 - 0.01 && T2 <= 3.5);
 	}
 	TestEqual(TEXT("arrival: too fast to get there no sooner even braked at once"), rammp::curb::arrival_speed(30.0f, 150.0f, 2.0f, 0.25f, 212.0f), 0.0f, 1e-6f);
+	return true;
+}
+
+namespace
+{
+	/** A drive mode that does as it is asked, a tick later: its speed follows the stick at once, and held back or slowed, as said. */
+	struct FAssistTestDrive : public IRammsDriveMode
+	{
+		bool  bCan = true;
+		float Top = 100.0f;
+		float Stick = 0.0f;
+		float Scale = 1.0f;
+		float HeldFor = 0.0f;
+		float Speed = 0.0f;
+		float X = 0.0f;
+
+		virtual FName GetDriveModeId() const override { return FName(TEXT("made_up")); }
+		virtual FText GetDriveModeDisplayName() const override { return FText::GetEmpty(); }
+		virtual bool  IsDriveModeActive() const override { return true; }
+		virtual void  SetDriveModeActive(bool) override {}
+		virtual bool  HoldBackForward(FName, float HoldSeconds) override
+		{
+			HeldFor = bCan ? HoldSeconds : 0.0f;
+			return bCan;
+		}
+		virtual void  SetDriveSpeedScale(FName, float Scale01, float) override { Scale = Scale01; }
+		virtual float GetAskedSpeedCmS() const override { return FMath::Abs(Stick) * Top; }
+
+		void Go(float Dt)
+		{
+			const float To = HeldFor > 0.0f ? FMath::Min(0.0f, Stick * Top) : Stick * Top * Scale;
+			// (Stopped at 200 cm/s^2; off as it is asked.)
+			Speed = To < Speed ? FMath::Max(To, Speed - 200.0f * Dt) : To;
+			HeldFor -= Dt;
+			X += Speed * Dt;
+		}
+	};
+} // namespace
+
+// Catches: a robot not stopped short of a curb that is not crossed, or stopped further off than it needs, or for one it
+// can go over, or for a wall; a stop that lets go while the stick is held, or to a quick tap; a way on that is not slow,
+// or does not end; one that says nothing of why; a mode that cannot be held back said to be stopped; and anything asked of
+// the drive once nothing is the matter, with the switch off, or while the rider does not drive.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsCurbAssistStopTest, "Ramms.Curb.Assist.StopsShortOfWhatIsNotCrossed",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsCurbAssistStopTest::RunTest(const FString& Parameters)
+{
+	using namespace RammsCurb;
+	FRammsCurbAssist Assist;
+	Assist.bEnabled = true;
+	const FRammsCurbStick Stick;
+	const float			  Dt = 1.0f / 60.0f;
+	// A road with a step 300 cm ahead of the front wheels' centres (10 cm in radius), which the controller says it does not
+	// cross; the controller's part in it: look when asked to.
+	struct FRide
+	{
+		FAssistTestDrive Drive;
+		FAssistStop		 Stop;
+		float			 StepAt = 300.0f;
+		float			 Height = 25.0f;
+		EAssistFound	 Says = EAssistFound::Refused;
+		int32			 Looks = 0;
+		bool			 bWatchLooks = true;
+	};
+	const auto For = [&](FRide& R, float Seconds, float Forward) {
+		for (int32 i = FMath::RoundToInt(Seconds / Dt); i > 0; --i)
+		{
+			R.Drive.Stick = Forward;
+			FAssistStop::FTick T;
+			T.Dt = Dt;
+			T.Forward = Forward;
+			T.At = FVector2D(R.Drive.X, 0.0);
+			if (R.Stop.Step(Assist, Stick, T, &R.Drive) && !R.Stop.IsDrivingOn())
+			{
+				++R.Looks;
+				FAssistBrakes Brakes;
+				Brakes.DecelCmS2 = 200.0;
+				Brakes.LagSeconds = 2.0 * Dt;
+				const float RangeCm = R.Stop.BeginLook(Assist, Brakes);
+				R.Stop.Found(R.bWatchLooks ? R.Says : EAssistFound::NotAsked, TEXT("it is too high"), false, Assist, [&]() {
+					rammp::curb::StepInWay Step;
+					Step.ahead_cm = R.StepAt - R.Drive.X;
+					Step.height_cm = R.Height;
+					Step.found = Step.ahead_cm >= 0.0f && Step.ahead_cm <= RangeCm;
+					return Step;
+				});
+			}
+			R.Drive.Go(Dt);
+		}
+	};
+	{
+		FRide R;
+		For(R, 1.0f, 1.0f);
+		TestTrue(TEXT("a metre on: not yet"), !R.Stop.IsStopped() && R.Drive.HeldFor <= 0.0f && R.Stop.Words(Assist).IsEmpty());
+		For(R, 10.0f, 1.0f);
+		const float Short = R.StepAt - R.Drive.X - 10.0f;
+		TestTrue(FString::Printf(TEXT("stopped %.1f cm short of it (15 asked)"), Short), R.Stop.IsStopped() && R.Drive.Speed == 0.0f && Short >= 14.0f && Short <= 30.0f);
+		TestTrue(TEXT("...says why, and how to go on: ") + R.Stop.Words(Assist), R.Stop.Words(Assist).StartsWith(TEXT("Stopped: it is too high.")) && R.Stop.Words(Assist).Contains(TEXT("for 1 s")));
+		FString News;
+		TestTrue(TEXT("...and the log"), R.Stop.TakeNews(News) && News.Contains(TEXT("too high")));
+		TestFalse(TEXT("...once"), R.Stop.TakeNews(News));
+		const float At = R.Drive.X;
+		For(R, 0.3f, 0.0f);
+		For(R, 0.6f, 1.0f);
+		For(R, 0.3f, 0.0f);
+		TestTrue(TEXT("a tap: it stays"), R.Stop.IsStopped() && R.Drive.X == At);
+		For(R, 1.2f, 1.0f);
+		TestTrue(TEXT("held for a second: on, slowly"), R.Stop.IsDrivingOn() && R.Drive.X > At && R.Drive.Speed > 39.0f && R.Drive.Speed < 41.0f);
+		TestTrue(TEXT("...and says so: ") + R.Stop.Words(Assist), R.Stop.Words(Assist).Contains(TEXT("Driving on")));
+		For(R, 5.0f, 1.0f);
+		TestTrue(TEXT("most of two metres past it: still"), R.Stop.IsDrivingOn() && R.Drive.X > R.StepAt + 130.0f);
+		For(R, 3.0f, 1.0f);
+		TestTrue(TEXT("two metres past it is over: at the stick's speed again"), !R.Stop.IsDrivingOn() && R.Drive.Speed == 100.0f && R.Stop.Words(Assist).IsEmpty());
+	}
+	{
+		FRide R;
+		For(R, 10.0f, 1.0f);
+		const float At = R.Drive.X;
+		TestTrue(TEXT("curb.override: on"), R.Stop.IsStopped() && R.Stop.DriveOn());
+		TestFalse(TEXT("...not twice"), R.Stop.DriveOn());
+		Assist.OverrideSpeedCmS = 0.0f;
+		For(R, 0.2f, 1.0f);
+		TestTrue(TEXT("...as fast as asked, where that is set"), R.Drive.X > At && R.Drive.Speed == 100.0f);
+		Assist.OverrideSpeedCmS = FRammsCurbAssist().OverrideSpeedCmS;
+		TestFalse(TEXT("nothing stopped: nothing to drive on over"), FRide().Stop.DriveOn());
+	}
+	{
+		FRide R;
+		For(R, 10.0f, 1.0f);
+		For(R, 2.0f, -0.5f);
+		TestTrue(TEXT("backed off: let go"), !R.Stop.IsStopped() && R.Drive.HeldFor <= 0.0f && R.Drive.Scale == 1.0f);
+		const int32 Looks = R.Looks;
+		For(R, 2.0f, -0.5f);
+		TestEqual(TEXT("backing: no looks"), R.Looks, Looks);
+	}
+	{
+		// Creeping up to it, with the stick too little forward for the watch to look: stopped all the same.
+		FRide R;
+		R.bWatchLooks = false;
+		For(R, 30.0f, 0.2f);
+		TestTrue(TEXT("creeping: stopped, and why: ") + R.Stop.Words(Assist), R.Stop.IsStopped() && R.Drive.X < R.StepAt - 20.0f && R.Stop.Words(Assist).Contains(TEXT("further forward")));
+		// Pushed further, it is one that is crossed: let go.
+		R.bWatchLooks = true;
+		R.Says = EAssistFound::Clear;
+		For(R, 0.2f, 1.0f);
+		TestFalse(TEXT("one to cross after all: let go"), R.Stop.IsStopped());
+	}
+	{
+		FRide R;
+		R.Drive.bCan = false;
+		For(R, 10.0f, 1.0f);
+		TestTrue(TEXT("a mode that cannot be held back: not said to be stopped"), !R.Stop.IsStopped() && R.Stop.Words(Assist).IsEmpty() && R.Drive.X > R.StepAt);
+		FRide Off;
+		Assist.bStopAtRefused = false;
+		For(Off, 10.0f, 1.0f);
+		TestTrue(TEXT("switched off: driven on, unasked"), !Off.Stop.IsStopped() && Off.Looks == 0 && Off.Drive.X > Off.StepAt);
+		Assist.bStopAtRefused = true;
+		FRide Later;
+		For(Later, 10.0f, 1.0f);
+		Assist.bEnabled = false;
+		For(Later, 1.0f, 1.0f);
+		TestTrue(TEXT("curb assist switched off while it stands: let go"), !Later.Stop.IsStopped() && Later.Drive.Speed == 100.0f);
+		Assist.bEnabled = true;
+	}
+	const FRammsControlAxis Go = MakeOverrideControl(2);
+	TestTrue(TEXT("curb.override: a button"), Go.Id == FName("curb.override") && Go.Group == FName("Curb") && Go.Kind == ERammsControlKind::Action);
 	return true;
 }
 

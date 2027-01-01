@@ -1036,7 +1036,10 @@ bool fit_terrain_core(const TerrainFitInput &in, Tracer &trace, Terrain &out_ter
       }
     }
   }
-  if (stands_at < t.far_depth_cm) {
+  // (Where the depth is only measured, for one who knows a deeper view of it, past where the view on
+  // another lane ends too: it is what ends it.)
+  if (stands_at < t.far_depth_cm ||
+      (needed <= 0.0 && !t.far_depth_observed && stands_at < std::numeric_limits<double>::max())) {
     t.far_depth_cm = static_cast<float>(stands_at);
     t.far_depth_observed = true;
   }

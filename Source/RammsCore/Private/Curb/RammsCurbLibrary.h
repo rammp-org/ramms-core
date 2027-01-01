@@ -20,6 +20,7 @@ THIRD_PARTY_INCLUDES_START
 #include "rammp_curb/seat.hpp"
 #include "rammp_curb/speed_law.hpp"
 #include "rammp_curb/stick.hpp"
+#include "rammp_curb/stop_short.hpp"
 #include "rammp_curb/terrain_fit.hpp"
 #include "rammp_linkage/five_bar.hpp"
 #include "rammp_linkage/four_bar.hpp"

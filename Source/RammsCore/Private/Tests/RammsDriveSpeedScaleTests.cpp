@@ -300,6 +300,122 @@ bool FRammsDriveSpeedScaleControllers::RunTest(const FString& Parameters)
 	return true;
 }
 
+// Catches: a robot held back that is let go on forward before it stands, or is not let turn and back once it does; a
+// hold that stays when nobody asks for it any more; and the drive controllers holding back with nothing to show for it
+// (the wheels driven as before), losing what their operator asks meanwhile, or keeping a hold over a change of mode.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDriveHoldBackForward,
+	"Ramms.Drive.HoldBackForward",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsDriveHoldBackForward::RunTest(const FString& Parameters)
+{
+	using namespace RammsCommandOffsetTests;
+	const FName	  Who(TEXT("curb.assist"));
+	const FVector Ahead(1.0, 0.2, 0.3);
+	{
+		RammsDrive::FForwardHold Hold;
+		TestTrue(TEXT("nobody asks: as asked"), Hold.Step(Ahead, 80.0, 0.0) == Ahead && !Hold.IsHolding());
+		Hold.Set(Who, 0.25, 0.0);
+		TestTrue(TEXT("held at 80 cm/s: nothing, whatever is asked"), Hold.Step(Ahead, 80.0, 0.1) == FVector::ZeroVector && Hold.IsHolding());
+		Hold.Set(Who, 0.25, 0.2);
+		TestTrue(TEXT("still rolling: nothing"), Hold.Step(Ahead, 10.0, 0.2) == FVector::ZeroVector);
+		TestTrue(TEXT("at rest: all but forward"), Hold.Step(Ahead, 1.0, 0.3) == FVector(0.0, 0.2, 0.3));
+		TestTrue(TEXT("...and so from then on, a wheel's reading or not"), Hold.Step(Ahead, 6.0, 0.35) == FVector(0.0, 0.2, 0.3));
+		TestTrue(TEXT("...back as asked"), Hold.Step(FVector(-0.5, 0.2, 0.0), -20.0, 0.4) == FVector(-0.5, 0.2, 0.0));
+		TestTrue(TEXT("lapsed: as asked"), Hold.Step(Ahead, 0.0, 0.5) == Ahead && !Hold.IsHolding());
+		Hold.Set(Who, 0.25, 0.6);
+		TestTrue(TEXT("held again at speed: to rest first again"), Hold.Step(Ahead, 50.0, 0.6) == FVector::ZeroVector);
+		Hold.Set(Who, 0.0, 0.6);
+		TestTrue(TEXT("withdrawn: as asked"), Hold.Step(Ahead, 50.0, 0.6) == Ahead);
+	}
+	const float				Dt = 0.05f;
+	const TCHAR* const		Ids[4] = { TEXT("wheel_fl"), TEXT("wheel_fr"), TEXT("wheel_rl"), TEXT("wheel_rr") };
+	TArray<FRammsMotorSpec> Specs;
+	Specs.Add(MotorRow(TEXT("left_motor"), ERammsActuatorType::Torque));
+	Specs.Add(MotorRow(TEXT("right_motor"), ERammsActuatorType::Torque));
+	for (const TCHAR* Id : Ids)
+	{
+		Specs.Add(MotorRow(Id, ERammsActuatorType::Velocity));
+	}
+	FRig R(Specs);
+	if (!TestTrue(TEXT("a made-up base"), R.IsReady()))
+	{
+		return false;
+	}
+	{
+		URammsDifferentialDriveController* Drive = NewObject<URammsDifferentialDriveController>(R.Actor, TEXT("Differential"));
+		IRammsDriveMode*				   Mode = Drive;
+		Drive->ControlMode = EDriveControlMode::VelocityControl;
+		Drive->MaxVelocity = 60.0f;
+		Drive->WheelRadius = 10.0f;
+		Drive->TrackWidth = 50.0f;
+		Drive->MaxTurningSpeed = 40.0f;
+		Drive->bHoldWhenIdle = false;
+		FRig::BeginPlayOf(*Drive);
+		Mode->SetDriveModeActive(false);
+		TestFalse(TEXT("differential, not active: takes none"), Mode->HoldBackForward(Who, 0.5f));
+		Mode->SetDriveModeActive(true);
+		const auto Targets = [Drive, Dt](const FVector2D& Stick) {
+			Drive->SetExternalDriveInput(Stick);
+			Drive->TickComponent(Dt, LEVELTICK_All, nullptr);
+			return FVector2D(Drive->GetLeftWheelState().TargetAngularVelocity, Drive->GetRightWheelState().TargetAngularVelocity);
+		};
+		const FVector2D Stick(0.5, 1.0);
+		const FVector2D Full = Targets(Stick);
+		TestTrue(TEXT("differential: takes it"), Mode->HoldBackForward(Who, 0.5f));
+		const FVector2D Held = Targets(Stick); // (the made-up wheels stand still)
+		TestTrue(*FString::Printf(TEXT("differential, held: turned on the spot (%.3f and %.3f rad/s)"), Held.X, Held.Y), Held.X > 0.1 && FMath::IsNearlyEqual(Held.X, -Held.Y, 1.0e-4));
+		float Asked = 0.0f;
+		TestTrue(TEXT("differential, held: what is asked reads as it is"), static_cast<const IRammsControlContributor*>(Drive)->ReadControl(FName(TEXT("drive.forward")), Asked) && Asked == 1.0f);
+		TestEqual(TEXT("...and how fast that is"), Mode->GetAskedSpeedCmS() > 0.0f, true);
+		const FVector2D Back = Targets(FVector2D(0.0, -0.5));
+		TestTrue(TEXT("differential, held: backed as asked"), Back.X < -1.0 && Back.Y < -1.0);
+		Mode->SetDriveModeActive(false);
+		Mode->SetDriveModeActive(true);
+		const FVector2D Again = Targets(Stick);
+		TestTrue(TEXT("differential, active again: nothing held"), Again.X == Full.X && Again.Y == Full.Y);
+		Mode->SetDriveModeActive(false);
+	}
+	{
+		URammsHolonomicDriveController* Drive = NewObject<URammsHolonomicDriveController>(R.Actor, TEXT("Holonomic"));
+		IRammsDriveMode*				Mode = Drive;
+		const FVector2D					Places[4] = { { 30.0, -25.0 }, { 30.0, 25.0 }, { -30.0, -25.0 }, { -30.0, 25.0 } };
+		const float						Rolls[4] = { 45.0f, -45.0f, -45.0f, 45.0f };
+		for (int32 Index = 0; Index < 4; ++Index)
+		{
+			FRammsOmniWheelSpec& Omni = Drive->Drive.Wheels.AddDefaulted_GetRef();
+			Omni.MotorId = Ids[Index];
+			Omni.Position = Places[Index];
+			Omni.RollDirectionDeg = Rolls[Index];
+		}
+		Drive->bHoldWhenIdle = false;
+		FRig::BeginPlayOf(*Drive);
+		Mode->SetDriveModeActive(true);
+		const auto Rates = [&](const FVector& Command) {
+			Drive->SetDriveCommand(Command);
+			Drive->TickComponent(Dt, LEVELTICK_All, nullptr);
+			TArray<float> Out;
+			for (const TCHAR* Id : Ids)
+			{
+				float Rate = 0.0f;
+				R.Base->GetMotorVelocityCommand(Id, Rate);
+				Out.Add(Rate);
+			}
+			return Out;
+		};
+		const TArray<float> Aside = Rates(FVector(0.0, 0.5, 0.0));
+		Rates(FVector::ZeroVector);
+		TestTrue(TEXT("holonomic: takes it"), Mode->HoldBackForward(Who, 0.5f));
+		const TArray<float> Held = Rates(FVector(1.0, 0.5, 0.0));
+		for (int32 Index = 0; Index < 4; ++Index)
+		{
+			TestEqual(FString::Printf(TEXT("holonomic, held at rest: wheel %d as for going sideways alone"), Index), Held[Index], Aside[Index], 1.0e-4f);
+		}
+		Mode->SetDriveModeActive(false);
+	}
+	return true;
+}
+
 // Catches: a drive controller that reads its requests against anything but the simulation's clock (the game world's,
 // which stands still on this rig and runs ahead of a slow simulator: a request would never lapse, or lapse early; a
 // constant), one that holds a request for good while it drives, and one that keeps a request from before the

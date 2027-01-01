@@ -23,10 +23,13 @@ struct FRammsRammpGen1CurbTestAccess;
 namespace rammp::curb
 {
 	class StickGate;
+	struct StepInWay;
 } // namespace rammp::curb
 namespace RammsCurb
 {
+	class FAssistStop;
 	class FAssistWatch;
+	enum class EAssistFound : uint8;
 	struct FDebugPainter;
 } // namespace RammsCurb
 namespace RammsRammpGen1Curb
@@ -391,7 +394,8 @@ struct RAMMSCORE_API FRammsRammpGen1CurbStats
  * The rider's stick drives a crossing (Stick): it goes on only while drive.forward is held, pauses when it is let go,
  * and before any wheel has lifted for the curb, held back, cancels it. Curb assist (Assist, curb.assist) starts one when
  * the rider drives forward at a curb it can cross: within Config.MaxApproachDeg of square, the edge within
- * Assist.TriggerDistanceCm.
+ * Assist.TriggerDistanceCm. At one it does not cross it stops the robot (Assist.bStopAtRefused), until the rider drives
+ * on all the same (the stick let go and held forward, or curb.override).
  *
  * Controls: curb.negotiate (start, at a curb ahead within ScanAheadCm), curb.abort, curb.phase, curb.assist (Off/On;
  * a button on it flips it), curb.style (Stop and step / Rolling: the next crossing's), and while a crossing has the
@@ -605,6 +609,11 @@ private:
 	void  ResumeCrossing();
 	void  CancelByRider(const FString& Why);
 	void  StepAssist(float Dt);
+	/** The watch looks: a crossing of the curb ahead begun, if it is one to cross; why not, if it is not. */
+	RammsCurb::EAssistFound LookToCross(float TickSeconds, float StopReachCm, FString& Why);
+	/** The nearest step in the way of the wheels, within RangeCm of the front omni wheels' hubs (rammp::curb::step_in_way). */
+	rammp::curb::StepInWay StepInTheWay(float RangeCm) const;
+	void				   LogAssistStop();
 	float RiderForward() const; // the drive.forward the rider holds, as the drive mode that has the robot reads it
 	float ForwardSpeedCmS() const; // the drive wheels' speed along the heading (cm/s)
 	float StopDecelNow() const;	   // what the drive mode that has the robot would stop it at now (cm/s^2; 0: not known)
@@ -819,10 +828,10 @@ private:
 	FVector							   StickInput = FVector::ZeroVector; // drive.forward, .turn, .strafe while the curb mode has the robot
 	TPimplPtr<rammp::curb::StickGate>  StickGate;
 	TPimplPtr<RammsCurb::FAssistWatch> AssistWatch;
+	TPimplPtr<RammsCurb::FAssistStop>  AssistStop; // ...and its stop short of a curb that is not crossed (Assist.bStopAtRefused)
 	bool							   bStickPaused = false;
 	bool							   bLegsMoved = false;	   // the stick has let the crossing go on at least once
 	bool							   bCancelling = false;	   // the rider cancelled: the lifts going back, then the hand-back
-	bool							   bAssistStarted = false; // curb assist started this crossing
 	bool							   bFrontHubsHeld = false; // HoldWheels has the powered front omni wheels' hubs at rest
 	FString							   StickWhy, CancelWhy, CrossingStatus;
 	float							   SavedDriveCmS = 0.0f; // the drive a pause stopped, for the resume

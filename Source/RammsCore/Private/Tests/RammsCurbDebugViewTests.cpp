@@ -354,7 +354,7 @@ bool FRammsCurbDebugViewControls::RunTest(const FString& Parameters)
 	Hidden.GetAxesInGroup(FName(TEXT("Curb view")), HiddenView);
 	Hidden.GetAxesInGroup(FName(TEXT("Curb")), Own);
 	TestEqual(TEXT("not offered when asked not to"), HiddenView.Num(), 0);
-	TestEqual(TEXT("...the curb's own controls still are (negotiate, abort, status, phase, assist, the four preferences)"), Own.Num(), 9);
+	TestEqual(TEXT("...the curb's own controls still are (negotiate, abort, override, status, phase, assist, the four preferences)"), Own.Num(), 10);
 	// The rider's preferences: sliders, set and read back through the controller.
 	const FName				 Speed(TEXT("curb.pref.speed"));
 	const FRammsControlAxis* SpeedAxis = Own.FindByPredicate([&](const FRammsControlAxis& A) { return A.Id == Speed; });
@@ -381,6 +381,8 @@ bool FRammsCurbDebugViewControls::RunTest(const FString& Parameters)
 	TestTrue(TEXT("assist: on"), Curb->ApplyControl(Assist, 1.0f) && Curb->Assist.bEnabled);
 	TestTrue(TEXT("assist: the panel steps from it"), Curb->ReadTarget(Assist, Value) && Value == 1.0f);
 	TestTrue(TEXT("assist: a button flips it off"), Curb->TriggerControl(Assist) && !Curb->Assist.bEnabled);
+	TestTrue(TEXT("curb.override: offered"), Own.ContainsByPredicate([](const FRammsControlAxis& A) { return A.Id == FName(TEXT("curb.override")) && A.Kind == ERammsControlKind::Action; }));
+	TestFalse(TEXT("...with nothing stopped, nothing to do"), Curb->TriggerControl(FName(TEXT("curb.override"))));
 	return true;
 }
 

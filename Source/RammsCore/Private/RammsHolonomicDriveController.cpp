@@ -25,6 +25,7 @@ URammsHolonomicDriveController::URammsHolonomicDriveController()
 	LiftedStance.LinkageHeightCm = 13.0f;
 
 	SpeedRequests = MakePimpl<RammsDrive::FSpeedScaleRequests>();
+	ForwardHold = MakePimpl<RammsDrive::FForwardHold>();
 }
 
 void URammsHolonomicDriveController::BeginPlay()
@@ -103,6 +104,7 @@ void URammsHolonomicDriveController::SetDriveModeActive(bool bActive)
 	// Nobody's request to go slower outlives a change of mode: whoever asked
 	// was asking of the drive as it was.
 	SpeedRequests->Reset();
+	ForwardHold->Reset();
 	// Either way this mode starts and ends at rest -- unless the selector
 	// hands it the robot's motion (SeedMotion) right after taking over.
 	// Taking over matters as much as standing down: a SetDriveCommand that
@@ -242,9 +244,12 @@ void URammsHolonomicDriveController::TickComponent(float DeltaTime, ELevelTick T
 	// switch (from the motion the robot had, after one on the move), at once
 	// otherwise.
 	// (Asked to go slower, SetDriveSpeedScale: the operator's command at that
-	// share of its pace, every part alike, ahead of this mode's own bounds.)
+	// share of its pace, every part alike, ahead of this mode's own bounds.
+	// Held back from going forward, HoldBackForward: nothing until it stands,
+	// then the rest of it.)
+	const FVector			Driven = ForwardHold->Step(Command, Output.ForwardCmPerSecond, T);
 	const FRammsDriveMotion Commanded = RammsDrive::ScaledMotion(
-		RammsDrive::HolonomicMotion(Command, Resolved.MaxLinearSpeedCmPerSecond, Resolved.MaxYawRateDegPerSecond), SpeedRequests->Get(T));
+		RammsDrive::HolonomicMotion(Driven, Resolved.MaxLinearSpeedCmPerSecond, Resolved.MaxYawRateDegPerSecond), SpeedRequests->Get(T));
 	FRammsDriveMotion		Target = Commanded;
 	const IRammsDriveMode*	Bound = Cast<IRammsDriveMode>(HandOverTarget.Get());
 	if (bHeldForStance)
@@ -555,6 +560,15 @@ void URammsHolonomicDriveController::SetDriveSpeedScale(FName Requester, float S
 	}
 }
 
+bool URammsHolonomicDriveController::HoldBackForward(FName Requester, float HoldSeconds)
+{
+	if (bDriveModeActive)
+	{
+		ForwardHold->Set(Requester, HoldSeconds, Now());
+	}
+	return bDriveModeActive;
+}
+
 float URammsHolonomicDriveController::GetDriveSpeedScale() const
 {
 	return static_cast<float>(SpeedRequests->Get(Now()));
@@ -759,6 +773,7 @@ void URammsHolonomicDriveController::OnRobotStopped(ERammsStopCause /*Cause*/)
 	bDrivingMotors = false;
 	HoldAngles.Reset();
 	SpeedRequests->Reset();
+	ForwardHold->Reset();
 	if (URammsRobotBaseComponent* Base = EnsureBase())
 	{
 		// Its own requests on the wheels' brakes: the stop's hold them, and these open nothing.
@@ -774,6 +789,7 @@ void URammsHolonomicDriveController::OnRobotPowerRestored()
 	bDrivingMotors = false;
 	HoldAngles.Reset();
 	SpeedRequests->Reset();
+	ForwardHold->Reset();
 	if (URammsRobotBaseComponent* Base = EnsureBase())
 	{
 		RammsDrive::ReleaseBrakes(*Base, BrakedWheels);

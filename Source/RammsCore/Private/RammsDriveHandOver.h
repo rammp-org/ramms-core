@@ -295,6 +295,28 @@ namespace RammsDrive
 		TArray<FRequest, TInlineAllocator<2>> Requests;
 	};
 
+	/**
+	 * A drive mode kept from going forward (IRammsDriveMode::HoldBackForward),
+	 * on the mode's own clock. Once a tick, Step gives what it is to drive of
+	 * what its operator asks (X forward, the rest its other ways to go): all
+	 * of it while nobody holds it; held, nothing until the robot no longer
+	 * goes forward, and from then on anything but forward.
+	 */
+	struct FForwardHold
+	{
+		void	Set(FName Requester, double HoldSeconds, double Now) { Requests.Set(Requester, MinDriveSpeedScale, HoldSeconds, Now); }
+		FVector Step(const FVector& Asked, double ForwardCmS, double Now);
+		bool	IsHolding() const { return bHolding; }
+		void	Reset();
+
+	private:
+		FSpeedScaleRequests Requests;
+		bool				bHolding = false;
+		bool				bStood = false;
+	};
+	/** Held back, the robot no longer goes forward under this (cm/s). */
+	constexpr double ForwardHoldRestCmS = 3.0;
+
 	/** A motion at Scale of its pace: forward, sideways and turning alike, so
 	 *  the path is the same one. The motion itself at a Scale of 1 or more. */
 	FRammsDriveMotion ScaledMotion(const FRammsDriveMotion& Motion, double Scale);

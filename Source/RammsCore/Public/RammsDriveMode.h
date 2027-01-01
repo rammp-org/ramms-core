@@ -245,4 +245,21 @@ public:
 	 * default; a mode whose stick asks a torque, not a speed).
 	 */
 	virtual float GetAskedSpeedCmS() const { return -1.0f; }
+
+	// --- Being kept from going forward ---------------------------------------------
+
+	/**
+	 * A layer that is not driving keeps this mode from going forward for a
+	 * while: curb assist, short of a curb it does not cross. The robot is
+	 * braked to rest as where its operator lets go, whatever the operator
+	 * asks; once it stands, the operator's turning and going back are driven
+	 * again, and nothing forward. It stands for HoldSeconds of simulated time
+	 * and then lapses, so whoever holds the robot renews it every tick; a new
+	 * one from the same Requester replaces its last, and no HoldSeconds
+	 * withdraws it. A mode drops every one when it stands down or takes over,
+	 * and one that is not active takes none. What the operator asks reads as
+	 * it is given throughout. False when this mode cannot (the default):
+	 * nobody is held back.
+	 */
+	virtual bool HoldBackForward(FName Requester, float HoldSeconds) { return false; }
 };
