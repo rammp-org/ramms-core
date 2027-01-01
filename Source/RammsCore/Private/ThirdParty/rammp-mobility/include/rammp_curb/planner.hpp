@@ -1,8 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -11,8 +13,10 @@
 #include "rammp_curb/run_stats.hpp"
 #include "rammp_curb/schedule.hpp"
 #include "rammp_curb/terrain.hpp"
+#include "rammp_curb/terrain_fit.hpp"
 #include "rammp_curb/types.hpp"
 #include "rammp_math/math.hpp"
+#include "rammp_support/small_vector.hpp"
 
 /**
  * The per-wheel gait's planner, as plain C++ fed a robot model, a terrain and a start, so that it
@@ -368,11 +372,19 @@ struct PlannerInput {
   bool try_no_walk = true;
   bool try_knots = true;
   bool try_search = true;
+  /**
+   * Set, by whoever asked, once the plan is no longer wanted: what makes it then stops as soon as
+   * it looks, with a refusal nobody keeps (is_given_up). Null: it is wanted to the end.
+   */
+  std::shared_ptr<const std::atomic<bool>> given_up;
+  bool is_given_up() const { return given_up && given_up->load(std::memory_order_acquire); }
 };
 
 /** The furthest (cm) from its chassis a robot's wheel is taken to be, and the longest crossing that
  *  is planned: more is a number that is wrong. */
 constexpr double kMostRobotCm = 1000.0;
+/** ...and no seat travels further than this (cm): every half centimetre of it is looked at. */
+constexpr double kMostSeatCm = 200.0;
 constexpr double kMostTravelCm = 5000.0;
 
 /**
@@ -785,12 +797,103 @@ public:
    * that leg's part in it -- what the rest of the robot leaves it.
    */
   InstantResult evaluate(const InstantQuery &q, double b_guess, bool at_guess = false,
-                         int skip_leg = kNone) const;
+                         int skip_leg = kNone) const {
+    return evaluate(instant_of(q), b_guess, at_guess, skip_leg);
+  }
   /**
    * The pose at chassis height b: every leg's height and fore/aft,
    * whether all reach, the margins.
    */
-  void pose_at(const InstantQuery &q, double b, InstantResult &in_out) const;
+  void pose_at(const InstantQuery &q, double b, InstantResult &in_out) const {
+    pose_at(instant_of(q), b, in_out);
+  }
+
+  /** The chassis' axes, and a support wheel's contact against its centre. */
+  struct Axes {
+    Vec3d x = Vec3d(1.0, 0.0, 0.0);
+    Vec3d y = Vec3d(0.0, 1.0, 0.0);
+    Vec3d z = Vec3d(0.0, 0.0, 1.0);
+  };
+  /** The chassis at an attitude, and what goes with it wherever it is. */
+  struct Attitude {
+    double pitch_deg = 0.0;
+    double roll_deg = 0.0;
+    Axes a;
+    /** Where each leg's wheel touches the near plane, and the far, against its centre. */
+    Vec3d off[kMaxPlanLegs][2];
+    /** What of a chassis height a support leg's height takes up on either plane; and whether how
+     *  high it stands turns on its fore/aft not at all. */
+    double dd[2] = {1.0, 1.0};
+    bool flat[2] = {false, false};
+    /** The platform's pitch against the chassis (rad), and where that puts its rider. */
+    double seat_pitch_rad = 0.0;
+    Vec2d swing = Vec2d{};
+  };
+  Attitude attitude_at(double pitch_deg, double roll_deg) const;
+
+  /**
+   * An instant, and what of it is the same at every chassis height, worked out once: for one who
+   * asks about the instant at more than one. It is of this model as it faces now.
+   */
+  struct Instant {
+    InstantQuery q;
+    /** Its poses are to say their InstantResult::seat_band. */
+    bool band = true;
+    Axes a;
+    /** The chassis origin (world xy). */
+    Vec2d o = Vec2d{};
+    /** The platform's pitch against the chassis (rad), and where that puts its rider. */
+    double seat_pitch_rad = 0.0;
+    Vec2d swing = Vec2d{};
+    struct Leg {
+      bool touch = false;
+      bool up = false;
+      bool far_side = false;
+      /** Where a support wheel touches against its centre. */
+      Vec3d off = Vec3d{};
+      /** What of a chassis height a support leg's height takes up. */
+      double dd = 1.0;
+      /** The ground's height turns on a support wheel's fore/aft not at all. */
+      bool flat = false;
+      /** A 5-bar's fore/aft is given: its reach there, the middle of that, and what the ground asks
+       *  of it with its wheel there (support_need, or clearance_z). */
+      Vec2d reach = Vec2d{};
+      double z = 0.0;
+      double need = 0.0;
+    };
+    Leg legs[kMaxPlanLegs];
+  };
+  Instant instant_of(const InstantQuery &q, bool band = true) const {
+    return q.pitch_deg == 0.0 && q.roll_deg == 0.0
+               ? instant_of(q, band, level_attitude_)
+               : instant_of(q, band, attitude_at(q.pitch_deg, q.roll_deg));
+  }
+  /** The same with q's own attitude already worked out. */
+  Instant instant_of(const InstantQuery &q, bool band, const Attitude &attitude) const;
+  /**
+   * What an instant's corridor and pose found of its corners: for the next with the same corners
+   * (its travel, its attitude, the sets they are in), whose centre wheels alone are elsewhere.
+   */
+  struct Corners {
+    /** The chassis height they were looked at from, and what each leaves the corridor. */
+    bool looked = false;
+    double b_guess = 0.0;
+    Vec2d bounds[kMaxPlanLegs];
+    /** The chassis height of the pose, where each has its wheel there and whether it reaches. */
+    bool posed = false;
+    double b = 0.0;
+    Vec2d xz[kMaxPlanLegs];
+    bool ok[kMaxPlanLegs] = {};
+  };
+  InstantResult evaluate(const Instant &at, double b_guess, bool at_guess = false,
+                         int skip_leg = kNone, Corners *corners = nullptr) const;
+  /** evaluate's corridor alone (lo, hi and the legs that bound it): no pose is looked at. */
+  InstantResult corridor(const Instant &at, double b_guess, int skip_leg = kNone,
+                         Corners *corners = nullptr) const;
+  void pose_at(const Instant &at, double b, InstantResult &in_out,
+               Corners *corners = nullptr) const;
+  /** Whether the pose at chassis height b has every leg reaching and least_margin (cm). */
+  bool holds(const Instant &at, double b, double least_margin) const;
 
   const RobotModel &get_model() const { return model_; }
   const Tuning &get_tuning() const { return tuning_; }
@@ -805,38 +908,70 @@ public:
   Axle axle(int leg) const { return legs_[leg].axle; }
 
 private:
-  struct Axes {
-    Vec3d x = Vec3d(1.0, 0.0, 0.0);
-    Vec3d y = Vec3d(0.0, 1.0, 0.0);
-    Vec3d z = Vec3d(0.0, 0.0, 1.0);
+  /** A pose's legs: where each has its wheel, and what those on the ground stand on. */
+  struct Stand {
+    SmallVector<Vec2d, kMaxPlanLegs> xz;
+    SmallVector<Vec2d, kMaxPlanLegs> contacts;
+    double ground = 0.0;
+    bool reach = true;
   };
+  /** The legs at chassis height b; unless all are asked for, no more of them once one does not
+   *  reach. */
+  void stand_at(const Instant &at, double b, bool all, Stand &out,
+                Corners *corners = nullptr) const;
+  /** The chassis height at which support leg i, at fore/aft x, would stand with its wheel at the
+   *  chassis origin's height: its wheel is dd times as far under that as the chassis is under it. */
+  double support_need(const Instant &at, int i, double x) const;
+  /**
+   * The corners on the ground (their legs in out_on: how many), each with its fore/aft in the
+   * middle of its table. A corner's fore/aft is that of its height, and its height that of the
+   * ground there: found from one another three times over (step_corners), all the corners a time,
+   * so that the processor works on them side by side rather than on one's long chain of sums after
+   * the other's.
+   */
+  int planted_corners(const Instant &at, int (&out_on)[kMaxPlanLegs],
+                      double (&out_x)[kMaxPlanLegs]) const;
+  /** Those num legs' fore/aft for what they need of the chassis at b, once: how many of them (the
+   *  first of on) may still move. */
+  int step_corners(const Instant &at, double b, const double (&needs)[kMaxPlanLegs],
+                   int (&on)[kMaxPlanLegs], int num, double (&x)[kMaxPlanLegs]) const;
+  /** The centre of mass of a pose (world), its seat where seat_at has it. */
+  Vec3d mass_at(const Instant &at, const Vec3d &o3, const Stand &stand, const SupportHull &hull,
+                Vec2d &out_pivot, Vec2d *out_band) const;
+  /**
+   * RobotModel::center_of_mass_at, to the last bit, what does not change from pose to pose worked
+   * out once: with the legs so, the seat at its zero pose; and that with the seat's pivot elsewhere
+   * and its rider swung with the platform (swing_at).
+   */
+  Vec3d mass_with(std::span<const Vec2d> leg_xz) const;
+  Vec3d mass_with(Vec3d legs, const Vec2d &seat_pivot, const Vec2d &swing) const;
+  /** The platform's pitch (rad) on a base pitched pitch_deg, and how far its rider moves by it. */
+  double seat_pitch_at(double pitch_deg) const;
+  Vec2d swing_at(double seat_pitch_rad) const;
   Axes axes(double pitch_deg, double roll_deg) const;
   Vec3d contact_offset(int leg, const Axes &a, bool far_side) const;
   double belly(const Axes &a, const Vec2d &o) const;
   /**
-   * The margin of a centre of mass (chassis frame) against contacts (world xy, ground their
-   * heights' sum): the dynamic margin, or with fewer than three the hull's.
+   * The margin of a centre of mass (chassis frame) against the hull of num_contacts contacts (world
+   * xy, ground their heights' sum): the dynamic margin, or with fewer than three the hull's.
    */
-  double margin_for(const Vec3d &com, std::span<const Vec2d> contacts, double ground, const Axes &a,
-                    const Vec3d &o3) const;
   double margin_for(const Vec3d &com, const SupportHull &hull, int num_contacts, double ground,
                     const Axes &a, const Vec3d &o3) const;
   /**
    * Where the seat is for an instant: its pivot at seat_x (or, free, where the pose keeps its
-   * margin best, nearest the zero pose among equals) at the seat's crossing height, and the
-   * platform pitched against the base's pitch_deg to keep the rider level, within its limit. The
-   * zero pose, level, on a robot without a seat.
+   * margin best, nearest the zero pose among equals) at the seat's crossing height. The zero pose on
+   * a robot without a seat.
+   * @param legs mass_with the legs as they are; swing: swing_at the platform's pitch.
    * @param touching Of support, the legs landing that carry nothing yet (they are not across for
    *        the seat's home).
    * @param out_band With the seat free, InstantResult::seat_band.
    * @param counts_down Of touching, the legs counted as down for the margin it asks (the carried
    *        centre wheels, Curb.CarriedCentreCountsDown).
    */
-  void seat_at(double pitch_deg, double seat_x, std::uint32_t support, std::uint32_t on_far,
-               std::uint32_t touching, std::span<const Vec2d> leg_xz,
-               std::span<const Vec2d> contacts, double ground, const Axes &a, const Vec3d &o3,
-               Vec2d &out_pivot, double &out_pitch_rad, Vec2d *out_band = nullptr,
-               std::uint32_t counts_down = 0u) const;
+  void seat_at(double seat_x, std::uint32_t support, std::uint32_t on_far, std::uint32_t touching,
+               const Vec3d &legs, const Vec2d &swing, const SupportHull &hull, int num_contacts,
+               double ground, const Axes &a, const Vec3d &o3, Vec2d &out_pivot,
+               Vec2d *out_band = nullptr, std::uint32_t counts_down = 0u) const;
 
   struct Leg {
     bool five_bar = false;
@@ -853,12 +988,22 @@ private:
      * column, from grid_x0 every grid_dx.
      */
     const FourBarTable *table = nullptr;
+    FourBarLookup x_of;
+    FourBarLookup crank_of;
     Vec2d table_range = Vec2d(1.0, 0.0);
+    /** Its middle, and a 4-bar's fore/aft there. */
+    double table_mid = 0.5;
+    double x_mid = 0.0;
     std::vector<Vec2d> columns;
     double grid_x0 = 0.0;
     double grid_dx = 1.0;
     /** The level chassis' contact offsets on the near and far planes. */
     Vec3d level_offset[2];
+    /** What its rim asks to clear the terrain, dilated as the tuning has it. */
+    WheelClearance clearance;
+    /** Its share of the robot's mass (moving_mass_kg / mass_kg), and its wheel's zero pose. */
+    double mass_share = 0.0;
+    Vec2d zero_pose = Vec2d{};
   };
   const RobotModel &model_;
   Terrain terrain_;
@@ -872,11 +1017,14 @@ private:
   std::vector<Leg> legs_;
   Vec2d origin_ = Vec2d{};
   Vec2d heading_ = Vec2d(1.0, 0.0);
+  /** unit(heading_), as the margins along it take it. */
+  Vec2d margin_heading_ = Vec2d(1.0, 0.0);
   Vec2d right_ = Vec2d(0.0, 1.0);
   double cos_approach_ = 1.0;
   bool climb_ = true;
   double dilation_ = 3.0;
   Axes level_;
+  Attitude level_attitude_;
   /**
    * The settings (rammp::Setting) the free seat reads, taken once as the model is made (a plan does
    * not change them half way, and the seat's sweep, hundreds of thousands of times a plan, does not
@@ -887,6 +1035,9 @@ private:
   bool seat_least_travel_ = false;
   double seat_enough_over_cm_ = 3.0;
   double hand_off_seat_reserve_cm_ = 0.0;
+  /** The shares of the robot's mass that go with the seat: its mechanism's, its rider's. */
+  double mechanism_share_ = 0.0;
+  double payload_share_ = 0.0;
 };
 
 /**

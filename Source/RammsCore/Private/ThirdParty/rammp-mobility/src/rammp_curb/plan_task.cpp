@@ -21,8 +21,8 @@ rammp::Setting<int> setting_plan_in_step(
 
 PlanTask::~PlanTask() {
   // The task owns its input; nothing here outlives it, but a plan under way at shutdown is waited
-  // for rather than left running against a module that is going away. One that nobody has begun
-  // never is.
+  // for -- until it sees that it is given up -- rather than left running against a module that is
+  // going away. One that nobody has begun never is.
   leave_task();
   wait();
 }
@@ -31,6 +31,10 @@ void PlanTask::leave_task() {
   // (Made, and its thread through with it.)
   std::erase_if(
       left_, [](const Making &m) { return m.state->load() == Making::MADE && m.task.is_done(); });
+  if (given_up_) {
+    given_up_->store(true, std::memory_order_release);
+  }
+  given_up_ = {};
   Making::State was = Making::ASKED;
   if (state_ && !state_->compare_exchange_strong(was, Making::DROPPED) && was == Making::BEGUN) {
     left_.push_back({std::move(task_), std::move(state_)});
@@ -45,8 +49,10 @@ void PlanTask::launch(const PlannerInput &in, const CurbPlanner &planner) {
   const double started = clock_seconds();
   // The planner keeps references into its input (the robot model's tables):
   // the task owns the copy for as long as it runs.
-  const auto copy = std::make_shared<const PlannerInput>(in);
+  const auto copy = std::make_shared<PlannerInput>(in);
   leave_task();
+  given_up_ = std::make_shared<std::atomic<bool>>(false);
+  copy->given_up = given_up_;
   state_ = std::make_shared<std::atomic<Making::State>>(Making::ASKED);
   task_ = rammp::Task<CurbSchedule>::start([copy, &planner, state = state_]() {
     // (Not begun before the next was asked for, or before the end: planner may be gone.)

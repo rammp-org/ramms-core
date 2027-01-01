@@ -155,6 +155,7 @@ namespace RammsLevel
 			virtual bool   UnfoldSeatTrim() override { return false; }
 			virtual bool   MeasureLegs(FPlantLegs& OutLegs) override;
 			virtual void   RestLegsAt(TConstArrayView<double> Z, TArrayView<FLegReach> InOutLegs) const override;
+			virtual void   PairHalfTracks(FLegValues& OutCm) const override;
 			virtual void   ClearancePoints(const FTuning& Tuning, FPlantPoints& OutPoints) const override;
 			virtual void   ApplyOffsets(TConstArrayView<double> Dz) override;
 			virtual bool   OffsetsLost() override;
@@ -343,7 +344,13 @@ namespace RammsLevel
 					return false;
 				}
 
-				const float Joint = Leg.ClampAngle(BasePtr->GetMotorValue(Leg.Motor));
+				const float Read = BasePtr->GetMotorValue(Leg.Motor);
+				if (!FMath::IsFinite(Read))
+				{
+					OutLegs.Reset(); // (clamped, no number is the end of the travel)
+					return false;
+				}
+				const float Joint = Leg.ClampAngle(Read);
 				Leg.bHasBaseline = Leg.bNow;
 				// A lift nothing has commanded stands where its joint is.
 				const float BaseAngle = Leg.bNow ? Leg.ClampAngle(Leg.NowBaseline) : Joint;
@@ -437,6 +444,15 @@ namespace RammsLevel
 			for (int32 Index = 0; Index < Legs.Num(); ++Index)
 			{
 				InOutLegs[Index].stance_ground_z = At[Index].stance_ground_z;
+			}
+		}
+
+		void FGen1Plant::PairHalfTracks(FLegValues& OutCm) const
+		{
+			OutCm.clear();
+			for (const FLiftLeg& Leg : Legs)
+			{
+				OutCm.push_back(Leg.HalfTrackCm);
 			}
 		}
 

@@ -18,6 +18,7 @@
 #include "RammsRobotBaseComponent.h"
 #include "RammsRobotControlSurfaceComponent.h"
 #include "RammsSeatMechanismController.h"
+#include <limits>
 
 DEFINE_LOG_CATEGORY_STATIC(LogRammsLevel, Log, All);
 
@@ -46,10 +47,15 @@ namespace
 
 namespace RammsLevel
 {
-	/** The robot moved further than this (cm) between two ticks: it was put
-	 *  somewhere else by hand (a reset, a teleport), and what was being
-	 *  corrected is gone. */
+	/** The robot moved further than this (cm) between two ticks, over twice as
+	 *  far as it would have gone at its speed (a frame that hangs is not a
+	 *  jump): it was put somewhere else by hand (a reset, a teleport), and what
+	 *  was being corrected is gone. */
 	constexpr double PoseJumpCm = 50.0;
+	/** Switched off, and with nothing of its own on the robot, it reads the
+	 *  base this often (s): for what its readout says, and what it goes on
+	 *  from when it is switched on. */
+	constexpr double IdleStepSeconds = 0.1;
 	/** The rider's stick counts as off centre past this share of its travel. */
 	constexpr float StickMovedFraction = 0.05f;
 	/** A hand-back's plane is taken out of the legs' commands in this many
@@ -89,6 +95,10 @@ namespace RammsLevel
 
 		/** level.assist, and the rider's preferred tilt (deg). */
 		bool	  bSwitch = false;
+		/** The time since the last step it was not worth taking (switched off; s). */
+		double IdleSeconds = 0.0;
+		/** How far it can have gone since the last reading of the chassis, by what its drive was asked for (cm). */
+		double	  UnreadCm = 0.0;
 		FVector2D PreferenceDeg = FVector2D::ZeroVector;
 		/** This component holds the base's command offset layer. */
 		bool bClaimed = false;
@@ -443,6 +453,15 @@ void URammsLevelAssistComponent::TickComponent(float DeltaTime, ELevelTick TickT
 	{
 		R.LastSimTime = -1.0;
 	}
+	Dt += R.IdleSeconds;
+	R.IdleSeconds = 0.0;
+	if (R.TickSeconds > 0.0 && !R.bSwitch && !R.bClaimed && !R.bColdReset && !R.Taker.IsValid() && R.Last.speed_scale >= 1.0 && Dt < RammsLevel::IdleStepSeconds)
+	{
+		// Off: most of what a step costs is measuring legs it does nothing with. (Not while it still has a hand on the
+		// drive: that is let go of a little every tick.)
+		R.IdleSeconds = Dt;
+		return;
+	}
 	StepLaw(FMath::Clamp(Dt, 0.0, rammp::level::kMaxStepSeconds), false, false);
 	// A taker that was yielded to has had this tick to become the active mode.
 	if (R.Taker.IsValid())
@@ -489,10 +508,13 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 				R.bMotionStamped = bStamped;
 			}
 			const bool	 bHadReading = R.Motion.has_reading();
+			const double SpeedBefore = R.Motion.get_speed_cm_s();
 			const double Since = R.Motion.tick(ToLaw(Attitude.Position), ToLaw(Attitude.Heading), bStamped ? Attitude.TimeSeconds : R.TickSeconds);
 			// Readings whose time ran backwards are of a simulation that was
 			// reset; a robot far from where it was, of one put elsewhere.
-			R.bColdReset |= R.Motion.ran_backwards() || R.Motion.moved_cm() > PoseJumpCm;
+			// (By the speed it last had, or, that not read meanwhile, by what its drive was asked for: UnreadCm.)
+			R.bColdReset |= R.Motion.ran_backwards() || R.Motion.moved_cm() > PoseJumpCm + 2.0 * FMath::Max(SpeedBefore * FMath::Max(0.0, Since), R.UnreadCm);
+			R.UnreadCm = 0.0;
 			// (After a step that had no reading the law has already been
 			// stepped through the clock's time meanwhile: this one is too.)
 			if (bStamped && bHadReading && R.bReadLastStep && ClockDt > 0.0)
@@ -521,10 +543,15 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 	}
 	else
 	{
-		// A leg whose joints do not make a height: the law holds what it has,
-		// on the legs as they last read.
+		// A leg whose joints do not make a height: the law is told so (a leg
+		// that is no number) and holds what it has. Not as if it were the
+		// attitude that is gone: that has it walk the correction out, on legs
+		// that nobody knows where they are.
 		R.Legs = R.LastLegs;
-		In.attitude_valid = false;
+		if (R.Legs.Num() > 0)
+		{
+			R.Legs[0].base_z = std::numeric_limits<double>::quiet_NaN();
+		}
 	}
 	// --- a taker that was yielded to ---
 	// It holds the legs from its YieldTo until it hands back, or until its
@@ -584,6 +611,12 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 	FVector2D CentreXY = FVector2D::ZeroVector;
 	In.stance_centre = bLegs && R.Plant->StanceCentre(CentreXY);
 	In.stance_centre_xy = ToLaw(CentreXY);
+	FLegValues PairHalfTracks;
+	if (bLegs)
+	{
+		R.Plant->PairHalfTracks(PairHalfTracks);
+	}
+	In.stance_pair_half_track_cm = PairHalfTracks;
 
 	// --- the rider's stick: off centre wakes a robot at rest ---
 	if (const URammsRobotControlSurfaceComponent* Surface = URammsRobotControlSurfaceComponent::FindGoverningSurface(this))
@@ -679,6 +712,17 @@ void URammsLevelAssistComponent::StepLaw(double ClockDt, bool bYield, bool bResu
 		{
 			In.asked_speed_cm_s = FMath::Max(In.asked_speed_cm_s, static_cast<double>(Asked));
 		}
+	}
+
+	if (!In.attitude_valid && In.asked_speed_cm_s >= 0.0)
+	{
+		// No reading of where the chassis is: its last speed says nothing of
+		// how far it has gone since. What its drive is asked for does.
+		In.speed_cm_s = In.asked_speed_cm_s * FMath::Clamp(R.Last.speed_scale, 0.0, 1.0);
+	}
+	if (!In.attitude_valid)
+	{
+		R.UnreadCm += FMath::Abs(In.speed_cm_s) * FMath::Max(0.0, Dt);
 	}
 
 	In.enable = R.bSwitch && R.CannotLevel.IsEmpty();

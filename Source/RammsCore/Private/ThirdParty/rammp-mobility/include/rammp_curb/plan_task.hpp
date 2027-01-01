@@ -25,7 +25,8 @@ namespace rammp::curb {
 class PlanTask {
 public:
   PlanTask() = default;
-  /** A plan under way is waited for; one that nobody has begun is dropped. */
+  /** A plan under way is given up, and waited for until it has stopped; one that nobody has begun is
+   *  dropped. */
   ~PlanTask();
 
   PlanTask(const PlanTask &) = delete;
@@ -34,7 +35,7 @@ public:
   /**
    * Plan a copy of In on a task: in the background, or, with Curb.PlanInStep 1, waited for here
    * (the caller held until it is done, so is_ready() is true on return). A plan already under way
-   * is left to finish and its result dropped: only the latest counts; one not yet begun is not
+   * is given up (PlannerInput::given_up): only the latest counts; one not yet begun is not
    * made. planner makes it, and is to live as long as this does, or until a wait() after its last
    * launch.
    */
@@ -80,11 +81,13 @@ private:
     rammp::Task<CurbSchedule> task;
     std::shared_ptr<std::atomic<State>> state;
   };
-  /** No more wanted: not begun, where it can still be kept from it; else left to finish. */
+  /** No more wanted: not begun, where it can still be kept from it; else told to stop. */
   void leave_task();
 
   rammp::Task<CurbSchedule> task_;
   std::shared_ptr<std::atomic<Making::State>> state_;
+  /** What the plan under way looks at to see that it is no longer wanted. */
+  std::shared_ptr<std::atomic<bool>> given_up_;
   /** Those before it that were begun, and may not be done. */
   std::vector<Making> left_;
   bool pending_ = false;

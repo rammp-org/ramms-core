@@ -529,19 +529,46 @@ double lift_lead_seconds(const WheelMove &g, const LiftWay &way, double speed, c
   const double s_up = g.k_up * sample_cm, s_land = g.k_down * sample_cm;
   double lead = kLegSettleSeconds;
   if (g.z_top > g.z_plant) {
+    // The wheel's height, step by step, and how far forward it is there: over a chassis that keeps
+    // its height the same whenever the lift begins, so worked out once, as far as it is asked for.
+    const bool sinks = way.sinking != 0.0;
+    struct Step {
+      double h = 0.0;
+      double forward = 0.0;
+    };
+    std::vector<Step> steps;
+    steps.reserve(sinks ? 0 : 256);
+    double c = g.z_plant, cv = 0.0, leg = c;
+    auto step_at = [&](int n) {
+      while (count(steps) <= n) {
+        track_step(c, cv, g.z_top, speed, accel, kSimDt);
+        leg += (c - leg) * min(1.0, kSimDt / tau);
+        steps.push_back({leg, g.forward_at(leg)});
+      }
+      return steps[n];
+    };
     auto clears = [&](double l) {
       // (Its leg's: over a chassis this much higher than it is as the wheel comes to the window.)
       auto chassis = [&](double time) { return way.sinking * (l - time); };
-      double c = g.z_plant - chassis(0.0), cv = 0.0, leg = c;
-      for (double time = 0.0; time < l + 6.0; time += kSimDt) {
-        track_step(c, cv, g.z_top - chassis(time + tau), speed, accel, kSimDt);
-        leg += (c - leg) * min(1.0, kSimDt / tau);
-        const double h = leg + chassis(time);
+      if (sinks) {
+        c = leg = g.z_plant - chassis(0.0);
+        cv = 0.0;
+      }
+      int n = 0;
+      for (double time = 0.0; time < l + 6.0; time += kSimDt, ++n) {
+        double h = 0.0;
+        if (sinks) {
+          track_step(c, cv, g.z_top - chassis(time + tau), speed, accel, kSimDt);
+          leg += (c - leg) * min(1.0, kSimDt / tau);
+          h = leg + chassis(time);
+        } else {
+          h = step_at(n).h;
+        }
         const bool there = time + 1e-9 >= l;
         // How far the robot has to go to have it at its window (less than none: past it); its leg
         // may have it there before.
         const double to_go = (there ? way.over_window : way.to_window) * (l - time);
-        if (there || g.forward_at(h) > to_go) {
+        if (there || (sinks ? g.forward_at(h) : steps[n].forward) > to_go) {
           const double s = s_up - to_go;
           const double need =
               min(g.z_top, g.prof.at(min(s, s_land), sample_cm)) - kProfileToleranceCm;
@@ -736,10 +763,16 @@ constexpr double kHopelessMarginCm = 8.0;
 
 bool find_pose(const PlanModel &m, const InstantQuery &q, double b_guess, double least_margin,
                InstantResult &out, std::int64_t *evaluated) {
+  return find_pose(m, m.instant_of(q, /*band=*/false), b_guess, least_margin, out, evaluated);
+}
+
+bool find_pose(const PlanModel &m, const PlanModel::Instant &at, double b_guess,
+               double least_margin, InstantResult &out, std::int64_t *evaluated) {
+  const InstantQuery &q = at.q;
   const double least_corridor = m.get_tuning().min_corridor_cm;
   std::int64_t looked = 1;
   InstantResult &r = out;
-  r = m.evaluate(q, b_guess);
+  r = m.evaluate(at, b_guess);
   // The corners' fore/aft were taken at the guess; where the corridor that
   // gives sits well away from it, take them again at its middle.
   for (int again = 0; again < 2 && r.lo <= r.hi && abs(r.b - b_guess) > 0.5; ++again) {
@@ -750,7 +783,7 @@ bool find_pose(const PlanModel &m, const InstantQuery &q, double b_guess, double
     }
     b_guess = r.b;
     ++looked;
-    const InstantResult r2 = m.evaluate(q, b_guess);
+    const InstantResult r2 = m.evaluate(at, b_guess);
     if (r2.hi - r2.lo < r.hi - r.lo - 1e-9) {
       break;
     }
@@ -770,7 +803,7 @@ bool find_pose(const PlanModel &m, const InstantQuery &q, double b_guess, double
     const double hi = min(r.hi, r.lo + 60.0);
     for (int p = 0; p <= kMarginProbes && !ok; ++p) {
       InstantResult rp = r;
-      m.pose_at(q, r.lo + 0.25 + (hi - r.lo - 0.5) * p / kMarginProbes, rp);
+      m.pose_at(at, r.lo + 0.25 + (hi - r.lo - 0.5) * p / kMarginProbes, rp);
       if (rp.reach && (!r.reach || rp.margin > r.margin)) {
         r = rp;
         ok = r.margin >= least_margin - 1e-9;
@@ -782,18 +815,14 @@ bool find_pose(const PlanModel &m, const InstantQuery &q, double b_guess, double
     // asks (standing_heights), not at one height only: about the pose found, else about another in
     // the corridor.
     const double half = 0.5 * least_corridor;
-    auto holds_at = [&](double b) {
-      InstantResult x = r;
-      m.pose_at(q, b, x);
-      return x.reach && x.margin >= least_margin - 1e-9;
-    };
+    auto holds_at = [&](double b) { return m.holds(at, b, least_margin); };
     if (!(holds_at(r.b - half) && holds_at(r.b + half))) {
       ok = false;
       const double lo = r.lo + half, hi = min(r.hi, r.lo + 60.0) - half;
       for (int p = 0; p <= kMarginProbes && !ok && hi >= lo; ++p) {
         const double c = lo + (hi - lo) * p / kMarginProbes;
         if (holds_at(c - half) && holds_at(c) && holds_at(c + half)) {
-          m.pose_at(q, c, r);
+          m.pose_at(at, c, r);
           ok = true;
         }
       }
@@ -804,13 +833,14 @@ bool find_pose(const PlanModel &m, const InstantQuery &q, double b_guess, double
 
 Vec2d standing_heights(const PlanModel &m, const InstantQuery &q, double b_guess,
                        double least_margin, std::int64_t *evaluated) {
+  return standing_heights(m, m.instant_of(q, /*band=*/false), b_guess, least_margin, evaluated);
+}
+
+Vec2d standing_heights(const PlanModel &m, const PlanModel::Instant &at, double b_guess,
+                       double least_margin, std::int64_t *evaluated) {
   InstantResult r;
-  const bool any = find_pose(m, q, b_guess, least_margin, r, evaluated);
-  auto holds = [&](double b) {
-    InstantResult x = r;
-    m.pose_at(q, b, x);
-    return x.reach && x.margin >= least_margin - 1e-9;
-  };
+  const bool any = find_pose(m, at, b_guess, least_margin, r, evaluated);
+  auto holds = [&](double b) { return m.holds(at, b, least_margin); };
   const double lo = r.lo;
   const double hi = min(r.hi, r.lo + 80.0);
   if (!any) {

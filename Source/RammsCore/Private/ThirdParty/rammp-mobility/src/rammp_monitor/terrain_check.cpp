@@ -1,10 +1,10 @@
 #include "rammp_monitor/terrain_check.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <span>
 
 #include "rammp_math/math.hpp"
-#include "rammp_support/lists.hpp"
 #include "rammp_support/small_vector.hpp"
 
 namespace rammp::monitor {
@@ -19,7 +19,8 @@ bool is_span(const TerrainProbe &p) {
 TerrainCheck check_terrain(const Terrain &terrain, std::span<const TerrainProbe> probes,
                            const Vec2d &bias_cm) {
   TerrainCheck out;
-  SmallVector<double, 32> off[2];
+  // (As many as every tick brings: none of it allocates.)
+  SmallVector<double, 48> off[2];
   const double far_end = terrain.far_depth_cm > 0.0f ? terrain.far_depth_cm - kTerrainFaceBandCm
                                                      : std::numeric_limits<double>::max();
   const auto note = [&out](const TerrainProbe &p, int plane, double e) {
@@ -61,12 +62,15 @@ TerrainCheck check_terrain(const Terrain &terrain, std::span<const TerrainProbe>
     note(p, plane, e);
   }
   for (int plane = 0; plane < 2; ++plane) {
-    out.probes[plane] = count(off[plane]);
-    if (count(off[plane]) > 0) {
-      sort(off[plane]);
-      const int n = count(off[plane]);
+    SmallVector<double, 48> &e = off[plane];
+    const int n = count(e);
+    out.probes[plane] = n;
+    if (n > 0) {
+      // (Of all of them only the middle one's place, or the middle two's.)
+      double *const middle = e.begin() + n / 2;
+      std::nth_element(e.begin(), middle, e.end());
       out.median_cm[plane] =
-          n % 2 == 1 ? off[plane][n / 2] : 0.5 * (off[plane][n / 2 - 1] + off[plane][n / 2]);
+          n % 2 == 1 ? *middle : 0.5 * (*std::max_element(e.begin(), middle) + *middle);
     }
   }
   return out;

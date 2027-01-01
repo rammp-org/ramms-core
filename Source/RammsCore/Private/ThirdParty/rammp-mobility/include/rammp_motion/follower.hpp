@@ -16,7 +16,9 @@ namespace rammp::motion {
  * Step Setpoint (and its Rate, per second) toward Target over dt seconds,
  * rate within max_rate and acceleration within max_accel (either 0: no
  * limit of that kind). With neither limit the setpoint jumps to the
- * target. Returns the new setpoint.
+ * target. A target moved to just ahead of a setpoint already on its way,
+ * nearer than it can stop within, is stopped on at once, over max_accel
+ * (step_toward_moving passes it and comes back). Returns the new setpoint.
  */
 double step_toward(double &setpoint, double &rate, double target, double max_rate, double max_accel,
                    double dt);

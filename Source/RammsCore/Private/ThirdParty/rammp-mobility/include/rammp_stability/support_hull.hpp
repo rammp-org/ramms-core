@@ -1,5 +1,6 @@
 #pragma once
 
+#include <limits>
 #include <span>
 
 #include "rammp_math/math.hpp"
@@ -38,9 +39,22 @@ double hull_margin(std::span<const Vec2d> points, const Vec2d &p);
  */
 struct SupportHull {
   explicit SupportHull(std::span<const Vec2d> points);
-  double margin(const Vec2d &p) const;
+  double margin(const Vec2d &p) const {
+    if (!polygon_) {
+      return margin_beside(p);
+    }
+    double margin = std::numeric_limits<double>::max();
+    const Vec2d *const from = edge_from_.data(), *const normal = edge_normal_.data();
+    for (int k = 0, edges = count(edge_from_); k < edges; ++k) {
+      margin = min(margin, dot(p - from[k], normal[k]));
+    }
+    return margin;
+  }
 
 private:
+  /** Where there is no area to stand inside: a segment, a point, nothing. */
+  double margin_beside(const Vec2d &p) const;
+
   /** The points, sorted, closer than 1e-6 cm counted once. */
   SmallVector<Vec2d, 16> unique_;
   /** Three or more off one line: each edge's start and inward normal. */
@@ -53,7 +67,9 @@ private:
  * How far (cm) the zero-moment point moves from under the centre of mass of a robot accelerating at
  * accel_cm_s2 with its centre of mass height_cm over the ground: h a / g, against the acceleration.
  */
-double zmp_shift_cm(double height_cm, double accel_cm_s2);
+inline double zmp_shift_cm(double height_cm, double accel_cm_s2) {
+  return height_cm * accel_cm_s2 / kGravityCmS2;
+}
 
 /**
  * The stability margin of a robot that may brake or speed up along heading (unit, x-y): the least
@@ -65,5 +81,12 @@ double dynamic_margin(std::span<const Vec2d> points, const Vec2d &com_xy, double
 /** The same over a hull built once. */
 double dynamic_margin(const SupportHull &hull, const Vec2d &com_xy, double height_cm,
                       const Vec2d &heading, double acceleration, double deceleration);
+/** The same along a heading that is of length 1 already (unit(heading)). */
+inline double dynamic_margin_along(const SupportHull &hull, const Vec2d &com_xy, double height_cm,
+                                   const Vec2d &heading, double acceleration, double deceleration) {
+  const double speeding_up = hull.margin(com_xy - heading * zmp_shift_cm(height_cm, acceleration));
+  const double braking = hull.margin(com_xy + heading * zmp_shift_cm(height_cm, deceleration));
+  return min(speeding_up, braking);
+}
 
 } // namespace rammp::stability

@@ -8,6 +8,7 @@
 #include "Curb/RammsRammpGen1Curb.h"
 #include "Curb/RammsRammpGen1CurbMeter.h"
 #include "Curb/RammsRammpGen1CurbView.h"
+#include "Curb/RammsSurfaceTraces.h"
 #include "Debug/DebugDrawService.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
@@ -41,7 +42,8 @@ namespace
 	 *  the face until the front omni wheels are down, and at a 4 in curb's crossing height that left 2.4 cm of the
 	 *  wheels' spacing to spare, which an approach under 3 deg off square used up (the lagging front wheel and the
 	 *  leading drive wheel are half their tracks apart across the path): the crossing held there with nothing moving,
-	 *  and faulted. Now 8.3 cm square: enough to about 9.5 deg off square there (MaxApproachDeg is 10). */
+	 *  and faulted. Now 8.3 cm square: enough to about 9.5 deg off square there, 8 at a 2 in curb (MaxApproachDeg is
+	 *  7). */
 	constexpr float RammpGen1CurbFrontLandCornerCm = 1.0f;
 	// The face is taken to be at the edge point, where the ground is half way up the rise: a vertical face's corner. A
 	// battered (sloping) face's corner lies half its run further on, which comes off this clearance (a 1.3 cm batter
@@ -49,6 +51,49 @@ namespace
 	/** Rolled through, a stop is never passed faster than the robot could still brake to rest this far short of the face
 	 *  or edge its own stop is short of (cm), should what it waits for not come. */
 	constexpr float RammpGen1CurbRollKeepOffCm = 0.5f;
+	/** The centre of mass is at least this far behind the drive axle for a crossing to begin (cm). */
+	constexpr float RammpGen1CurbStartComBehindCm = 6.0f;
+	/** ...and the translators at most this far forward (cm): the drive wheels nearer the front omni wheels, those are not
+	 *  far enough over the edge to be set down when the drive wheels come to it. */
+	constexpr float RammpGen1CurbStartForwardCm = 10.0f;
+	/** The most (deg) the ground may fall across its path: more, and it slides sideways on its omni wheels while its
+	 *  drive wheels are up. */
+	constexpr float RammpGen1CurbMostAcrossDeg = 2.0f;
+	/** The least room (cm) for the drive wheels to rise between a curb's edge and the front omni wheels past it, square
+	 *  to the edge, less a centimetre each way, as the robot stands before it: with less, one or the other touches. Up to a
+	 *  5 cm curb; less by so much for each cm it is higher, and never less than the last. */
+	constexpr float RammpGen1CurbStandingRoomCm = 3.8f;
+	constexpr float RammpGen1CurbRoomPerStep = 0.26f;
+	constexpr float RammpGen1CurbLeastRoomCm = 1.2f;
+	/** The steepest road (deg) the chassis is trimmed to lie along: steeper is a reading that is wrong. */
+	constexpr float RammpGen1CurbMostGradeDeg = 6.0f;
+	/** How much nearer the edge the frame comes half way over ground that falls away past it, by the robot's length and the
+	 *  bend: a quarter by its wheels alone, and more as it leans. */
+	constexpr float RammpGen1CurbCrestShare = 0.35f;
+	constexpr float RammpGen1CurbCrestShareSteppedUp = 0.6f; // its front wheels half a robot's length further on
+	/** How much further down its front wheels have to go for it, descending: set down as it rolls off the edge, or (the
+	 *  stepped style) before it, and then half a robot's length downhill. */
+	constexpr float RammpGen1CurbLostBlended = 0.1f;
+	constexpr float RammpGen1CurbLostStepped = 0.28f;
+	/** How far (cm) off the ground one of a pair may be left with the other down. */
+	constexpr float RammpGen1CurbOneWheelCm = 2.0f;
+	/** Going down, the front omni wheels are let down no faster than it rolls on: this far (cm) for each cm past the edge,
+	 *  from so many past it. Their arm trails them, and straight down (let go on the way, or stopped) it came down on the
+	 *  edge. */
+	constexpr float RammpGen1CurbFrontDownPerCm = 0.9f;
+	constexpr float RammpGen1CurbFrontDownFromCm = 1.5f;
+	/** How far (cm) off the ground the levelling draws rear wheels that carry nothing. */
+	constexpr float RammpGen1CurbRearHangsCm = 0.3f;
+	/** With front omni wheels that are not powered: the steepest road (deg) along its path, with its drive wheels up
+	 *  nothing holding it there, and the most (deg) off square, nothing turning it back. */
+	constexpr float RammpGen1CurbFreeGradeDeg = 0.4f;
+	constexpr float RammpGen1CurbFreeApproachDeg = 3.0f;
+	/** The furthest (cm) past a crossing's own lift the drive wheels go on up when the lifts that carry it have sagged. */
+	constexpr float RammpGen1CurbMostFurtherUpCm = 6.0f;
+	/** The step's edge bows at most this much between the drive wheels' lines (cm). */
+	constexpr float RammpGen1CurbEdgeBowCm = 2.0f;
+	/** Let go of the stick at up to this speed (cm/s) the wheels are braked at once; faster, the robot is slowed first. */
+	constexpr float RammpGen1CurbBrakeAtOnceCmS = 20.0f;
 	/** ...and is rolled through only where that is no slower than this share of the crawl speed: a stop it would have to
 	 *  creep to slower still to get there in time, it brakes to rest at and waits. */
 	constexpr float RammpGen1CurbRollFloorShare = 0.25f;
@@ -78,12 +123,10 @@ namespace
 		return FName("curb.style");
 	}
 
-	RammsRammpGen1Curb::FSupportTable RammpGen1CurbTable(const FRammsRammpGen1SupportTable& T)
+	/** (Of the config's own numbers: it is looked up several times a tick.) */
+	RammsRammpGen1Curb::FSupportTableView RammpGen1CurbTable(const FRammsRammpGen1SupportTable& T)
 	{
-		RammsRammpGen1Curb::FSupportTable Out;
-		Out.AngleRad = T.AngleRad;
-		Out.HeightCm = T.HeightCm;
-		return Out;
+		return { T.AngleRad, T.HeightCm };
 	}
 
 	/** The phase's label. Its UMETA DisplayName is editor-only metadata: a packaged build would show the raw name
@@ -309,7 +352,8 @@ bool URammsRammpGen1CurbController::ApplyControl(FName Id, float Value)
 	{
 		if (double* Axis = RammpGen1StickAxis(StickInput, Id))
 		{
-			*Axis = FMath::Clamp(static_cast<double>(Value), -1.0, 1.0);
+			// (No number is no push: clamped, it read as full forward.)
+			*Axis = FMath::IsFinite(Value) ? FMath::Clamp(static_cast<double>(Value), -1.0, 1.0) : 0.0;
 			return true;
 		}
 	}
@@ -700,6 +744,9 @@ void URammsRammpGen1CurbController::SetDriveModeActive(bool bActive)
 	}
 	if (!bActive)
 	{
+		// (Taken from it by hand with the drive wheels up, or down but not yet carrying load: the front hubs, all that
+		// holds the robot, stay held until they do, as after a power loss.)
+		bHubsUntilDown |= bPowered && (bHoldUntilDown || (IsCrossing() && (bDriveWheelsUp || DriveWheelsBearNothing())));
 		if (IsCrossing())
 		{
 			if (Meter.IsValid())
@@ -711,7 +758,8 @@ void URammsRammpGen1CurbController::SetDriveModeActive(bool bActive)
 			RetryAt = BodyPos(Config.ChassisBody);
 			WaitWhy.Reset();
 			Phase = ERammsRammpGen1CurbPhase::Aborted;
-			Status = TEXT("another drive mode was selected");
+			Status = FString(TEXT("another drive mode was selected"))
+				+ (bHubsUntilDown ? TEXT(" (the drive wheels are up: the front hubs are held until they are down; the lifts are free)") : TEXT(""));
 			UE_LOG(LogRammsRammpGen1Curb, Warning, TEXT("%s: curb crossing aborted: %s"), *GetNameSafe(GetOwner()), *Status);
 			if (!AssistWatch.IsValid())
 			{
@@ -720,7 +768,7 @@ void URammsRammpGen1CurbController::SetDriveModeActive(bool bActive)
 			AssistWatch->CrossingEnded(false); // however it was begun: no other until the stick is let go
 			bAssistStarted = false;
 		}
-		bStartPending = false;
+		bStartPending = bTakeUpPending = false;
 		bHoldUntilDown = false;
 		// (Switched away from by hand with the lifts still this mode's: there is no hand-back, and the level assist
 		// starts again from the pose as it stands once it sees this mode gone.)
@@ -1058,7 +1106,7 @@ void URammsRammpGen1CurbController::TakeUpStopped()
 	bSavedDriveFront = Stopped.bDriveFront;
 	bSavedDriveApproach = Stopped.bDriveApproach;
 	bSavedFrontHubs = Stopped.bFrontHubs || bDriveWheelsUp;
-	HoldWheels(bSavedFrontHubs);
+	HoldWheels(true);
 	bStickPaused = true;
 	StickWhy = TEXT("Paused: taken up where it stopped; push the stick forward to go on");
 	PhaseLog.Add(FString::Printf(TEXT("%.1fs taken up where the robot's stop left it, in %s (%s)"), Base->GetSimulationTime(), *RammpGen1CurbPhaseName(Phase),
@@ -1121,8 +1169,9 @@ bool URammsRammpGen1CurbController::PlanAhead(FPlan& OutPlan, FString& OutReason
 	// The curb ahead: the ground along the heading from under the front omni wheels, on the robot's centre line and on
 	// the lines its drive wheels run on, which give the edge's angle; each must find the same step. An edge that
 	// begins further than NoFurtherCm along the centre line is not looked for (curb assist's reach).
-	const USceneComponent* Chassis = Body(Config.ChassisBody);
-	FVector				   Fwd = Chassis->GetForwardVector();
+	const RammsCurb::FSurfaceTraceBatch Batch(SurfaceTraceParams, GetOwner());
+	const USceneComponent*				Chassis = Body(Config.ChassisBody);
+	FVector								Fwd = Chassis->GetForwardVector();
 	Fwd.Z = 0.0;
 	if (!Fwd.Normalize())
 	{
@@ -1160,6 +1209,13 @@ bool URammsRammpGen1CurbController::PlanAhead(FPlan& OutPlan, FString& OutReason
 			Found.EdgeDistCm - Back);
 		return false;
 	}
+	if (const float Bow = Found.EdgeDistCm - 0.5f * (Left.EdgeDistCm + RightStep.EdgeDistCm); FMath::Abs(Bow) > RammpGen1CurbEdgeBowCm)
+	{
+		// (The pairs' wheels are placed by a straight edge between where the outer lines meet it.)
+		OutReason = FString::Printf(TEXT("the edge of the step %.0f cm ahead is not straight: %.1f cm %s between the drive wheels"),
+			Found.EdgeDistCm - Back, FMath::Abs(Bow), Bow > 0.0f ? TEXT("further off") : TEXT("nearer"));
+		return false;
+	}
 	const RammsRammpGen1Curb::FEdgeFrame Edge = RammsRammpGen1Curb::EdgeFrame(Fwd, Left.EdgeDistCm, RightStep.EdgeDistCm, HalfTrack);
 	if (FMath::Abs(Edge.OffSquareDeg) > Config.MaxApproachDeg)
 	{
@@ -1167,21 +1223,131 @@ bool URammsRammpGen1CurbController::PlanAhead(FPlan& OutPlan, FString& OutReason
 			Config.MaxApproachDeg);
 		return false;
 	}
+	if (!bPowered)
+	{
+		// (Of the road before the edge and of what is past it: with the front omni wheels across, they stand on that.)
+		const auto GradeTo = [this](const FVector& A, const FVector& B) {
+			float		Za = 0.0f, Zb = 0.0f;
+			const float Length = static_cast<float>(FVector::Dist2D(A, B));
+			return Length > 1.0f && SurfaceZ(A, Za) && SurfaceZ(B, Zb) ? FMath::RadiansToDegrees(FMath::Atan2(Zb - Za, Length)) : 0.0f;
+		};
+		const FVector RearAt = 0.5 * (BodyPos(Config.RearOmniLeftBody) + BodyPos(Config.RearOmniRightBody));
+		const float	  Near = RetryHere() ? 0.0f : GradeTo(RearAt, FrontHubs);
+		const float	  Far = GradeTo(From + Fwd * (Found.EdgeDistCm + 6.0f), From + Fwd * (Found.EdgeDistCm + 60.0f));
+		const float	  Grade = FMath::Abs(Far) > FMath::Abs(Near) ? Far : Near;
+		if (FMath::Abs(Grade) > RammpGen1CurbFreeGradeDeg || FMath::Abs(Edge.OffSquareDeg) > RammpGen1CurbFreeApproachDeg)
+		{
+			OutReason = FMath::Abs(Grade) > RammpGen1CurbFreeGradeDeg
+				? FString::Printf(TEXT("the road goes %s %.1f deg here: with front omni wheels that are not powered, nothing would hold the robot once its drive wheels are up"),
+					Grade > 0.0f ? TEXT("up") : TEXT("down"), FMath::Abs(Grade))
+				: FString::Printf(TEXT("the curb ahead is %.0f deg off square (at most %.0f with front omni wheels that are not powered): turn to face it"),
+					FMath::Abs(Edge.OffSquareDeg), RammpGen1CurbFreeApproachDeg);
+			return false;
+		}
+	}
 	if (FMath::Abs(Found.HeightCm) > Config.MaxStepCm)
 	{
 		OutReason = FString::Printf(TEXT("the step ahead is %.1f cm, more than %.0f"), Found.HeightCm, Config.MaxStepCm);
 		return false;
 	}
-	const RammsRammpGen1Curb::FSupportTable Drive = RammpGen1CurbTable(Config.DriveTable), Front = RammpGen1CurbTable(Config.FrontTable),
-											Rear = RammpGen1CurbTable(Config.RearTable);
-	const RammsRammpGen1Curb::FSupportTable* Tables[] = { &Drive, &Front, &Rear };
-	float									 Height = 0.0f;
+	// Room for all of it on the far side, and nothing in the way there: the front omni wheels are this far past the edge
+	// when the rear ones come down.
+	const FVector RearHubs = 0.5 * (BodyPos(Config.RearOmniLeftBody) + BodyPos(Config.RearOmniRightBody));
+	const float	  NeedCm = static_cast<float>((FrontHubs - RearHubs) | Fwd) + Config.RearOmniRadiusCm + Config.FrontOmniRadiusCm + 10.0f;
+	for (const TPair<float, float>& Line : { TPair<float, float>(-HalfTrack, Left.EdgeDistCm), TPair<float, float>(0.0f, Found.EdgeDistCm),
+			 TPair<float, float>(HalfTrack, RightStep.EdgeDistCm) })
+	{
+		float Before = 0.0f;
+		for (float Past = 4.0f; Past <= NeedCm; Past += 2.0f)
+		{
+			float Z = 0.0f;
+			if (!SurfaceZ(From + Right * Line.Key + Fwd * (Line.Value + Past), Z) || (Past > 4.0f && FMath::Abs(Z - Before) > Config.MinStepCm))
+			{
+				OutReason = FString::Printf(TEXT("the ground beyond the %.1f cm step is %.0f cm deep, or something stands on it there: the robot needs %.0f"),
+					Found.HeightCm, Past, NeedCm);
+				return false;
+			}
+			Before = Z;
+		}
+	}
+	// With its drive wheels up the robot stands on omni wheels, whose rollers hold nothing sideways: on ground that falls
+	// across its path it would slide off it.
+	{
+		// (Both lines at the same distance along the path, short of the nearer edge and past the further: turned to it, they
+		// meet it at different ones, and a grade along the path would read as a fall across it.)
+		const auto Across = [this, &From, &Fwd, &Right, HalfTrack](float Ahead) {
+			float LeftZ = 0.0f, RightZ = 0.0f;
+			return SurfaceZ(From - Right * HalfTrack + Fwd * Ahead, LeftZ) && SurfaceZ(From + Right * HalfTrack + Fwd * Ahead, RightZ)
+				? FMath::RadiansToDegrees(FMath::Atan2(FMath::Abs(LeftZ - RightZ), 2.0f * HalfTrack))
+				: 0.0f;
+		};
+		const float Deg = FMath::Max(Across(FMath::Max(0.0f, FMath::Min(Left.EdgeDistCm, RightStep.EdgeDistCm) - 4.0f)), Across(FMath::Max(Left.EdgeDistCm, RightStep.EdgeDistCm) + 6.0f));
+		if (Deg > RammpGen1CurbMostAcrossDeg)
+		{
+			OutReason = FString::Printf(TEXT("the ground falls %.1f deg across the robot's path (at most %.0f): it would slide sideways with its drive wheels up"),
+				Deg, RammpGen1CurbMostAcrossDeg);
+			return false;
+		}
+	}
+	// Up a curb, the drive wheels rise between the edge and the front omni wheels that stand past it: turned to the edge,
+	// or with the translators forward, there may be no room for them there.
+	if (Found.HeightCm > 0.0f)
+	{
+		const auto	Along = [this, &Edge](FName Name) { return static_cast<float>(BodyPos(Name) | Edge.Normal); };
+		const float Room = FMath::Min(Along(Config.FrontOmniLeftBody), Along(Config.FrontOmniRightBody))
+			- FMath::Max(Along(Config.DriveWheelLeftBody), Along(Config.DriveWheelRightBody)) - Config.DriveWheelRadiusCm - 1.0f;
+		// (Higher up, the front arms hold their wheels further forward, the crossing's stance being higher.)
+		const float NeedRoom = FMath::Max(RammpGen1CurbLeastRoomCm, RammpGen1CurbStandingRoomCm - RammpGen1CurbRoomPerStep * FMath::Max(0.0f, Found.HeightCm - 5.0f));
+		if (Room < NeedRoom)
+		{
+			OutReason = FString::Printf(TEXT("the drive wheels are %.1f cm too near the front omni wheels to climb at %.0f deg off square: turn to face the curb, or the translators are to go back first"),
+				NeedRoom - Room, FMath::Abs(Edge.OffSquareDeg));
+			return false;
+		}
+	}
+	const RammsRammpGen1Curb::FSupportTableView Tables[] = { RammpGen1CurbTable(Config.DriveTable), RammpGen1CurbTable(Config.FrontTable),
+		RammpGen1CurbTable(Config.RearTable) };
+	// Where the ground falls away past the edge more than before it, the edge stands up between the wheels: the frame is
+	// that much nearer it half way over.
+	const auto GradeBetween = [this, &From, &Fwd](float A, float B, float& OutGrade) {
+		float Za = 0.0f, Zb = 0.0f;
+		if (B - A < 10.0f || !SurfaceZ(From + Fwd * A, Za) || !SurfaceZ(From + Fwd * B, Zb))
+		{
+			return false;
+		}
+		OutGrade = (Zb - Za) / (B - A);
+		return true;
+	};
+	float Before = 0.0f, Past = 0.0f, Crest = 0.0f, Lost = 0.0f, Height = 0.0f;
+	if (GradeBetween(static_cast<float>((RearHubs - From) | Fwd), Found.EdgeDistCm - 4.0f, Before)
+		&& GradeBetween(Found.EdgeDistCm + 6.0f, Found.EdgeDistCm + NeedCm, Past))
+	{
+		const float Bend = FMath::Clamp(static_cast<float>((FrontHubs - RearHubs) | Fwd) * (Before - Past), 0.0f, 15.0f);
+		const bool	bRolling = bPowered && Style == ERammsRammpGen1CurbStyle::Blended; // as Begin decides
+		Crest = Bend * (!bRolling && Found.HeightCm > 0.0f ? RammpGen1CurbCrestShareSteppedUp : RammpGen1CurbCrestShare);
+		Lost = Found.HeightCm > 0.0f ? 0.0f : Bend * (bRolling ? RammpGen1CurbLostBlended : RammpGen1CurbLostStepped);
+	}
 	if (!RammsRammpGen1Curb::CrossingHeight(Tables, Found.HeightCm, Config.ClearanceCm, Config.BellyClearanceCm, Config.FrameMarginCm, Height,
-			OutReason))
+			OutReason, Crest, Lost))
 	{
 		return false;
 	}
 
+	// The front omni wheels leave the ground first, and the robot then stands on the drive and rear ones: its centre of
+	// mass well behind the drive axle, or it goes down on its front arm as they lift, or as they roll off an edge.
+	const float ComAhead = ComAheadForView(ComNow());
+	if (ComAhead > -RammpGen1CurbStartComBehindCm)
+	{
+		OutReason = FString::Printf(TEXT("the centre of mass is %.1f cm %s the drive axle (at least %.0f behind it): the translators are to go forward first (they are at %.0f cm)"),
+			FMath::Abs(ComAhead), ComAhead > 0.0f ? TEXT("ahead of") : TEXT("behind"), RammpGen1CurbStartComBehindCm, Base->GetMotorValue(Config.TranslatorLeft));
+		return false;
+	}
+	const float Forward = FMath::Max(Base->GetMotorValue(Config.TranslatorLeft), Base->GetMotorValue(Config.TranslatorRight));
+	if (Forward > RammpGen1CurbStartForwardCm)
+	{
+		OutReason = FString::Printf(TEXT("the translators are %.0f cm forward (at most %.0f to begin a crossing): they are to go back first"), Forward, RammpGen1CurbStartForwardCm);
+		return false;
+	}
 	OutPlan.EdgePoint = From + Fwd * Found.EdgeDistCm;
 	OutPlan.EdgeNormal = Edge.Normal;
 	OutPlan.EdgeAheadCm = FMath::Min3(Found.EdgeDistCm, Left.EdgeDistCm, RightStep.EdgeDistCm) - Back;
@@ -1189,6 +1355,7 @@ bool URammsRammpGen1CurbController::PlanAhead(FPlan& OutPlan, FString& OutReason
 	OutPlan.StepCm = Found.HeightCm;
 	OutPlan.NearZ = Found.NearZ;
 	OutPlan.HeightCm = Height;
+	UE_LOG(LogRammsRammpGen1Curb, Verbose, TEXT("crossing height %.1f cm, %.1f of it for a crest"), Height, Crest);
 	return true;
 }
 
@@ -1218,7 +1385,7 @@ bool URammsRammpGen1CurbController::Commit(const FPlan& Plan, FString& OutReason
 	bStartPending = true;
 	if (!bModeActive && !SelectMode(GetDriveModeId()))
 	{
-		bStartPending = false;
+		bStartPending = bTakeUpPending = false;
 		HandLiftsBackFromCrossing(); // nothing was begun: the lifts as they were
 		OutReason = TEXT("could not select the curb drive mode");
 		return false;
@@ -1236,7 +1403,7 @@ void URammsRammpGen1CurbController::Abort(const FString& Reason)
 	else if (bStartPending)
 	{
 		// Not begun: nothing has moved, and with nothing to run the mode hands back.
-		bStartPending = false;
+		bStartPending = bTakeUpPending = false;
 		Phase = ERammsRammpGen1CurbPhase::Aborted;
 		Status = Reason;
 		LastEnd = EEnd::Stopped;
@@ -1296,8 +1463,9 @@ void URammsRammpGen1CurbController::Finish(bool bAborted, const FString& Why)
 	// Braked where it stands, it hands back on the next tick: the other mode holds it from there. Stopped with
 	// the drive wheels up (lifted and not yet touched down: a wheel a few millimetres over the curb reads as on
 	// it), that mode would hold nothing that carries load: it holds on the front omni wheels' hubs until the
-	// operator has the drive wheels down.
-	bHoldUntilDown = bDriveWheelsUp;
+	// operator has the drive wheels down. (Down but not yet carrying load, as a touchdown begins to press, they hold
+	// nothing either.)
+	bHoldUntilDown = bDriveWheelsUp || (bAborted && bPowered && DriveWheelsBearNothing());
 	bHoldContact[0] = bHoldContact[1] = false;
 	HoldWheels(bHoldUntilDown);
 	ArmAxes.Reset(); // the arm is the operator's again once the hold lapses
@@ -1366,6 +1534,7 @@ void URammsRammpGen1CurbController::TickComponent(float DeltaTime, ELevelTick Ti
 			// (Still astride the curb, the status says so; else nothing of the crossing before is told any more.)
 			LastEnd = Stopped.bValid ? EEnd::Stopped : EEnd::None;
 			Status = Stopped.bValid ? FString(TEXT("power lost")) : FString();
+			StartRefusal.Reset(); // (a start refused for them being up)
 			UE_LOG(LogRammsRammpGen1Curb, Log, TEXT("%s: the drive wheels are down: the front hubs are free again"), *GetNameSafe(GetOwner()));
 		}
 		StepAssist(DeltaTime); // another drive mode has the robot: curb assist watches for a curb to cross
@@ -1399,6 +1568,7 @@ void URammsRammpGen1CurbController::TickComponent(float DeltaTime, ELevelTick Ti
 	}
 	if (IsCrossing())
 	{
+		const RammsCurb::FSurfaceTraceBatch Batch(SurfaceTraceParams, GetOwner());
 		Step(Dt);
 		MeasureTick();
 		if (Stopped.bValid && Stopped.bTakenUp && IsCrossing())
@@ -1447,6 +1617,7 @@ void URammsRammpGen1CurbController::TickComponent(float DeltaTime, ELevelTick Ti
 	{
 		// Down and carrying load: what the status said it held for is over.
 		Status.ReplaceInline(TEXT(" (the drive wheels are up: holding until they are down; the lifts are free)"), TEXT(""));
+		StartRefusal.Reset(); // (a start refused for them being up)
 	}
 	bHoldUntilDown = false;
 	// A crossing that faulted or stopped with the stick held forward: its forward is not handed on. Not carried across
@@ -1501,8 +1672,12 @@ void URammsRammpGen1CurbController::Begin()
 		Finish(true, TEXT("the stopped crossing could not be taken up: ") + Why);
 		return;
 	}
-	// A crossing begun afresh: one a stop ended before is not taken up any more.
+	// A crossing begun afresh: one a stop ended before is not taken up any more, nor a touchdown it was in.
 	Stopped = FStoppedCrossing();
+	for (FBlendTouch& T : BlendTouch)
+	{
+		T = FBlendTouch();
+	}
 	if (!Meter.IsValid())
 	{
 		Meter = MakePimpl<RammsRammpGen1Curb::FCrossingMeter>();
@@ -1544,6 +1719,15 @@ void URammsRammpGen1CurbController::Begin()
 	}
 	bFrontUp = FrontOffGround();
 	RearTrimRad = 0.0f;
+	GroundPitchRad = 0.0f;
+	for (float& Above : StandsAboveCm)
+	{
+		Above = 0.0f;
+	}
+	if (LeadingAlong(ESupport::Front) < 0.0f)
+	{
+		ReadGroundPitch(); // all of it on the near level
+	}
 	bLevel = true;
 	bDriveWheelsUp = false;
 	if (!StickGate.IsValid())
@@ -1687,7 +1871,10 @@ void URammsRammpGen1CurbController::EnterPhase(ERammsRammpGen1CurbPhase Next)
 			// curb: where they are, or higher if the crossing needs it -- climbing, clear of the curb's top; descending,
 			// of the upper level.
 			const float B = bClimb ? -H : Hs - H;
-			const float Front = bFrontUp ? FMath::Max(HeightNow(ESupport::Front), bClimb ? Lift : B + Config.ClearanceCm) : B;
+			// (Tried again with them on the curb already: they stand on its top, not on the road.)
+			const float Front = bFrontUp						 ? FMath::Max(HeightNow(ESupport::Front), bClimb ? Lift : B + Config.ClearanceCm)
+				: bClimb && LaggingAlong(ESupport::Front) > 0.0f ? Hs - H
+																 : B;
 			bOk = StartHeights({ { ESupport::Drive, B }, { ESupport::Front, Front }, { ESupport::Rear, B } }, 0.5f);
 			break;
 		}
@@ -1727,7 +1914,8 @@ void URammsRammpGen1CurbController::EnterPhase(ERammsRammpGen1CurbPhase Next)
 			break;
 		}
 		case ERammsRammpGen1CurbPhase::DriveDown:
-			HoldWheels(); // the front omni wheels freewheel again
+			// (Held by the front omni wheels' hubs until the drive wheels carry load: they are let go in the next phase.)
+			HoldWheels(true);
 			StartTouchdown(ESupport::Drive, FarZ);
 			break;
 		case ERammsRammpGen1CurbPhase::PullAft:
@@ -1808,6 +1996,7 @@ void URammsRammpGen1CurbController::Step(float Dt)
 			PauseCrossing();
 		}
 		StepLifts(0.0f); // every lift held where it is
+		StepSlowing(Dt); // (let go on the move: slowed to rest)
 		// Stopped by the rider, not held by anything: no stall, no wait.
 		bChassisSpeedValid = false;
 		StalledSeconds = HeldSeconds = 0.0f;
@@ -1830,33 +2019,8 @@ void URammsRammpGen1CurbController::Step(float Dt)
 		return;
 	}
 
-	// Taken over on the move: slowed to rest at what the robot stops at, every wheel at the speed as it falls, and at 0
-	// until the drive wheels are all but still (braked running on, the chassis would be thrown as by braking at once);
-	// then held, as a stepped crossing holds its wheels while it levels.
-	if (bSteppedSlowing)
-	{
-		SteppedSlowCmS = FMath::Max(0.0f, SteppedSlowCmS - (CommitStopDecelCmS2 > 0.0f ? CommitStopDecelCmS2 : 3.0f * Config.BlendAccelCmS2) * Dt);
-		if (SteppedSlowCmS > 0.0f || FMath::Abs(ForwardSpeedCmS()) > 2.0f)
-		{
-			RammsDrive::ReleaseBrakes(*Base, Braked);
-			for (FName M : { Config.DriveLeft, Config.DriveRight })
-			{
-				Base->SetMotorVelocityCommand(M, SteppedSlowCmS / Config.DriveWheelRadiusCm);
-			}
-			if (bPowered)
-			{
-				for (FName M : { Config.FrontOmniLeft, Config.FrontOmniRight })
-				{
-					Base->SetMotorVelocityCommand(M, SteppedSlowCmS / Config.FrontOmniRadiusCm);
-				}
-			}
-		}
-		else
-		{
-			bSteppedSlowing = false;
-			HoldWheels();
-		}
-	}
+	// Taken over on the move: slowed to rest, then held, as a stepped crossing holds its wheels while it levels.
+	StepSlowing(Dt);
 
 	// Driving: the drive wheels (and the powered front omni wheels) at the speed asked; nothing else commanded.
 	if (!FMath::IsNearlyZero(DriveCmS))
@@ -1934,7 +2098,7 @@ void URammsRammpGen1CurbController::Step(float Dt)
 			}
 			break;
 		case ERammsRammpGen1CurbPhase::FrontUp:
-			if (!Moving())
+			if (!Moving() && !RaisedFurther(ESupport::Front))
 			{
 				EnterPhase(ERammsRammpGen1CurbPhase::ToEdge);
 			}
@@ -1949,7 +2113,7 @@ void URammsRammpGen1CurbController::Step(float Dt)
 			}
 			break;
 		case ERammsRammpGen1CurbPhase::DriveUp:
-			if (!Moving())
+			if (!Moving() && !RaisedFurther(ESupport::Drive))
 			{
 				EnterPhase(ERammsRammpGen1CurbPhase::DriveOver);
 			}
@@ -1969,6 +2133,10 @@ void URammsRammpGen1CurbController::Step(float Dt)
 				FrontCreepCmS = bThere ? 0.0f : Config.CreepSpeedCmS;
 				Base->SetMotorVelocityCommand(Config.FrontOmniLeft, W);
 				Base->SetMotorVelocityCommand(Config.FrontOmniRight, W);
+				if (!bThere)
+				{
+					KeepClear(ESupport::Drive);
+				}
 				if (TouchStage == 0 && bThere && !Moving())
 				{
 					TouchStage = 1;
@@ -2018,12 +2186,16 @@ void URammsRammpGen1CurbController::Step(float Dt)
 			}
 			break;
 		case ERammsRammpGen1CurbPhase::RearUp:
-			if (!Moving())
+			if (!Moving() && !RaisedFurther(ESupport::Rear))
 			{
 				EnterPhase(ERammsRammpGen1CurbPhase::RearOver);
 			}
 			break;
 		case ERammsRammpGen1CurbPhase::RearOver:
+			if (PhaseValue == 0.0f) // (not once it has come to its mark and settles)
+			{
+				KeepClear(ESupport::Rear);
+			}
 			Arrive(LaggingAlong(ESupport::Rear) - Config.RearOmniRadiusCm >= 3.0f, bClimb ? ERammsRammpGen1CurbPhase::RearDown : ERammsRammpGen1CurbPhase::Lower);
 			break;
 		case ERammsRammpGen1CurbPhase::Lower:
@@ -2063,6 +2235,7 @@ void URammsRammpGen1CurbController::Step(float Dt)
 			{
 				Meter->MarkRearDown(SimNow());
 				bLevel = true;
+				ReadGroundPitch(); // all of it on the far level
 				EnterPhase(bClimb ? ERammsRammpGen1CurbPhase::Recentre : ERammsRammpGen1CurbPhase::ClearEdge);
 			}
 			break;
@@ -2082,7 +2255,10 @@ void URammsRammpGen1CurbController::Step(float Dt)
 			}
 			else if (!FMath::IsNearlyEqual(DriveCmS, PlateCmS))
 			{
+				// The chassis is to stay put while the drive wheels roll under it: the front omni wheels' hubs hold it, or
+				// what the plates and the wheels differ by has it creep -- on a grade, off down it.
 				DriveAt(PlateCmS, true, false);
+				HoldFrontHubs(true);
 			}
 			if (!Moving())
 			{
@@ -2256,7 +2432,7 @@ void URammsRammpGen1CurbController::StepBlended(float Dt)
 	else
 	{
 		// The front omni wheels: down to the road once wholly past the edge.
-		if (PF == EPair::Near && LaggingAlong(ESupport::Front) - RF >= 2.0f)
+		if (PF == EPair::Near && bRaised && LaggingAlong(ESupport::Front) - RF >= 2.0f)
 		{
 			if (!StartBlendTouch(ESupport::Front, FarZ))
 			{
@@ -2330,6 +2506,27 @@ void URammsRammpGen1CurbController::StepBlended(float Dt)
 		PR = EPair::Up;
 		NoteBlended(Phase, bClimb ? TEXT("rear omni wheels clear of the curb") : TEXT("rear omni wheels clear of the upper level"));
 	}
+	if (PD == EPair::Lifting && !Moving())
+	{
+		RaisedFurther(ESupport::Drive);
+	}
+	if (PR == EPair::Lifting && !Moving())
+	{
+		// The move has ended with the pair short of clear: the loaded lifts have sagged (a heavy rider). On up by what is
+		// wanting, and with the rear at the end of its travel, the chassis up on the drive wheels. (Neither left to give,
+		// it is held short of the edge, and faults for it: WaitSeconds.)
+		const float Short = Config.BlendClearCm + 0.3f - LowGap(ESupport::Rear, UpperZ);
+		const float Top = RammpGen1CurbTable(Config.RearTable).MaxHeight() - 0.02f;
+		const float RearCmd = CmdHeight(ESupport::Rear), DriveCmd = CmdHeight(ESupport::Drive);
+		if (RearCmd < Top - 0.05f)
+		{
+			StartHeights({ { ESupport::Rear, FMath::Min(Top, RearCmd + Short) } }, 0.2f);
+		}
+		else if (DriveCmd > BlendTouch[static_cast<int32>(ESupport::Drive)].PlanCm - 4.0f)
+		{
+			StartHeights({ { ESupport::Drive, DriveCmd - 0.3f } }, 0.2f);
+		}
+	}
 	if (PR == EPair::Up && LaggingAlong(ESupport::Rear) - RR >= 3.0f)
 	{
 		if (!bClimb && !StartHeights({ { ESupport::Drive, HeightNow(ESupport::Drive) + 0.5f * H }, { ESupport::Front, HeightNow(ESupport::Front) + 0.5f * H } }, 0.0f))
@@ -2348,6 +2545,7 @@ void URammsRammpGen1CurbController::StepBlended(float Dt)
 	{
 		PR = EPair::Far;
 		bLevel = true;
+		ReadGroundPitch(); // all of it on the far level
 		BlendRearOn = Base->GetSimulationTime();
 		Meter->MarkRearDown(SimNow());
 		BlendEnd = 1;
@@ -2522,7 +2720,9 @@ void URammsRammpGen1CurbController::StepBlended(float Dt)
 	// Held there, the status says what for; held with nothing moving -- no lift going anywhere, so nothing that could
 	// bring what it waits for -- for Config.WaitSeconds, it is not coming, and the crossing faults rather than wait out
 	// the phase's minute.
-	if (bHeld && BlendV <= 0.5f)
+	// (Creeping up on it and not getting there -- too slow a command for the stall watch -- is as held.)
+	const bool bCreeping = Want < 3.0f && Lowest.For != EBlendStopFor::None && BlendV < 3.0f && bChassisSpeedValid && ChassisSpeedCmS < 0.2f;
+	if ((bHeld && BlendV <= 0.5f) || bCreeping)
 	{
 		const FString HoldFor = BlendStopWords(Lowest);
 		WaitWhy = HoldFor;
@@ -2657,10 +2857,13 @@ bool URammsRammpGen1CurbController::StartBlendTouch(ESupport S, float LevelZ)
 	FBlendTouch& T = BlendTouch[static_cast<int32>(S)];
 	T.bActive = true;
 	T.bPreload = false;
+	T.LowestGapCm = 1.0e9f;
+	T.HeightAtLowestCm = 0.0f;
+	StandsAboveCm[static_cast<int32>(S)] = 0.0f;
 	T.LevelZ = LevelZ;
 	T.PlanCm = HeightNow(S) - TouchGap(S, LevelZ); // where both its wheels meet the ground, as measured
 	// One move at the lift's speed, on past that (up to 4 cm, as far as it reaches): StepBlendTouch stops it at contact.
-	const RammsRammpGen1Curb::FSupportTable Table = RammpGen1CurbTable(TableOf(S));
+	const RammsRammpGen1Curb::FSupportTableView Table = RammpGen1CurbTable(TableOf(S));
 	if (!StartHeights({ { S, FMath::Max(Table.MinHeight() + 0.01f, T.PlanCm - 4.0f) } }, 0.0f))
 	{
 		// Ended here. The caller is told, so that it does not go on to note the touchdown as begun: that would put the
@@ -2686,13 +2889,19 @@ bool URammsRammpGen1CurbController::StepBlendTouch(ESupport S)
 	}
 	const TCHAR* Name = S == ESupport::Drive ? TEXT("drive wheels") : S == ESupport::Front ? TEXT("front omni wheels")
 																						   : TEXT("rear omni wheels");
+	// (Felt for to the end of the preload: a pair let down by the numbers, just within the tolerance, may stand so too.)
+	float	   Gap = 0.0f;
+	bool	   bOneStands = false;
+	const bool bStands = FeelForGround(S, T.LevelZ, T.LowestGapCm, T.HeightAtLowestCm, Gap, bOneStands, bArrived);
 	if (!T.bPreload)
 	{
-		if (TouchGap(S, T.LevelZ) <= Config.TouchToleranceCm)
+		if (Gap <= Config.TouchToleranceCm)
 		{
 			// Both down: on past contact by the preload, from wherever the command is, so it takes load.
 			T.bPreload = true;
-			const float Target = FMath::Min(HeightNow(S), CmdHeight(S)) - Config.TouchPreloadCm;
+			// (Found to stand by the lift having gone on, it has pressed by so much already.)
+			const float Pressed = bStands ? RammsRammpGen1Curb::StandsAfterCm : 0.0f;
+			const float Target = FMath::Min(HeightNow(S), CmdHeight(S)) - FMath::Max(0.0f, Config.TouchPreloadCm - Pressed);
 			float		Angle = 0.0f;
 			FString		Why;
 			if (AngleFor(S, Target, Angle, Why))
@@ -2709,7 +2918,15 @@ bool URammsRammpGen1CurbController::StepBlendTouch(ESupport S)
 		}
 		else if (bArrived && !Moving()) // nothing else moving either: descending, the chassis comes down with the rear
 		{
-			Finish(true, FString::Printf(TEXT("the %s did not touch down (%.1f cm above the ground)"), Name, TouchGap(S, T.LevelZ)));
+			// One of the pair on the ground and pressed onto it, the other a little off: ground that falls across its path
+			// one way before the edge and the other way past it, which a pair on one arm cannot follow. It bears on the one.
+			if (S != ESupport::Drive && bOneStands && Gap <= RammpGen1CurbOneWheelCm)
+			{
+				PhaseLog.Add(FString::Printf(TEXT("        the %s are down on one, the other %.1f cm off the ground"), Name, Gap));
+				T.bActive = false;
+				return true;
+			}
+			Finish(true, FString::Printf(TEXT("the %s did not touch down (%.1f cm above the ground)"), Name, Gap));
 		}
 		return false;
 	}
@@ -2749,7 +2966,7 @@ float URammsRammpGen1CurbController::CmdHeight(ESupport S) const
 
 float URammsRammpGen1CurbController::TimeToTouch(ESupport S, float LevelZ) const
 {
-	const RammsRammpGen1Curb::FSupportTable Table = RammpGen1CurbTable(TableOf(S));
+	const RammsRammpGen1Curb::FSupportTableView Table = RammpGen1CurbTable(TableOf(S));
 	float									To = 0.0f;
 	if (!Table.AngleFor(FMath::Max(Table.MinHeight() + 0.01f, HeightNow(S) - TouchGap(S, LevelZ)), To))
 	{
@@ -2795,7 +3012,7 @@ float URammsRammpGen1CurbController::SecondsToClear(ESupport S, float LevelZ) co
 	}
 	Cmd /= Ids.Num();
 	Goal /= Ids.Num();
-	const RammsRammpGen1Curb::FSupportTable Table = RammpGen1CurbTable(TableOf(S));
+	const RammsRammpGen1Curb::FSupportTableView Table = RammpGen1CurbTable(TableOf(S));
 	const float								GoalH = Table.HeightAt(Goal), CmdH = Table.HeightAt(Cmd);
 	if (GoalH < HeightNow(S) + Rise)
 	{
@@ -2835,7 +3052,9 @@ bool URammsRammpGen1CurbController::StepStick(float Dt, bool& bOutPaused)
 	const float Still = 2.0f / Config.DriveWheelRadiusCm; // rad/s: under 2 cm/s
 	Stage.at_rest = FMath::IsNearlyZero(DriveCmS) && FMath::Abs(Base->GetMotorVelocity(Config.DriveLeft)) < Still
 		&& FMath::Abs(Base->GetMotorVelocity(Config.DriveRight)) < Still;
-	const rammp::curb::StickDecision Decision = rammp::curb::decide_stick(RammsCurb::ToLib(Stick), Gate, Stage);
+	auto Spec = RammsCurb::ToLib(Stick);
+	Spec.back_out = false; // (this crossing has no way back out: pulled back, it says so)
+	const rammp::curb::StickDecision Decision = rammp::curb::decide_stick(Spec, Gate, Stage);
 	switch (Decision.action)
 	{
 		case rammp::curb::StickAction::GO:
@@ -2852,20 +3071,58 @@ bool URammsRammpGen1CurbController::StepStick(float Dt, bool& bOutPaused)
 	}
 }
 
+void URammsRammpGen1CurbController::StepSlowing(float Dt)
+{
+	// Slowed to rest at what the robot stops at, every wheel at the speed as it falls, and at 0 until the drive wheels are
+	// all but still (braked running on, the chassis would be thrown as by braking at once); then held.
+	if (!bSteppedSlowing)
+	{
+		return;
+	}
+	const float Decel = CommitStopDecelCmS2 > 0.0f ? CommitStopDecelCmS2 : 3.0f * Config.BlendAccelCmS2;
+	SteppedSlowCmS = FMath::Max(0.0f, SteppedSlowCmS - Decel * Dt);
+	if (SteppedSlowCmS <= 0.0f && FMath::Abs(ForwardSpeedCmS()) <= 2.0f)
+	{
+		bSteppedSlowing = false;
+		HoldWheels(bStickPaused);
+		return;
+	}
+	RammsDrive::ReleaseBrakes(*Base, Braked);
+	for (FName M : { Config.DriveLeft, Config.DriveRight })
+	{
+		Base->SetMotorVelocityCommand(M, SteppedSlowCmS / Config.DriveWheelRadiusCm);
+	}
+	if (bPowered)
+	{
+		for (FName M : { Config.FrontOmniLeft, Config.FrontOmniRight })
+		{
+			Base->SetMotorVelocityCommand(M, SteppedSlowCmS / Config.FrontOmniRadiusCm);
+		}
+	}
+}
+
 void URammsRammpGen1CurbController::PauseCrossing()
 {
 	// The drive it was making is kept for the resume; the wheels braked (with the drive wheels up, the powered front
 	// omni wheels' hubs hold the robot); the lifts are held where they are by Step.
 	bStickPaused = true;
 	BlendV = 0.0f; // rolling, it pulls away again from rest
-	bSteppedSlowing = false;
-	SteppedSlowCmS = 0.0f;
+	// (Faster than it crosses at -- curb assist had just taken it over: braked at once, the wheels would lock at that
+	// speed and throw the rider forward.)
+	const float Run = ForwardSpeedCmS();
+	bSteppedSlowing = !bDriveWheelsUp && Run > RammpGen1CurbBrakeAtOnceCmS;
+	SteppedSlowCmS = bSteppedSlowing ? Run : 0.0f;
 	SavedDriveCmS = DriveCmS;
 	bSavedDriveWheels = bDriveWheels;
 	bSavedDriveFront = bDriveFront;
 	bSavedFrontHubs = bFrontHubsHeld;
 	bSavedDriveApproach = bDriveApproach;
-	HoldWheels(bDriveWheelsUp || bFrontHubsHeld);
+	if (!bSteppedSlowing)
+	{
+		// (The front hubs with them always: a brake holds a wheel, and what little load a drive wheel may have as it comes
+		// up or down is no hold.)
+		HoldWheels(true);
+	}
 	PhaseLog.Add(FString::Printf(TEXT("        paused by the stick in %s: %s"), *RammpGen1CurbPhaseName(Phase), *StickWhy));
 	UE_LOG(LogRammsRammpGen1Curb, Log, TEXT("%s: curb %s"), *GetNameSafe(GetOwner()), *PhaseLog.Last());
 }
@@ -2873,9 +3130,19 @@ void URammsRammpGen1CurbController::PauseCrossing()
 void URammsRammpGen1CurbController::ResumeCrossing()
 {
 	bStickPaused = false;
+	if (bSteppedSlowing && bBlended)
+	{
+		BlendV = SteppedSlowCmS; // pushed on again while still slowing: on from there
+		bBlendSeeded = true;
+	}
+	bSteppedSlowing = bSteppedSlowing && !bBlended && Phase == ERammsRammpGen1CurbPhase::Level;
 	if (!FMath::IsNearlyZero(SavedDriveCmS))
 	{
 		DriveAt(SavedDriveCmS, bSavedDriveWheels, bSavedDriveFront, bSavedDriveApproach);
+		if (bSavedFrontHubs && !bSavedDriveFront)
+		{
+			HoldFrontHubs(true); // (recentring: the hubs hold the chassis while the drive wheels roll)
+		}
 	}
 	else
 	{
@@ -3040,6 +3307,33 @@ void URammsRammpGen1CurbController::StartMove(const TMap<int32, float>& Goals, f
 	SettleLeft = SettleSeconds;
 }
 
+void URammsRammpGen1CurbController::KeepClear(ESupport S)
+{
+	bool bArrived = true;
+	for (int32 Index : LiftsOf(S))
+	{
+		bArrived &= FMath::IsNearlyEqual(Lifts[Index].Cmd, Lifts[Index].Goal, 1.0e-5f);
+	}
+	// (Going down, until it is over the lower level.)
+	if (bArrived && (bClimb || LaggingAlong(S) < 5.0f))
+	{
+		RaisedFurther(S);
+	}
+}
+
+bool URammsRammpGen1CurbController::RaisedFurther(ESupport S)
+{
+	const float Gap = LowGap(S, FMath::Max(NearZ, FarZ));
+	if (Gap >= Config.BlendClearCm)
+	{
+		return false;
+	}
+	const float Lift = FMath::Abs(StepCm) + Config.ClearanceCm - CrossingHeightCm;
+	const float Top = FMath::Min(RammpGen1CurbTable(TableOf(S)).MaxHeight() - 0.02f, Lift + RammpGen1CurbMostFurtherUpCm);
+	const float Cmd = CmdHeight(S);
+	return Cmd < Top - 0.05f && StartHeights({ { S, FMath::Min(Top, Cmd + Config.BlendClearCm + 0.3f - Gap) } }, 0.2f);
+}
+
 bool URammsRammpGen1CurbController::StartHeights(const TArray<TPair<ESupport, float>>& HeightsCm, float SettleSeconds)
 {
 	TMap<int32, float> Goals;
@@ -3075,11 +3369,29 @@ bool URammsRammpGen1CurbController::Moving() const
 	return false;
 }
 
+bool URammsRammpGen1CurbController::FrontArmWaits() const
+{
+	const FBlendTouch& T = BlendTouch[static_cast<int32>(ESupport::Front)];
+	// (With its drive wheels come to where they wait for these to be down, it rolls no further.)
+	if (!bBlended || bClimb || !IsCrossing() || !T.bActive || T.bPreload || LeadingAlong(ESupport::Drive) > -RammpGen1CurbDriveDownStopCm - 2.0f)
+	{
+		return false;
+	}
+	const float Past = LaggingAlong(ESupport::Front) - Config.FrontOmniRadiusCm;
+	return -LowGap(ESupport::Front, NearZ) > RammpGen1CurbFrontDownPerCm * FMath::Max(0.0f, Past - RammpGen1CurbFrontDownFromCm);
+}
+
 void URammsRammpGen1CurbController::StepLifts(float Dt)
 {
-	bool bReached = true;
+	bool	   bReached = true;
+	const bool bFrontWaits = FrontArmWaits();
 	for (FLift& L : Lifts)
 	{
+		if (bFrontWaits && &L == &Lifts[FrontArmLift])
+		{
+			bReached = false;
+			continue;
+		}
 		L.Cmd += FMath::Clamp(L.Goal - L.Cmd, -L.Rate * Dt, L.Rate * Dt);
 		bReached &= FMath::IsNearlyEqual(L.Cmd, L.Goal, 1.0e-5f);
 	}
@@ -3093,7 +3405,18 @@ void URammsRammpGen1CurbController::StepLifts(float Dt)
 		// its wheels go down), no faster than the lift can move (not the last move's rate, which a short move
 		// leaves near zero) and inside the motor's range.
 		const float MaxStep = Lifts[RearLiftLift].MaxRate * Dt;
-		RearTrimRad += FMath::Clamp(Config.LevelGain * PitchRad() * Dt, -MaxStep, MaxStep);
+		// (To lie along the road, not level against its grade: that hung the drive wheels clear of it, and the robot rolled
+		// off down it.)
+		float Trim = FMath::Clamp(Config.LevelGain * (PitchRad() - GroundPitchRad) * Dt, -MaxStep, MaxStep);
+		if (Trim < 0.0f && LaggingAlong(ESupport::Rear) > 0.0f)
+		{
+			// Nose down, all across: the rear's wheels are drawn up to bring its tail down -- which they do while they carry
+			// it. With its centre of mass between its drive and front wheels (the translators aft) they only leave the
+			// ground, for it to fall back onto as the translators come forward: so no further up than
+			// RammpGen1CurbRearHangsCm off where they came to stand. (Before they cross they are to go up, and may.)
+			Trim *= FMath::Clamp(1.0f - (RearGapCm() - RearStoodAtCm) / RammpGen1CurbRearHangsCm, 0.0f, 1.0f);
+		}
+		RearTrimRad += Trim;
 		FRammsMotorSpec Spec;
 		if (Base->GetMotorSpec(Config.RearLift, Spec) && Spec.ControlRange.X < Spec.ControlRange.Y)
 		{
@@ -3112,7 +3435,11 @@ void URammsRammpGen1CurbController::StartTouchdown(ESupport Support, float Level
 	TouchSupport = Support;
 	TouchLevelZ = LevelZ;
 	TouchStage = 0;
-	TouchTargetCm = TouchPlanCm = HeightNow(Support) - TouchGap(Support, LevelZ); // lowered by the measured gap
+	TouchLowestGapCm = 1.0e9f;
+	TouchHeightAtLowestCm = 0.0f;
+	StandsAboveCm[static_cast<int32>(Support)] = 0.0f;
+	// Lowered by the measured gap (no higher than it can go: drawn up as far as that, and by the numbers in the ground).
+	TouchTargetCm = TouchPlanCm = FMath::Min(HeightNow(Support) - TouchGap(Support, LevelZ), RammpGen1CurbTable(TableOf(Support)).MaxHeight() - 0.01f);
 	if (!StartHeights({ { Support, TouchTargetCm } }, 0.3f))
 	{
 		Finish(true, Status);
@@ -3125,7 +3452,9 @@ bool URammsRammpGen1CurbController::StepTouchdown(float Dt)
 	{
 		return false;
 	}
-	const float G = TouchGap(TouchSupport, TouchLevelZ);
+	float	   G = 0.0f;
+	bool	   bOne = false;
+	const bool bStands = FeelForGround(TouchSupport, TouchLevelZ, TouchLowestGapCm, TouchHeightAtLowestCm, G, bOne);
 	if (TouchStage == 0)
 	{
 		if (G <= Config.TouchToleranceCm)
@@ -3134,7 +3463,7 @@ bool URammsRammpGen1CurbController::StepTouchdown(float Dt)
 			TouchStage = 1;
 			FString		Why;
 			float		Angle = 0.0f;
-			const float Target = HeightNow(TouchSupport) - Config.TouchPreloadCm;
+			const float Target = HeightNow(TouchSupport) - FMath::Max(0.0f, Config.TouchPreloadCm - (bStands ? RammsRammpGen1Curb::StandsAfterCm : 0.0f));
 			if (AngleFor(TouchSupport, Target, Angle, Why))
 			{
 				StartHeights({ { TouchSupport, Target } }, 1.0f);
@@ -3207,13 +3536,15 @@ void URammsRammpGen1CurbController::HoldWheels(bool bFrontHubsToo)
 	{
 		for (FName M : { Config.FrontOmniLeft, Config.FrontOmniRight })
 		{
-			Base->ClearMotorVelocityCommand(M);
 			if (bFrontHubsToo)
 			{
+				// (Not cleared first: its speed loop goes on from the torque it holds the robot with. From none, the robot
+				// rolled off down a grade until the loop had wound up again.)
 				Base->SetMotorVelocityCommand(M, 0.0f);
 			}
 			else
 			{
+				Base->ClearMotorVelocityCommand(M);
 				Base->SetMotorCommand(M, 0.0f); // freewheel
 			}
 		}
@@ -3280,14 +3611,12 @@ bool URammsRammpGen1CurbController::SurfaceZ(const FVector& At, float& OutZ) con
 	{
 		return false;
 	}
-	FCollisionQueryParams Params(SCENE_QUERY_STAT(RammsRammpGen1Curb), false, GetOwner());
-	// Nor what it carries on actors of its own (the rider): a look from behind the drive wheels passes under the
-	// rider's feet, which are not the ground.
-	TArray<AActor*> Carried;
-	GetOwner()->GetAttachedActors(Carried, true, true);
-	Params.AddIgnoredActors(Carried);
-	FHitResult Hit;
-	if (!World->LineTraceSingleByChannel(Hit, At + FVector(0, 0, 60), At - FVector(0, 0, 120), ECC_Visibility, Params))
+	// (Nor what it carries on actors of its own, the rider: a look from behind the drive wheels passes under the
+	// rider's feet, which are not the ground.)
+	const RammsCurb::FSurfaceTraceBatch Batch(SurfaceTraceParams, GetOwner());
+	FHitResult							Hit;
+	if (!SurfaceTraceParams
+		|| !World->LineTraceSingleByChannel(Hit, At + FVector(0, 0, 60), At - FVector(0, 0, 120), ECC_Visibility, *SurfaceTraceParams))
 	{
 		return false;
 	}
@@ -3334,21 +3663,82 @@ float URammsRammpGen1CurbController::Radius(ESupport S) const
 																				   : Config.RearOmniRadiusCm;
 }
 
-float URammsRammpGen1CurbController::TouchGap(ESupport S, float LevelZ) const
+float URammsRammpGen1CurbController::LandingWindowCm(float PastEdgeCm) const
+{
+	return FMath::Abs(StepCm) + 0.2f * FMath::Max(0.0f, PastEdgeCm);
+}
+
+void URammsRammpGen1CurbController::ReadGroundPitch()
+{
+	const FVector Front = 0.5 * (BodyPos(Config.FrontOmniLeftBody) + BodyPos(Config.FrontOmniRightBody));
+	const FVector Rear = 0.5 * (BodyPos(Config.RearOmniLeftBody) + BodyPos(Config.RearOmniRightBody));
+	float		  FrontZ = 0.0f, RearZ = 0.0f;
+	const float	  Length = static_cast<float>(FVector::Dist2D(Front, Rear));
+	const bool	  bRead = Length > 1.0f && SurfaceZ(Front, FrontZ) && SurfaceZ(Rear, RearZ);
+	const float	  Pitch = bRead ? FMath::Atan2(FrontZ - RearZ, Length) : 0.0f;
+	GroundPitchRad = FMath::Abs(Pitch) <= FMath::DegreesToRadians(RammpGen1CurbMostGradeDeg) ? Pitch : 0.0f;
+	RearStoodAtCm = RearGapCm();
+}
+
+float URammsRammpGen1CurbController::RearGapCm() const
+{
+	float Highest = -TNumericLimits<float>::Max(), Ground = 0.0f;
+	for (const FName Name : { Config.RearOmniLeftBody, Config.RearOmniRightBody })
+	{
+		const FVector Hub = BodyPos(Name);
+		if (!SurfaceZ(Hub, Ground))
+		{
+			return 0.0f;
+		}
+		Highest = FMath::Max(Highest, static_cast<float>(Hub.Z) - Config.RearOmniRadiusCm - Ground);
+	}
+	return Highest;
+}
+
+float URammsRammpGen1CurbController::TouchGap(ESupport S, float LevelZ, float* OutLower) const
 {
 	const FName Left = S == ESupport::Drive ? Config.DriveWheelLeftBody : S == ESupport::Front ? Config.FrontOmniLeftBody
 																							   : Config.RearOmniLeftBody;
 	const FName Right = S == ESupport::Drive ? Config.DriveWheelRightBody : S == ESupport::Front ? Config.FrontOmniRightBody
 																								 : Config.RearOmniRightBody;
-	float		Highest = -TNumericLimits<float>::Max();
+	float		Highest = -TNumericLimits<float>::Max(), Lowest = TNumericLimits<float>::Max();
 	for (const FName Name : { Left, Right })
 	{
 		const FVector Hub = BodyPos(Name);
 		float		  Ground = 0.0f;
 		const bool	  bFound = SurfaceZ(Hub, Ground);
-		Highest = FMath::Max(Highest, RammsRammpGen1Curb::WheelGapOverGround(static_cast<float>(Hub.Z) - Radius(S), bFound, Ground, LevelZ, StepCm));
+		const float	  Gap = RammsRammpGen1Curb::WheelGapOverGround(static_cast<float>(Hub.Z) - Radius(S), bFound, Ground, LevelZ, LandingWindowCm(Along(Hub)));
+		Highest = FMath::Max(Highest, Gap);
+		Lowest = FMath::Min(Lowest, Gap);
+	}
+	if (OutLower)
+	{
+		*OutLower = Lowest;
 	}
 	return Highest;
+}
+
+bool URammsRammpGen1CurbController::FeelForGround(ESupport S, float LevelZ, float& LowestGapCm, float& HeightAtLowestCm, float& OutGapCm, bool& bOutOneStands, bool bEnded)
+{
+	float&		Above = StandsAboveCm[static_cast<int32>(S)];
+	float		Lower = 0.0f;
+	const float Higher = TouchGap(S, LevelZ, &Lower);
+	const bool	bGoneOn = RammsRammpGen1Curb::StandsOnHigherGround(Lower, HeightNow(S), LowestGapCm, HeightAtLowestCm, bEnded ? 0.2f : RammsRammpGen1Curb::StandsAfterCm);
+	Above = FMath::Min(Above, FMath::Max(0.0f, Lower)); // (lower than where it stood, it did not stand there)
+	OutGapCm = Higher - Above;
+	bOutOneStands = bGoneOn;
+	bool bLoaded = true;
+	if (Above > 0.0f || Lower <= 0.1f || !bGoneOn || (S == ESupport::Drive && ReadDriveWheelLoads(bLoaded) && !bLoaded))
+	{
+		return false;
+	}
+	Above = Lower;
+	OutGapCm -= Above;
+	PhaseLog.Add(FString::Printf(TEXT("        the %s stand %.1f cm above where the ground was measured"),
+		S == ESupport::Drive ? TEXT("drive wheels") : S == ESupport::Front ? TEXT("front omni wheels")
+																		   : TEXT("rear omni wheels"),
+		Above));
+	return true;
 }
 
 const FRammsRammpGen1SupportTable& URammsRammpGen1CurbController::TableOf(ESupport S) const
@@ -3381,26 +3771,39 @@ bool URammsRammpGen1CurbController::IsCrossing() const
 	return Phase != ERammsRammpGen1CurbPhase::Idle && Phase != ERammsRammpGen1CurbPhase::Done && Phase != ERammsRammpGen1CurbPhase::Aborted;
 }
 
+bool URammsRammpGen1CurbController::ReadDriveWheelLoads(bool& bOutLoaded) const
+{
+	const FName			Wheels[2] = { Config.DriveLeft, Config.DriveRight };
+	FRammsGroundSupport Ground;
+	if (!Base || !Base->GetGroundSupport(Wheels, 0.1f, Ground) || Ground.Wheels.Num() != 2 || !(Ground.MassKg > 0.0f))
+	{
+		return false;
+	}
+	const double Share = 0.05 * Ground.MassKg * 9.81;
+	bOutLoaded = Ground.Wheels[0].bBearing && Ground.Wheels[0].NormalForceN > Share && Ground.Wheels[1].bBearing && Ground.Wheels[1].NormalForceN > Share;
+	return true;
+}
+
+bool URammsRammpGen1CurbController::DriveWheelsBearNothing() const
+{
+	bool bLoaded = true;
+	return ReadDriveWheelLoads(bLoaded) && !bLoaded;
+}
+
 bool URammsRammpGen1CurbController::DriveWheelsLoaded()
 {
 	// Read from the robot where the backend says what it stands on: each drive wheel bearing a twentieth of its weight
 	// or more -- however the wheels came down (set down by hand with the lift controls, at a rate this tick never saw
 	// them touch at).
-	if (Base)
+	if (bool bLoaded = false; ReadDriveWheelLoads(bLoaded))
 	{
-		const FName			Wheels[2] = { Config.DriveLeft, Config.DriveRight };
-		FRammsGroundSupport Ground;
-		if (Base->GetGroundSupport(Wheels, 0.1f, Ground) && Ground.Wheels.Num() == 2 && Ground.MassKg > 0.0f)
-		{
-			const double Share = 0.05 * Ground.MassKg * 9.81;
-			return Ground.Wheels[0].bBearing && Ground.Wheels[0].NormalForceN > Share && Ground.Wheels[1].bBearing && Ground.Wheels[1].NormalForceN > Share;
-		}
+		return bLoaded;
 	}
 	// Else each on the ground under it and lowered on past where it first met it by half the preload: carrying load,
 	// not hovering a few millimetres over it.
 	const FName								Wheels[2] = { Config.DriveWheelLeftBody, Config.DriveWheelRightBody };
 	const int32								Elevators[2] = { ElevatorL, ElevatorR };
-	const RammsRammpGen1Curb::FSupportTable Table = RammpGen1CurbTable(Config.DriveTable);
+	const RammsRammpGen1Curb::FSupportTableView Table = RammpGen1CurbTable(Config.DriveTable);
 	bool									bLoaded = true;
 	for (int32 i = 0; i < 2; ++i)
 	{
@@ -3443,6 +3846,15 @@ bool URammsRammpGen1CurbController::CheckRearLift(FString& OutWhy, bool& bOutDri
 	RammsRammpGen1Curb::FRearLiftCheck Check;
 	const FName						   Wheels[2] = { Config.DriveWheelLeftBody, Config.DriveWheelRightBody };
 	bOutDriveAbove = false;
+	// What they were found to stand above the ground as measured, allowed for while they still do: no more than the lower
+	// one is up now, and nothing where the robot reads that they carry no load.
+	float Above = StandsAboveCm[static_cast<int32>(ESupport::Drive)];
+	if (bool bLoaded = true; Above > 0.0f)
+	{
+		float Lower = 0.0f;
+		TouchGap(ESupport::Drive, FarZ, &Lower);
+		Above = ReadDriveWheelLoads(bLoaded) && !bLoaded ? 0.0f : FMath::Min(Above, FMath::Max(0.0f, Lower));
+	}
 	for (int32 i = 0; i < 2; ++i)
 	{
 		const FVector Hub = BodyPos(Wheels[i]);
@@ -3450,12 +3862,12 @@ bool URammsRammpGen1CurbController::CheckRearLift(FString& OutWhy, bool& bOutDri
 		Check.PastEdgeCm[i] = Along(Hub);
 		Check.bGroundFound[i] = SurfaceZ(Hub, Ground);
 		Check.GroundCm[i] = Ground - FarZ;
-		Check.GapCm[i] = static_cast<float>(Hub.Z) - Config.DriveWheelRadiusCm - FarZ;
+		Check.GapCm[i] = static_cast<float>(Hub.Z) - Config.DriveWheelRadiusCm - FarZ - Above;
 		// As a touchdown measures it (the ground under the wheel within half the step, else the far level): a trace
 		// into a drain is not ground the wheel could be pressed down onto.
-		bOutDriveAbove |= RammsRammpGen1Curb::WheelGapOverGround(Check.GapCm[i], Check.bGroundFound[i], Check.GroundCm[i], 0.0f, StepCm) > Config.TouchToleranceCm;
+		bOutDriveAbove |= RammsRammpGen1Curb::WheelGapOverGround(Check.GapCm[i], Check.bGroundFound[i], Check.GroundCm[i], 0.0f, LandingWindowCm(Check.PastEdgeCm[i])) > Config.TouchToleranceCm;
 	}
-	Check.StepCm = StepCm;
+	Check.StepCm = LandingWindowCm(FMath::Min(Check.PastEdgeCm[0], Check.PastEdgeCm[1]));
 	Check.TouchToleranceCm = Config.TouchToleranceCm;
 	Check.PreloadCm = Config.TouchPreloadCm;
 	Check.TranslatorCm[0] = Base->GetMotorValue(Config.TranslatorLeft);
@@ -3733,7 +4145,7 @@ float URammsRammpGen1CurbController::HeightNow(ESupport S) const
 
 bool URammsRammpGen1CurbController::AngleFor(ESupport S, float HeightCm, float& OutAngle, FString& OutWhy) const
 {
-	const RammsRammpGen1Curb::FSupportTable T = RammpGen1CurbTable(TableOf(S));
+	const RammsRammpGen1Curb::FSupportTableView T = RammpGen1CurbTable(TableOf(S));
 	if (T.AngleFor(HeightCm, OutAngle))
 	{
 		return true;
@@ -3850,13 +4262,13 @@ void URammsRammpGen1CurbController::HoldFrontHubs(bool bHold)
 	}
 	for (FName M : { Config.FrontOmniLeft, Config.FrontOmniRight })
 	{
-		Base->ClearMotorVelocityCommand(M);
 		if (bHold)
 		{
-			Base->SetMotorVelocityCommand(M, 0.0f);
+			Base->SetMotorVelocityCommand(M, 0.0f); // (from the torque it has: HoldWheels)
 		}
 		else
 		{
+			Base->ClearMotorVelocityCommand(M);
 			Base->SetMotorCommand(M, 0.0f); // freewheel
 		}
 	}

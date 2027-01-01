@@ -16,6 +16,7 @@ class URammsRobotBaseComponent;
 class USceneComponent;
 class UCanvas;
 class APlayerController;
+struct FCollisionQueryParams;
 /** The automation tests' way to the controller's private steps (a crossing committed, begun and ended), which no
  *  public call reaches without a whole crossing run in a simulator. Defined only in the plugin's own tests. */
 struct FRammsRammpGen1CurbTestAccess;
@@ -214,9 +215,11 @@ struct RAMMSCORE_API FRammsRammpGen1CurbConfig
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb|Crossing", meta = (ClampMin = "10.0"))
 	float ScanAheadCm = 150.0f;
 	/** The most the curb's edge may be off square to the heading (deg). Each pair of wheels goes over it together, so
-	 *  the further off square, the further the leading wheel of a pair has gone before the other reaches it. */
+	 *  the further off square, the further the leading wheel of a pair has gone before the other reaches it: from 8 deg on
+	 *  the front omni wheels are not yet far enough over a low curb to be set down when the drive wheels must stop for
+	 *  it. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curb|Crossing", meta = (ClampMin = "0.0", ClampMax = "45.0"))
-	float MaxApproachDeg = 10.0f;
+	float MaxApproachDeg = 7.0f;
 	/** The sprung rear's lift is trimmed against the chassis's pitch while its wheels are down (rad/s per
 	 *  rad of pitch), no faster than RearLiftSpeedDegS. It has to level the chassis while the translators
 	 *  re-centre after a climb, or the rear sags as the drive wheels move forward and the frame meets the curb. */
@@ -473,6 +476,10 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Ramms|Curb")
 	FRammsRammpGen1CurbStats GetStats() const;
 
+	/** What the last crossing (or the one under way) did, step by step, as it was logged. */
+	UFUNCTION(BlueprintPure, Category = "Ramms|Curb")
+	TArray<FString> GetPhaseLog() const { return PhaseLog; }
+
 	/** The curb ahead's step (cm, positive up) and the crossing height the last start chose. */
 	UFUNCTION(BlueprintPure, Category = "Ramms|Curb")
 	void GetCrossing(float& OutStepCm, float& OutCrossingHeightCm) const
@@ -592,6 +599,8 @@ private:
 
 	// The rider's stick (Stick) and curb assist (Assist).
 	bool  StepStick(float Dt, bool& bOutPaused); // false: the rider cancelled the crossing
+	/** Slowing to rest (bSteppedSlowing): a tick of it, the wheels held once it is there. */
+	void  StepSlowing(float Dt);
 	void  PauseCrossing();
 	void  ResumeCrossing();
 	void  CancelByRider(const FString& Why);
@@ -603,6 +612,11 @@ private:
 	// Primitives: lift moves (synchronised ramps), touchdowns, driving.
 	void StartMove(const TMap<int32, float>& Goals, float SettleSeconds);
 	bool StartHeights(const TArray<TPair<ESupport, float>>& HeightsCm, float SettleSeconds);
+	/** A lifted pair whose move has ended short of clear of the upper level -- the lifts that carry the robot meanwhile have
+	 *  sagged (a heavy rider, a grade) -- sent on up by what is wanting. False: it is clear, or has no further to go. */
+	bool RaisedFurther(ESupport S);
+	/** That, for a lifted pair on its way across in the stepped style: as the robot rolls on downhill its chassis sinks. */
+	void KeepClear(ESupport S);
 	bool Moving() const;
 	void StartTouchdown(ESupport Support, float LevelZ);
 	bool StepTouchdown(float Dt);
@@ -614,17 +628,26 @@ private:
 	void StowArm();				   // arm.stow, and the arm's rate axes gathered for HoldArm
 	void HoldArm();				   // those axes at rest under this controller's source: no operator input moves the arm
 	bool SwitchedToByHand() const; // activated by a switch from another mode, not as the initial mode
+	/** The front omni wheels on their way down off an edge, and it has not rolled far enough on for them to go lower. */
+	bool FrontArmWaits() const;
 	void StepLifts(float Dt);
 
 	// Sensing.
 	USceneComponent*				   Body(FName Name) const;
 	FVector							   BodyPos(FName Name) const;
 	bool							   SurfaceZ(const FVector& At, float& OutZ) const;
+	/** What the batch of traces under way passes through (RammsCurb::FSurfaceTraceBatch); null outside one. */
+	mutable const FCollisionQueryParams* SurfaceTraceParams = nullptr;
 	float							   Along(const FVector& P) const;  // past the edge, square to it (cm, negative before it)
 	float							   LaggingAlong(ESupport S) const; // the pair's hub further back
 	float							   LeadingAlong(ESupport S) const; // the pair's hub further on
 	float							   Radius(ESupport S) const;
-	float							   TouchGap(ESupport S, float LevelZ) const; // the higher wheel's bottom above the ground under its hub
+	/** The higher wheel's bottom above the ground under its hub; OutLower, the lower wheel's. */
+	float TouchGap(ESupport S, float LevelZ, float* OutLower = nullptr) const;
+	/** A touchdown's look: the higher wheel's gap, StandsAboveCm read off the lower one as it comes to stand (true: that
+	 *  has just been, by the lift having gone on; once its move has ended, less far on will do).
+	 *  bOutOneStands: the lower one does, by the same. */
+	bool							   FeelForGround(ESupport S, float LevelZ, float& LowestGapCm, float& HeightAtLowestCm, float& OutGapCm, bool& bOutOneStands, bool bEnded = false);
 	float							   HeightNow(ESupport S) const;			// its table height at the joint's angle
 	float							   PitchRad() const;					// positive nose up
 	float							   ComAheadOfAxleCm() const;
@@ -634,6 +657,10 @@ private:
 	float							   TranslatorReachCm() const;
 	bool							   IsCrossing() const;
 	bool							   DriveWheelsLoaded();	   // both down on the ground under them, taking load
+	/** Whether both bear load, where the backend says what the robot stands on (false: it does not say). */
+	bool ReadDriveWheelLoads(bool& bOutLoaded) const;
+	/** The backend says that they do not both. */
+	bool							   DriveWheelsBearNothing() const;
 	bool							   FrontOffGround() const; // both front omni wheels clear of the ground under them
 	void							   StopLevelling();		   // the rear's levelling trim into its lift's command, and off
 
@@ -710,6 +737,7 @@ private:
 		bool  bPreload = false; // contact made: on past it by the preload
 		float LevelZ = 0.0f;
 		float PlanCm = 0.0f; // the support's height for contact, as measured when it began
+		float LowestGapCm = 1.0e9f, HeightAtLowestCm = 0.0f; // RammsRammpGen1Curb::StandsOnHigherGround's
 	};
 	/** What the rolling speed law held to on a tick (the debug view's: SpeedSetBy). */
 	enum class EBlendSpeed : uint8
@@ -810,11 +838,23 @@ private:
 	float PhaseSeconds = 0.0f;
 	bool  bLevel = false; // trim the rear lift against the pitch
 	float RearTrimRad = 0.0f;
+	/** How the road lies along the robot (rad, nose up), as read with all of it on the near level and then on the far:
+	 *  what the chassis is trimmed to. */
+	float GroundPitchRad = 0.0f;
+	/** The rear pair's gap over the ground as measured (cm, the higher wheel's), and what it was as that was read, standing:
+	 *  how far off it is, measured a little wrong or not, is the difference. */
+	float RearGapCm() const;
+	float RearStoodAtCm = 0.0f;
+	void  ReadGroundPitch();
+	/** Twice how far (cm) off the level a wheel comes down to the ground under it may be, that far past the edge: half the
+	 *  step, and more for a road that rises or falls. */
+	float LandingWindowCm(float PastEdgeCm) const;
 
 	// The rolling crossing.
 	bool		bBlended = false; // this crossing rolls (Style Blended, the front omni wheels powered)
 	EPair		PairState[3] = { EPair::Near, EPair::Near, EPair::Near };
 	FBlendTouch BlendTouch[3];
+	float		StandsAboveCm[3] = {}; // how far above the ground as measured each pair was found to stand (0: on it)
 	bool		bRaised = false;	 // the chassis at its crossing height
 	bool		bDriveFree = false;	 // the drive wheels freewheel: their arms are lifting them off the ground
 	bool		bPressed = false;	 // the drive wheels have been set down again once
@@ -834,7 +874,8 @@ private:
 	// the chassis' lag (Config.DriveLagSeconds); ChassisRunCmS is the chassis' own speed, tick to tick (cm/s).
 	bool  bBlendSeeded = false;
 	bool  bBlendOnTheMove = false; // begun on the move: its stops are rolled through where their waits will be over in time
-	// A stepped crossing begun on the move: slowing to rest at what the robot stops at (the speed now, cm/s), not yet still.
+	// A stepped crossing begun on the move, or one let go of on the move: slowing to rest at what the robot stops at (the
+	// speed now, cm/s), not yet still.
 	bool  bSteppedSlowing = false;
 	float SteppedSlowCmS = 0.0f;
 	float BlendBrakeCmS2 = 0.0f;
@@ -852,6 +893,7 @@ private:
 	int32	 TouchStage = 0; // 0 lowering to contact, 1 preload, 2 settle
 	float	 TouchTargetCm = 0.0f;
 	float	 TouchPlanCm = 0.0f; // the first target: the search goes no more than 4 cm past it
+	float	 TouchLowestGapCm = 1.0e9f, TouchHeightAtLowestCm = 0.0f; // RammsRammpGen1Curb::StandsOnHigherGround's
 
 	// Driving (cm/s along the heading; 0 holds).
 	float		  DriveCmS = 0.0f;

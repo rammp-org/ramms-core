@@ -35,6 +35,7 @@ public:
       body(index);
     }
   }
+  bool one_by_one() const override { return true; }
   std::shared_ptr<Job> start(std::function<void()> work) override {
     return std::make_shared<Later>(std::move(work));
   }

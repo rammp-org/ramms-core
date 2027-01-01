@@ -98,6 +98,32 @@ double FourBarTable::x_at(double height) const { return interpolate(x_cm_, heigh
 
 double FourBarTable::crank_at(double height) const { return interpolate(crank_, height); }
 
+FourBarLookup::FourBarLookup(const FourBarTable &table, const std::vector<double> &values) {
+  const std::vector<double> &z = table.z_cm_;
+  const int spans = count(z) - 1;
+  if (spans < 1 || spans > std::numeric_limits<std::uint16_t>::max() || !table.is_whole() ||
+      !std::is_sorted(z.begin(), z.end()) || !(z.back() - z[0] > 1e-6)) {
+    return;
+  }
+  spans_.resize(spans + 1);
+  for (int s = 0; s <= spans; ++s) {
+    const int next = min(s + 1, spans);
+    spans_[s] = {z[s], values[s], z[next] - z[s], values[next] - values[s]};
+  }
+  const int parts = 2 * spans;
+  per_cm_ = parts / (z.back() - z[0]);
+  // (One more part: a height just under the last may be reckoned into it.)
+  first_.resize(parts + 1);
+  for (int part = 0, at = 0; part <= parts; ++part) {
+    while (at < spans - 1 && z[at + 1] <= z[0] + part / per_cm_) {
+      ++at;
+    }
+    first_[part] = static_cast<std::uint16_t>(at);
+  }
+  z_least_ = z[0];
+  z_most_ = z.back();
+}
+
 // --- 5-bar grid ----------------------------------------------------------------
 
 void FiveBarGrid::build(const std::function<bool(double x, double z)> &reachable,

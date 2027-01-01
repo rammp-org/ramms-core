@@ -85,6 +85,11 @@ constexpr Real kTiltArrivedRateDegPerSec = 0.5;
  *  was a millimetre, and a raised leg's crank dropped by it at once). */
 constexpr Real kReleaseDoneDeg = 0.001;
 constexpr Real kReleaseDoneCm = 0.001;
+/** ...with no leg further than this (cm) off its baseline: what is left is dropped in one step. */
+constexpr Real kReleaseDropCm = 0.01;
+/** A wheel the robot has stood on from the start is one it carries once it has borne nothing for this
+ *  long (s). */
+constexpr Real kStoodOnClearSeconds = 0.3;
 /** A closed-loop release that has not brought the wanted tilt to the
  *  ground's in this long (s) finishes open loop. */
 constexpr Real kReleaseMaxSeconds = 6.0;
@@ -156,6 +161,18 @@ constexpr int kAdoptPasses = 4;
  *  low-passed over this long (s): a joint's standing shortfall under the
  *  load, not what a leg on the move is behind by for a moment. */
 constexpr Real kSagFilterSeconds = 1.0;
+/** ... of a stance that has stood still for this long (s): no baseline moving
+ *  faster than this (cm/s). */
+constexpr Real kSagStillSeconds = 0.5;
+constexpr Real kSagStillCmS = 0.1;
+/** With the attitude lost for good (Tuning::measurement_loss_seconds), the
+ *  correction is held for this much further travel (cm) and then let go. */
+constexpr Real kLostTravelCm = 50.0;
+/** How the robot's speed changes -- whether it is being braked, or driven off
+ *  hard -- is read over this long (s), whatever the tick: from one tick to the
+ *  next a ripple of a few cm/s in the speed is 480 cm/s^2 at 240 ticks a second,
+ *  and the ground's own turning was taken for the body's. (One tick's at 16.) */
+constexpr Real kSpeedChangeSeconds = 0.0625;
 /** A release's walk to the stance waits while the ground itself is
  *  turning under the robot faster than this (deg/s, the speed cap's own
  *  reading of it): one deliberate change of the rider's attitude at a
@@ -935,4 +952,21 @@ inline Real plane_rise(const Vec2 &xy, bool roll, const Vec2 &deg) {
   const Real pitch = xy.x() * tan(deg_to_rad(deg.x()));
   return roll ? pitch + xy.y() * tan(deg_to_rad(deg.y())) : pitch;
 }
+
+/** plane_rise for many points of one plane, the same to the last bit: its two tangents, which are
+ *  most of what a point costs, taken once. */
+class PlaneRise {
+public:
+  explicit PlaneRise(const Vec2 &deg)
+      : pitch_(tan(deg_to_rad(deg.x())))
+      , roll_(tan(deg_to_rad(deg.y()))) {}
+  Real operator()(const Vec2 &xy, bool roll) const {
+    const Real pitch = xy.x() * pitch_;
+    return roll ? pitch + xy.y() * roll_ : pitch;
+  }
+
+private:
+  Real pitch_;
+  Real roll_;
+};
 } // namespace rammp::level

@@ -35,6 +35,8 @@
 #include "RammsRammpGen1CurbController.h"
 #include "RammsRobotCameraComponent.h"
 
+#include <limits>
+
 #if WITH_DEV_AUTOMATION_TESTS
 
 namespace RammsStopBaseTests
@@ -1323,6 +1325,35 @@ bool FRammsStopBaseFallbackServos::RunTest(const FString& Parameters)
 // where it is left out; an action of it left reading back; a stop on the carrier not closing a carried actor's own
 // surface; the controls a stop leaves usable (a contributor's AllowsControlWhileStopped) refused, or the others let
 // through.
+// Catches: a value that is no number taken as full travel (clamped to a range, it comes out at the range's end): a wheel
+// or a stick told it ran away.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopSurfaceNoNumber, "Ramms.Stop.Surface.NoNumberIsNoPush", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsStopSurfaceNoNumber::RunTest(const FString& Parameters)
+{
+	using namespace RammsStopBaseTests;
+	FStopRig Rig(/*bWithSurface=*/true);
+	if (!Rig.IsReady() || !Rig.Surface)
+	{
+		AddError(TEXT("the rig did not come up"));
+		return false;
+	}
+	URammsRobotControlSurfaceComponent& S = *Rig.Surface;
+	const FName							WheelAxis(*FString::Printf(TEXT("motor.%s"), *WheelL.ToString()));
+	const FName							HingeAxis(*FString::Printf(TEXT("motor.%s"), *Hinge.ToString()));
+	for (const float None : { std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity() })
+	{
+		float Target = -1.0f;
+		TestTrue(TEXT("a wheel driven"), S.SetControl(WheelAxis, 10.0f, ERammsControlSource::Script));
+		TestTrue(TEXT("...is at that"), S.GetControlTarget(WheelAxis, Target) && Target == 10.0f);
+		S.SetControl(WheelAxis, None, ERammsControlSource::Script);
+		TestTrue(TEXT("told no number: let go"), S.GetControlTarget(WheelAxis, Target) && Target == 0.0f);
+		TestTrue(TEXT("a joint sent somewhere"), S.SetControl(HingeAxis, 0.5f, ERammsControlSource::Script));
+		TestFalse(TEXT("told no number: refused"), S.SetControl(HingeAxis, None, ERammsControlSource::Script));
+		TestTrue(TEXT("...and where it was sent"), S.GetControlTarget(HingeAxis, Target) && Target == 0.5f);
+	}
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsStopSurfaceSwitches, "Ramms.Stop.Surface.WhatIsPublishedAndWhatAStopLeavesUsable", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FRammsStopSurfaceSwitches::RunTest(const FString& Parameters)
 {

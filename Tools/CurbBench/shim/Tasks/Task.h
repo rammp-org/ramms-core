@@ -1,5 +1,10 @@
 #pragma once
 #include "CoreMinimal.h"
+#include "HAL/PlatformTime.h"
+
+/** How long (s, by the program's clock) work takes that was launched: until then it says that it is not done. */
+inline double GShimTaskSeconds = 0.0;
+
 namespace UE::Tasks
 {
 	enum class ETaskPriority
@@ -18,13 +23,21 @@ namespace UE::Tasks
 	{
 	public:
 		bool IsValid() const { return Fn != nullptr || Result.has_value(); }
-		/** Asked whether it is done, it is: it is done then. */
+		/** Asked whether it is done, it is: it is done then. (But for the time it is to take.) */
 		bool IsCompleted() const
+		{
+			if (!Result && GShimTaskSeconds > 0.0 && FPlatformTime::Seconds() < Began + GShimTaskSeconds)
+			{
+				return false;
+			}
+			GetResult();
+			return true;
+		}
+		bool Wait() const
 		{
 			GetResult();
 			return true;
 		}
-		bool Wait() const { return IsCompleted(); }
 		R&	 GetResult() const
 		{
 			if (!Result)
@@ -36,6 +49,7 @@ namespace UE::Tasks
 		}
 		mutable std::function<R()> Fn;
 		mutable std::optional<R>   Result;
+		double					   Began = 0.0;
 	};
 
 	template <typename F>
@@ -43,6 +57,7 @@ namespace UE::Tasks
 	{
 		TTask<std::invoke_result_t<F>> Task;
 		Task.Fn = std::forward<F>(Body);
+		Task.Began = FPlatformTime::Seconds();
 		return Task;
 	}
 

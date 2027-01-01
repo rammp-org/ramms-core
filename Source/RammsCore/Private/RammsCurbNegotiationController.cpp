@@ -10,6 +10,7 @@
 #include "Curb/RammsCurbPlanReplay.h"
 #include "Curb/RammsCurbScope.h"
 #include "Curb/RammsCurbStabilityView.h"
+#include "Curb/RammsSurfaceTraces.h"
 #include "Debug/DebugDrawService.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
@@ -388,6 +389,15 @@ namespace
 	/** Looks again on the approach in a row that find a surface further off
 	 *  than TerrainMismatchCm before the terrain is not as detected. */
 	constexpr int32 LookMismatchLooks = 3;
+	/** ...and how far past the limits a curb is taken on within they may find it: the step (cm), the slopes and the
+	 *  approach (deg). */
+	constexpr float LookAgainStepCm = 1.0f;
+	constexpr float LookAgainDeg = 1.0f;
+	/** After such a look, or one that finds nothing to use, the robot is braked and the next comes this soon (s)... */
+	constexpr double LookInDoubtSeconds = 0.1;
+	/** ...and it is waited for this long (s, the stick held forward) before the terrain is not as detected: somebody
+	 *  passing has gone by then, and the rider has had the time to let go or to pull back. */
+	constexpr double LookDoubtMostSeconds = 2.0;
 
 	/** A leg commanded this far (cm) from where it began has moved. */
 	constexpr float LegMovedCm = 0.05f;
@@ -536,6 +546,7 @@ URammsCurbNegotiationController::URammsCurbNegotiationController()
 	, Telemetry(MakePimpl<rammp::curb::RunTelemetry>())
 	, Drive(MakePimpl<rammp::curb::DriveState>())
 	, Level(MakePimpl<rammp::curb::LevelState>())
+	, MeasureWatch(MakePimpl<rammp::monitor::ReadingWatch>())
 	, Model(MakePimpl<rammp::curb::RobotModel>())
 	, Schedule(MakePimpl<rammp::curb::CurbSchedule>())
 	, FiveBarGrids(MakePimpl<rammp::curb::FiveBarGridCache>())
@@ -2844,6 +2855,9 @@ void URammsCurbNegotiationController::FillPlannerInput(rammp::curb::PlannerInput
 		const double Bottom =
 			State.WheelWorld.Z - Leg.WheelRadiusCm - ActiveTerrain.Near.HeightAt(FVector2D(State.WheelWorld.X, State.WheelWorld.Y));
 		L.off_ground = Bottom > ContactToleranceCm;
+		// (As every tick of the crossing measures it: until the first, which waits for the plan, the raised wheels of a
+		// drive mode read as standing, and as wheels that do not turn.)
+		LegState[i].WheelBottom = static_cast<float>(Bottom);
 		L.max_crank_rate_rad_s = Leg.MaxCrankRateRadS;
 		if (FiveBarGrids && rammp::has(FiveBarGrids->grids, i))
 		{
@@ -4001,7 +4015,8 @@ bool URammsCurbNegotiationController::CheckFeasibility(FRammsCurbProfile Profile
 									: TEXT("braking to rest after the last crossing: try again once stopped");
 		return false;
 	}
-	const bool bFeasible = Tuning.Gait == ERammsCurbGait::PerWheel ? PlanPerWheel(Profile, OutReason) : BuildPlan(Profile, OutReason);
+	const bool bFeasible = Tuning.Gait == ERammsCurbGait::PerWheel ? PlanPerWheel(Profile, OutReason)
+																   : !StickBarsPerAxle(OutReason) && BuildPlan(Profile, OutReason);
 	if (!bFeasible)
 	{
 		Status = OutReason;
@@ -4221,12 +4236,8 @@ bool URammsCurbNegotiationController::BeginNegotiation(FRammsCurbProfile Profile
 	{
 		return BeginPerWheel(Profile, OutReason);
 	}
-	// The per-axle gait does not read the rider's stick: with the stick
-	// required it would cross with no one holding it.
-	if (Stick.bRequired)
+	if (StickBarsPerAxle(OutReason))
 	{
-		OutReason = TEXT("the per-axle gait does not read the rider's stick: not begun with Stick.bRequired (cross per wheel, or turn "
-						 "Stick.bRequired off)");
 		UE_LOG(LogRammsCurb, Warning, TEXT("[Curb] '%s' will not attempt it: %s"), *GetNameSafe(GetOwner()), *OutReason);
 		Status = OutReason;
 		return false;
@@ -4315,6 +4326,11 @@ void URammsCurbNegotiationController::StartCrossingCommon(const FRammsCurbProfil
 	// (Nor the rider's seat it put back: this crossing has the seat now.)
 	bRiderSeatRestored = false;
 	LookMismatches = 0;
+	LookFailures = 0;
+	LookDoubtSeconds = 0.0;
+	LastLookSeconds = -1.0;
+	UnmeasuredSeconds = 0.0f;
+	MeasureWatch->reset();
 	LookMismatchCm = 0.0;
 	PendingRefitCm = FVector2D::ZeroVector;
 	bPendingHeading = false;
@@ -4562,6 +4578,8 @@ bool URammsCurbNegotiationController::StepStick(float DeltaTime, double& OutScal
 	{
 		case rammp::curb::StickAction::GO:
 			OutScale = Decision.scale;
+			// (Held part way, it takes that much longer: the timeouts leave that out as they do a pause.)
+			StickPausedSeconds += DeltaTime * (1.0 - FMath::Clamp(Decision.scale, 0.0, 1.0));
 			StickWhy.Reset();
 			TurnRefused.Reset();
 			return true;
@@ -5198,13 +5216,18 @@ void URammsCurbNegotiationController::Finish(ERammsCurbPhase EndPhase, const FSt
 
 void URammsCurbNegotiationController::StepStopping(float DeltaTime)
 {
-	StopElapsed += DeltaTime;
 	FString Unmeasured;
-	if (!Measure(Unmeasured))
+	if (!MeasureThisTick(DeltaTime, Unmeasured))
 	{
+		StopElapsed += DeltaTime;
 		EndStopping(FString::Printf(TEXT("cannot measure the robot (%s)"), *Unmeasured));
 		return;
 	}
+	if (DeltaTime < 0.0f)
+	{
+		return;
+	}
+	StopElapsed += DeltaTime;
 	if (rammp::curb::over_max_tilt(MeasuredPitchDeg, MeasuredRollDeg, Tuning.MaxTiltDeg))
 	{
 		EndStopping(FString::Printf(TEXT("inclined %.1f deg, over MaxTiltDeg %.1f"), rammp::curb::inclination_deg(MeasuredPitchDeg, MeasuredRollDeg),
@@ -5234,8 +5257,7 @@ void URammsCurbNegotiationController::StepStopping(float DeltaTime)
 		// braking caps; every leg to its target.
 		rammp::curb::ExecMeasure M;
 		ReadLegEfforts(DeltaTime);
-		GatherExecMeasure(DeltaTime, M);
-		M.probes.clear(); // nothing left to check
+		GatherExecMeasure(DeltaTime, M, /*bProbes=*/false); // (nothing left to check)
 		rammp::curb::ExecCommand Cmd;
 		const bool				 bWasSteering = Executor->is_steering();
 		Executor->tick(M, *Level, Cmd);
@@ -6936,11 +6958,8 @@ void URammsCurbNegotiationController::StepPlan(float DeltaTime)
 	// The clocks and the pitch filter take every simulated second, so elapsed
 	// time and the timeouts stay the physics' own; only the ramps are held to
 	// MaxRampStep.
-	Elapsed += DeltaTime;
-	StepElapsed += DeltaTime;
-	const float RampStep = FMath::Min(DeltaTime, MaxRampStep);
-	FString		Unmeasured;
-	if (!Measure(Unmeasured))
+	FString Unmeasured;
+	if (!MeasureThisTick(DeltaTime, Unmeasured))
 	{
 		// Every check below reads the measurement -- tilt, the step timeout,
 		// where each leg is -- and skipping them would leave the wheels rolling
@@ -6949,6 +6968,13 @@ void URammsCurbNegotiationController::StepPlan(float DeltaTime)
 		FaultHard(FString::Printf(TEXT("cannot measure the robot during %s: %s"), *Status, *Unmeasured));
 		return;
 	}
+	if (DeltaTime < 0.0f)
+	{
+		return;
+	}
+	Elapsed += DeltaTime;
+	StepElapsed += DeltaTime;
+	const float RampStep = FMath::Min(DeltaTime, MaxRampStep);
 	// Against the commands that stood over the time just simulated, before
 	// this tick replaces them.
 	const float LegError = AdvanceLegLag(DeltaTime);
@@ -7190,6 +7216,12 @@ bool URammsCurbNegotiationController::StartPerWheelRun(const rammp::curb::Planne
 	{
 		Executor->set_load_caps(CVarRammsCurbLoadCap.GetValueOnGameThread() != 0);
 	}
+	if (bAwaitingPlan && !bPlanningAtRest)
+	{
+		// (Slowed while the plan was made: the speed measured, over the last moments, is behind what it is told by now, and
+		// begun from it the command would jump back up.)
+		M.speed_cm_s = FMath::Min(static_cast<double>(M.speed_cm_s), static_cast<double>(DriveSpeed));
+	}
 	if (!Executor || !Executor->begin(Input, *Schedule, M, RammsCurb::LibOut(OutReason)))
 	{
 		return false;
@@ -7203,15 +7235,7 @@ bool URammsCurbNegotiationController::StartPerWheelRun(const rammp::curb::Planne
 			static_cast<float>(Schedule->planned_crossing_seconds),
 			Schedule->is_valid() ? std::optional<float>(static_cast<float>(Schedule->min_margin)) : std::optional<float>());
 	}
-	// While the far side is unconfirmed the robot may go no further than a
-	// little short of the first lift (the commit point) -- or of the first
-	// wheel the drive stance holds up reaching its window, to be carried over
-	// the edge.
-	PerWheelCommitS = TNumericLimits<double>::Max();
-	for (const rammp::curb::WheelPlan& W : Schedule->wheels)
-	{
-		PerWheelCommitS = FMath::Min(PerWheelCommitS, (W.held_from_start ? W.s_clear : W.s_lift_start) - 5.0);
-	}
+	SetPerWheelCommit();
 	if (PlanLines.Num() == 0 || !PlanLines[0].StartsWith(TEXT("per-wheel gait")))
 	{
 		PlanLines.Insert(TEXT("per-wheel gait"), 0);
@@ -7232,7 +7256,16 @@ bool URammsCurbNegotiationController::StartPerWheelRun(const rammp::curb::Planne
 	return true;
 }
 
-void URammsCurbNegotiationController::GatherExecMeasure(float DeltaTime, rammp::curb::ExecMeasure& Out) const
+void URammsCurbNegotiationController::SetPerWheelCommit()
+{
+	PerWheelCommitS = TNumericLimits<double>::Max();
+	for (const rammp::curb::WheelPlan& W : Schedule->wheels)
+	{
+		PerWheelCommitS = FMath::Min(PerWheelCommitS, (W.held_from_start ? W.s_clear : W.s_lift_start) - 5.0);
+	}
+}
+
+void URammsCurbNegotiationController::GatherExecMeasure(float DeltaTime, rammp::curb::ExecMeasure& Out, bool bProbes) const
 {
 	Out.dt = DeltaTime;
 	Out.origin_xy = RammsCurb::ToLib(ChassisOriginXY);
@@ -7279,7 +7312,7 @@ void URammsCurbNegotiationController::GatherExecMeasure(float DeltaTime, rammp::
 		// The terrain monitor's traces (the executor's runtime checks): straight
 		// down at each of rammp::curb::kProbeAheadCm along the heading from the
 		// wheel's centre, from ProbeAboveCm over it to ProbeBelowCm under it.
-		for (int32 k = 0; k < rammp::curb::kNumProbes; ++k)
+		for (int32 k = 0; bProbes && k < rammp::curb::kNumProbes; ++k)
 		{
 			rammp::curb::TerrainProbe& P = Out.probes.emplace_back();
 			P.leg = i;
@@ -7403,15 +7436,23 @@ void URammsCurbNegotiationController::TakePerWheelReplan()
 		return;
 	}
 	bReplanning = false;
-	if (!Done.is_valid())
+	if (!Done.is_valid() && !(Executor && Executor->has_crossing_begun()))
 	{
 		Finish(ERammsCurbPhase::Faulted, FString::Printf(TEXT("the terrain looked at again cannot be crossed: %s"), *RammsCurb::FromLib(Done.summary)));
 		return;
 	}
 	FString Why;
 	// (Its seat at the height that plan holds, for the executor to run it on.)
-	SeatHeightIntoInput(Done, *ReplanInput);
-	if (!Executor->adopt(*ReplanInput, Done, RammsCurb::LibOut(Why)))
+	if (Done.is_valid())
+	{
+		SeatHeightIntoInput(Done, *ReplanInput);
+	}
+	else
+	{
+		// (With a wheel already over, or on its way, it could not be adopted anyhow: the plan in force is still good.)
+		Why = TEXT("none found: ") + RammsCurb::FromLib(Done.summary);
+	}
+	if (!Done.is_valid() || !Executor->adopt(*ReplanInput, Done, RammsCurb::LibOut(Why)))
 	{
 		// The plan in force stays, and so do the terrain and the line it runs
 		// on: what a runtime trigger's ask changed for the re-plan is undone.
@@ -7447,6 +7488,7 @@ void URammsCurbNegotiationController::TakePerWheelReplan()
 	*Schedule = MoveTemp(Done);
 	AdoptSeatHeight(*Schedule);
 	AdoptSchedule();
+	SetPerWheelCommit(); // (it may lift sooner than the one before)
 	*CrossingInput = *ReplanInput;
 	PlannedTerrain = ReplanTerrain;
 	if (Telemetry)
@@ -7510,16 +7552,51 @@ void URammsCurbNegotiationController::CommandPerWheelLegs(const TArray<double>& 
 	}
 }
 
+bool URammsCurbNegotiationController::StickBarsPerAxle(FString& OutReason) const
+{
+	if (Stick.bRequired)
+	{
+		OutReason = TEXT("the per-axle gait does not read the rider's stick: not begun with Stick.bRequired (cross per wheel, or turn "
+						 "Stick.bRequired off)");
+	}
+	return Stick.bRequired;
+}
+
+bool URammsCurbNegotiationController::MeasureThisTick(float& DeltaTime, FString& OutUnmeasured)
+{
+	const bool bMeasured = Measure(OutUnmeasured);
+	if (MeasureWatch->tick(!bMeasured, DeltaTime) == rammp::monitor::Verdict::FAULT)
+	{
+		return false;
+	}
+	OutUnmeasured.Reset();
+	if (!bMeasured)
+	{
+		// A reading or two lost: the commands stand, and the next one measured is this much longer.
+		UnmeasuredSeconds += DeltaTime;
+		DeltaTime = -1.0f;
+		return true;
+	}
+	DeltaTime += UnmeasuredSeconds;
+	UnmeasuredSeconds = 0.0f;
+	return true;
+}
+
 void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 {
-	Elapsed += DeltaTime;
-	StepElapsed += DeltaTime;
+	const RammsCurb::FSurfaceTraceBatch Batch(SurfaceTraceParams, GetOwner());
 	FString Unmeasured;
-	if (!Measure(Unmeasured))
+	if (!MeasureThisTick(DeltaTime, Unmeasured))
 	{
 		FaultHard(FString::Printf(TEXT("cannot measure the robot during %s: %s"), *Status, *Unmeasured));
 		return;
 	}
+	if (DeltaTime < 0.0f)
+	{
+		return;
+	}
+	Elapsed += DeltaTime;
+	StepElapsed += DeltaTime;
 	// Each wheel's progress is its distance past the edge, along the edge's
 	// normal (GetWheelProgress).
 	for (FLegState& State : LegState)
@@ -7742,7 +7819,11 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	// kRedetectEveryCm, and re-plan off the game thread when it has moved; for as
 	// long as the far side is unconfirmed, too. (Not once it is cancelled, only the stick to be let go: StepStick.)
 	const bool bCancelled = !CancelledWhy.IsEmpty();
-	if (bTerrainDetected && !bCancelled && !IsBackingOut() && (!Executor->has_crossing_begun() || bFarDepthPending))
+	const auto IsBrakedForLook = [this, bCancelled]() { return IsLookInDoubt() && !bCancelled && !IsBackingOut(); };
+	LookDoubtSeconds = IsBrakedForLook() ? LookDoubtSeconds + (bStickPaused ? 0.0 : DeltaTime) : 0.0;
+	// (And on while the robot can still stop short of the edge, though wheels it holds up are on their way over by name and
+	// the plan stands: for what comes in its way.)
+	if (bTerrainDetected && !bCancelled && !IsBackingOut() && (Executor->can_stop_short() || bFarDepthPending))
 	{
 		LookAgain(false);
 		if (!IsNegotiating())
@@ -7768,7 +7849,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 		CommitCap = rammp::curb::braking_speed(
 			rammp::curb::lag_braking_distance(static_cast<float>(PerWheelCommitS - SNow), MeasuredWheelSpeed(), rammp::curb::kDriveLagSeconds),
 			Tuning.Deceleration);
-		Executor->set_external_cap(CommitCap);
+		Executor->set_external_cap(IsLookInDoubt() ? 0.0 : CommitCap);
 		const bool			   bHeld = PerWheelCommitS - SNow <= FarDepthStopCm;
 		const float				ChassisSpeed = Telemetry ? Telemetry->motion.get_speed() : 0.0f;
 		const rammp::curb::Rest Rest = Drive ? Drive->commit_rest.tick(bHeld, ChassisSpeed, Telemetry && Telemetry->motion.is_full(), DeltaTime,
@@ -7790,8 +7871,12 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	}
 	else
 	{
-		Executor->set_external_cap(TNumericLimits<double>::Max());
+		// Braked for as long as the last look had something in the way, or no terrain to go by: it would be driven into on
+		// the way to the third.
+		Executor->set_external_cap(IsBrakedForLook() ? 0.0 : TNumericLimits<double>::Max());
 	}
+	// (And no wheel lifts meanwhile, as where the rider lets go.)
+	const bool bBrakedForLook = IsBrakedForLook();
 
 	// The executor: wheel states, leg commands, the speed -- and its runtime
 	// checks, on the terrain traced ahead of and under every wheel.
@@ -7800,7 +7885,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	GatherExecMeasure(DeltaTime, M);
 	RecordDebugProbes(M);
 	rammp::curb::ExecCommand Cmd;
-	Executor->set_operator(StickScale, bStickPaused, StickTurn);
+	Executor->set_operator(StickScale, bStickPaused || bBrakedForLook, StickTurn);
 	const bool bWasSteering = Executor->is_steering();
 	Executor->tick(M, *Level, Cmd);
 	if (Cmd.steering || bWasSteering)
@@ -7905,6 +7990,11 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	{
 		Status = StickWhy;
 	}
+	else if (bBrakedForLook && Executor->get_phase() != rammp::curb::ExecPhase::HALTED)
+	{
+		Status = FString::Printf(TEXT("Waiting: something is in the way, or the ground ahead is not as it was found%s"),
+			LookFailures > 0 ? *FString::Printf(TEXT(" (%s)"), *LastLookFailure) : TEXT(""));
+	}
 	const bool bHandBackWait = IsHandBackWaiting();
 	if (bHandBackWait)
 	{
@@ -7938,7 +8028,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	// the base over them.
 	float	   WheelSpeed = DriveSpeed;
 	const auto ExecPhase = Executor->get_phase();
-	const bool bStickStopped = bStickPaused || bFinishingInPlace || bHandBackWait;
+	const bool bStickStopped = bStickPaused || bFinishingInPlace || bHandBackWait || bBrakedForLook;
 	const bool bStill = CVarRammsCurbRestHold.GetValueOnGameThread() != 0 && Telemetry && Telemetry->motion.has_sample() && Way() * Cmd.drive_speed <= 0.0
 		&& (ExecPhase == rammp::curb::ExecPhase::PREPARE || ExecPhase == rammp::curb::ExecPhase::CROSS || ExecPhase == rammp::curb::ExecPhase::HOLD
 			|| (bStickStopped
@@ -7968,7 +8058,7 @@ void URammsCurbNegotiationController::StepPerWheel(float DeltaTime)
 	// level-in done or not begun -- for kPauseHoldSeconds: every wheel held
 	// where it stands, braked where it has a brake, until the stick takes the
 	// robot on.
-	bool bQuiet = (bStickPaused || bHandBackWait) && bStill && Telemetry->motion.is_full()
+	bool bQuiet = (bStickPaused || bHandBackWait || bBrakedForLook) && bStill && Telemetry->motion.is_full()
 		&& FMath::Abs(Telemetry->motion.get_speed()) < rammp::curb::kStopSpeedCmS && (!Executor->has_level_in_begun() || Level->levelled);
 	for (const rammp::curb::ExecWheel& W : Executor->get_wheels())
 	{
@@ -8974,13 +9064,10 @@ bool URammsCurbNegotiationController::TraceSurface(const FVector& At, double Abo
 	{
 		return false;
 	}
-	FCollisionQueryParams Params(SCENE_QUERY_STAT(RammsCurbSurface), /*bTraceComplex=*/false, Owner);
-	TArray<AActor*>		  Attached;
-	Owner->GetAttachedActors(Attached, true, true);
-	Params.AddIgnoredActors(Attached);
-	FHitResult Hit;
+	const RammsCurb::FSurfaceTraceBatch Batch(SurfaceTraceParams, Owner); // (this one alone, where there is none about it)
+	FHitResult							Hit;
 	if (!World->LineTraceSingleByChannel(Hit, FVector(At.X, At.Y, AboveZ), FVector(At.X, At.Y, BelowZ), ECC_Visibility,
-			Params))
+			*SurfaceTraceParams))
 	{
 		return false;
 	}
@@ -9103,6 +9190,8 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 	URammsRobotBaseComponent* Base = EnsureBase();
 	const AActor*			  Owner = GetOwner();
 	const UWorld*			  World = GetWorld();
+	// (Every trace of the look with one gathering of what it passes through.)
+	const RammsCurb::FSurfaceTraceBatch Batch(SurfaceTraceParams, Owner);
 	if (!Owner || !World || !Base)
 	{
 		OutReason = TEXT("no world or robot base to look from");
@@ -9116,6 +9205,14 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 	rammp::curb::TerrainFitInput In;
 	In.set_tuning(RammsCurb::ToLib(Tuning));
 	In.check_wheels = bBeforeStart;
+	if (!bBeforeStart)
+	{
+		// (What was taken on at a limit is not in doubt for reading a little past it from nearer by.)
+		In.max_step_height_cm += LookAgainStepCm;
+		In.min_step_height_cm = FMath::Max(0.0f, In.min_step_height_cm - LookAgainStepCm);
+		In.max_surface_slope_deg += LookAgainDeg;
+		In.max_approach_deg += LookAgainDeg;
+	}
 	FVector	  FrontPivots = FVector::ZeroVector, RearPivots = FVector::ZeroVector;
 	FVector2D PivotSum = FVector2D::ZeroVector;
 	int32	  NF = 0, NR = 0;
@@ -9173,10 +9270,7 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 	const double Reach = Tuning.MaxStepHeight
 		+ (Tuning.DetectRange + DetectBehindCm) * FMath::Tan(FMath::DegreesToRadians(FMath::Min(Tuning.MaxSurfaceSlopeDeg, 45.0f)))
 		+ DetectTraceMarginCm;
-	FCollisionQueryParams Params(SCENE_QUERY_STAT(RammsCurbSurface), /*bTraceComplex=*/false, Owner);
-	TArray<AActor*>		  Attached;
-	Owner->GetAttachedActors(Attached, true, true);
-	Params.AddIgnoredActors(Attached);
+	const FCollisionQueryParams& Params = *SurfaceTraceParams;
 	// The debug view's sensing and terrain layers draw every trace a scan
 	// makes; recorded only while one of them is on.
 	TArray<RammsCurb::FDebugScanSample>* Record = nullptr;
@@ -9232,6 +9326,11 @@ bool URammsCurbNegotiationController::DetectTerrain(bool bBeforeStart, FRammsCur
 	return bFound;
 }
 
+bool URammsCurbNegotiationController::IsLookInDoubt() const
+{
+	return bPerWheelCrossing && (LookFailures > 0 || LookMismatches > 0) && Executor && Executor->can_stop_short();
+}
+
 void URammsCurbNegotiationController::LookAgain(bool bForce)
 {
 	FVector2D Centre, Forward;
@@ -9239,10 +9338,13 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 	{
 		return;
 	}
-	if (!bForce && bHasLastLook && FVector2D::Distance(Centre, LastLookCentre) < rammp::curb::kRedetectEveryCm)
+	// (After one that found something in its way, or nothing to go by, the robot brakes: it looks again at once, not further on.)
+	const bool bSoon = IsLookInDoubt() && FMath::Abs(Elapsed - LastLookSeconds) >= LookInDoubtSeconds;
+	if (!bForce && !bSoon && bHasLastLook && FVector2D::Distance(Centre, LastLookCentre) < rammp::curb::kRedetectEveryCm)
 	{
 		return;
 	}
+	LastLookSeconds = Elapsed;
 	LastLookCentre = Centre;
 	bHasLastLook = true;
 
@@ -9254,6 +9356,11 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 	// With legs moving the robot no longer stands as it did at the start, so
 	// the look does not check it does; and it measures the far depth without
 	// judging it, which is the verdict below.
+	const bool		  bBeforeLift = bPerWheelCrossing ? (Executor && !Executor->has_crossing_begun()) : StepIndex <= 1;
+	// (With the wheels the drive stance holds up on their way over by name, the robot can still stop short: what comes in its
+	// way counts as before, though the plan stands. The per-axle gait does not wait.)
+	const bool		  bCanStop = bPerWheelCrossing ? (Executor && Executor->can_stop_short()) : StepIndex <= 1;
+	const bool		  bWaitedOut = !bPerWheelCrossing || LookDoubtSeconds >= LookDoubtMostSeconds;
 	FRammsCurbTerrain Seen;
 	FString			  Why;
 	if (!DetectTerrain(/*bBeforeStart=*/false, Seen, Why, nullptr))
@@ -9263,9 +9370,17 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 			Note(FString::Printf(TEXT("looked again and found nothing to use (%s); keeping the terrain it has"), *Why));
 			LastLookFailure = Why;
 		}
+		// One such look is a glitch; one after another, for as long as somebody takes to pass, there is something it
+		// cannot cross, or it no longer sees what it is about to.
+		if (bCanStop && ++LookFailures >= LookMismatchLooks && bWaitedOut)
+		{
+			Finish(ERammsCurbPhase::Faulted,
+				FString::Printf(TEXT("terrain not as detected: looking again on the approach, %d times in a row, %s"), LookFailures, *Why));
+		}
 		return;
 	}
 	LastLookFailure.Reset();
+	LookFailures = 0;
 	// A look that moved anything more than kRedetectRejectCm (the traces and fits
 	// good to kTerrainToleranceCm) is thrown away: a glitch, not a refinement.
 	// But one look after another finding a surface or the edge further off
@@ -9275,11 +9390,11 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 	if (Change.max_cm() > rammp::curb::kRedetectRejectCm + rammp::curb::kTerrainToleranceCm || Change.max_deg() > rammp::curb::kRedetectRejectDeg)
 	{
 		Note(FString::Printf(TEXT("looked again and threw it away: it moved %s"), *RammsCurb::FromLib(Change.describe())));
-		if (bPerWheelCrossing && Change.max_cm() > Tuning.TerrainMismatchCm + rammp::curb::kTerrainToleranceCm)
+		if (bPerWheelCrossing && bCanStop && Change.max_cm() > Tuning.TerrainMismatchCm + rammp::curb::kTerrainToleranceCm)
 		{
 			++LookMismatches;
 			LookMismatchCm = FMath::Max(LookMismatchCm, Change.max_cm());
-			if (LookMismatches >= LookMismatchLooks)
+			if (LookMismatches >= LookMismatchLooks && bWaitedOut)
 			{
 				Finish(ERammsCurbPhase::Faulted,
 					FString::Printf(TEXT("terrain not as detected: looking again on the approach, %d times in a row, the terrain was %s from the one the "
@@ -9296,9 +9411,14 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 	LookMismatches = 0;
 	// Before the first lift the whole terrain is refined; after it -- the far
 	// side still unconfirmed -- only how deep that is.
-	const bool		  bBeforeLift = bPerWheelCrossing ? (Executor && !Executor->has_crossing_begun()) : StepIndex <= 1;
 	FRammsCurbTerrain Blended = RammsCurb::FromLib(rammp::curb::blend_terrain(
 		RammsCurb::ToLib(ActiveTerrain), RammsCurb::ToLib(Seen), rammp::curb::kRedetectBlend, rammp::Vec2d(Heading.X, Heading.Y)));
+	if (bForce)
+	{
+		// (At rest short of the edge, how deep it is now is what counts: what passed over it earlier is gone.)
+		Blended.FarDepthCm = Seen.FarDepthCm;
+		Blended.bFarDepthObserved = Seen.bFarDepthObserved;
+	}
 	if (bBeforeLift)
 	{
 		ActiveTerrain = Blended;
@@ -9309,6 +9429,12 @@ void URammsCurbNegotiationController::LookAgain(bool bForce)
 		ActiveTerrain.bFarDepthObserved = Blended.bFarDepthObserved;
 	}
 
+	if (bCanStop && ActiveTerrain.bFarDepthObserved && ActiveTerrain.FarDepthCm < FarDepthNeededCm)
+	{
+		// Its end in view now, nearer than the robot needs: taken to be deep enough before, it is not any more, and the
+		// robot stops at the commit point.
+		bFarDepthPending = true;
+	}
 	if (bFarDepthPending)
 	{
 		FString Verdict;
@@ -9573,7 +9699,8 @@ bool URammsCurbNegotiationController::ApplyControl(FName Id, float Value)
 	{
 		if (double* Axis = StickAxis(StickInput, Id))
 		{
-			*Axis = FMath::Clamp(static_cast<double>(Value), -1.0, 1.0);
+			// (No number is no push: clamped, it read as full forward.)
+			*Axis = FMath::IsFinite(Value) ? FMath::Clamp(static_cast<double>(Value), -1.0, 1.0) : 0.0;
 			return true;
 		}
 	}
@@ -10000,6 +10127,8 @@ void URammsCurbNegotiationController::ReadLegEfforts(float DeltaTime)
 	const double Weight = Model && Model->mass_kg > 0.0 ? Model->mass_kg * 9.80665 : 0.0;
 	double		 Latest = -1.0;
 	bool		 bWouldBind = false;
+	using FMotorEffortRead = TPair<FName, FRammsMotorEffort>;
+	TArray<FMotorEffortRead, TInlineAllocator<12>> Read; // each motor's, read once
 	for (int32 i = 0; i < Legs.Num(); ++i)
 	{
 		const FRammsCurbLeg& Leg = Legs[i];
@@ -10047,6 +10176,7 @@ void URammsCurbNegotiationController::ReadLegEfforts(float DeltaTime)
 				bRead = false;
 				continue;
 			}
+			Read.Emplace(S.LoadMotors[k], E);
 			S.TauMeanNm[k] = E.MeanNm;
 			S.TauPeakNm[k] = E.PeakNm;
 			Latest = FMath::Max(Latest, E.LatestTime);
@@ -10102,8 +10232,13 @@ void URammsCurbNegotiationController::ReadLegEfforts(float DeltaTime)
 	// The crossing's stats of every motor reported.
 	for (FMotorEffortStats& St : EffortStats)
 	{
-		FRammsMotorEffort E;
-		if (!Base->GetMotorEffort(St.Motor, Window, E) || E.Seconds <= 0.0)
+		FRammsMotorEffort			  E;
+		const FMotorEffortRead* const Known = Read.FindByPredicate([&St](const FMotorEffortRead& R) { return R.Key == St.Motor; });
+		if (Known)
+		{
+			E = Known->Value;
+		}
+		if ((!Known && !Base->GetMotorEffort(St.Motor, Window, E)) || E.Seconds <= 0.0)
 		{
 			continue;
 		}
@@ -10306,7 +10441,10 @@ void URammsCurbNegotiationController::OnRobotStopped(ERammsStopCause Cause)
 	// Ended astride the curb (a wheel already across): said for as long as the robot stands there.
 	{
 		FVector2D Centre, Forward;
-		if (IsNegotiating() && CrossingBegun() && LocateChassis(Centre, Forward))
+		// (Not with every wheel across, only its stance to finish.)
+		const bool bAcross = bPerWheelCrossing && Executor
+			&& (Executor->get_phase() == rammp::curb::ExecPhase::SETTLE || Executor->get_phase() == rammp::curb::ExecPhase::DONE);
+		if (IsNegotiating() && CrossingBegun() && !bAcross && LocateChassis(Centre, Forward))
 		{
 			bStoppedAstride = true;
 			StoppedAstrideXY = Centre;

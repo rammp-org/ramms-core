@@ -348,7 +348,10 @@
  *       numbers, the offsets hold. Outputs::open_loop says a step was one
  *       of these.
  *
- *    HOLDING: dz = last_dz, write false; nothing else moves.
+ *    HOLDING: dz = last_dz, write false; nothing else moves. (Held for longer
+ *    than measurement_loss_seconds and kLostTravelCm of travel, the correction
+ *    is for other ground than the robot stands on: the arbiter is told Release,
+ *    and it goes out open loop.)
  *
  *    OFF, YIELDED, SUSPENDED, FAULTED latched: dz all zero; write false but
  *    on a step whose action was Clear.
@@ -398,7 +401,9 @@
  *    lesser of plane_rate_deg_per_sec along G and along that turning rate (of
  *    those that are not 0). Nothing in it is how much reach is left: a robot
  *    standing, or driving steadily, at a limit is not slowed for it. In
- *    Holding it holds. Elsewhere speed_scale.relax.
+ *    Holding it holds, until measurement_loss_seconds: from there on, and in a
+ *    release for a lost attitude, it goes to its floor. Elsewhere
+ *    speed_scale.relax.
  *
  * 6. OUTPUTS and the status, the first that applies: Faulted -> Diverged; Holding -> ATTITUDE_LOST
  *    once loss_seconds >= measurement_loss_seconds, else Holding; Off -> OFF; Yielded -> YIELDED;
@@ -663,6 +668,9 @@ struct LawState {
    *  read yet. And the plane a release took those for when it began
    *  (deg), once it has. */
   LegValues sag_cm;
+  /** How long no baseline has moved (s): sag_cm is read once that is
+   *  kSagStillSeconds. */
+  Real stance_still_seconds = 0.0;
   Vec2 release_sag_deg = Vec2{};
   bool release_sag = false;
 
@@ -724,8 +732,10 @@ struct LawState {
    *  gone over to the open-loop ramp. */
   Real release_seconds = 0.0;
   bool release_open = false;
-  /** How long the attitude has been missing (s). */
+  /** How long the attitude has been missing (s), and how far the robot
+   *  has gone meanwhile (cm). */
   Real loss_seconds = 0.0;
+  Real loss_travel_cm = 0.0;
   /** G as the last step left it, for how fast the ground is turning
    *  (the speed cap's). */
   Vec2 prev_ground_deg = Vec2{};

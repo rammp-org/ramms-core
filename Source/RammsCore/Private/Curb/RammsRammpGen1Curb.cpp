@@ -6,22 +6,22 @@
 
 namespace RammsRammpGen1Curb
 {
-	bool FSupportTable::IsValid() const
+	bool FSupportTableView::IsValid() const
 	{
 		return AngleRad.Num() >= 2 && AngleRad.Num() == HeightCm.Num();
 	}
 
-	float FSupportTable::MinHeight() const
+	float FSupportTableView::MinHeight() const
 	{
 		return IsValid() ? FMath::Min(HeightCm[0], HeightCm.Last()) : 0.0f;
 	}
 
-	float FSupportTable::MaxHeight() const
+	float FSupportTableView::MaxHeight() const
 	{
 		return IsValid() ? FMath::Max(HeightCm[0], HeightCm.Last()) : 0.0f;
 	}
 
-	bool FSupportTable::AngleFor(float Height, float& OutAngleRad) const
+	bool FSupportTableView::AngleFor(float Height, float& OutAngleRad) const
 	{
 		if (!IsValid())
 		{
@@ -40,7 +40,7 @@ namespace RammsRammpGen1Curb
 		return false;
 	}
 
-	float FSupportTable::HeightAt(float Angle) const
+	float FSupportTableView::HeightAt(float Angle) const
 	{
 		if (!IsValid())
 		{
@@ -50,32 +50,36 @@ namespace RammsRammpGen1Curb
 		{
 			return HeightCm[0];
 		}
-		for (int32 i = 1; i < AngleRad.Num(); ++i)
+		if (!(Angle <= AngleRad.Last()))
 		{
-			if (Angle <= AngleRad[i])
-			{
-				const float Span = AngleRad[i] - AngleRad[i - 1];
-				return FMath::Lerp(HeightCm[i - 1], HeightCm[i], Span > 0.0f ? (Angle - AngleRad[i - 1]) / Span : 0.0f);
-			}
+			return HeightCm.Last();
 		}
-		return HeightCm.Last();
+		// The first entry at or past it, the angles rising through the table.
+		int32 Below = 0, i = AngleRad.Num() - 1;
+		while (i - Below > 1)
+		{
+			const int32 Mid = (Below + i) / 2;
+			(Angle <= AngleRad[Mid] ? i : Below) = Mid;
+		}
+		const float Span = AngleRad[i] - AngleRad[i - 1];
+		return FMath::Lerp(HeightCm[i - 1], HeightCm[i], Span > 0.0f ? (Angle - AngleRad[i - 1]) / Span : 0.0f);
 	}
 
-	bool CrossingHeight(TConstArrayView<const FSupportTable*> Supports, float StepCm, float ClearanceCm, float BellyCm,
-		float FrameMarginCm, float& OutHeightCm, FString& OutReason)
+	bool CrossingHeight(TConstArrayView<FSupportTableView> Supports, float StepCm, float ClearanceCm, float BellyCm,
+		float FrameMarginCm, float& OutHeightCm, FString& OutReason, float CrestCm, float ReachLostCm)
 	{
 		const float Step = FMath::Abs(StepCm);
 		float		Lo = Step + FrameMarginCm - BellyCm;
 		float		Hi = TNumericLimits<float>::Max();
-		for (const FSupportTable* S : Supports)
+		for (const FSupportTableView& S : Supports)
 		{
-			if (!S || !S->IsValid())
+			if (!S.IsValid())
 			{
 				OutReason = TEXT("a support has no height table");
 				return false;
 			}
-			Hi = FMath::Min(Hi, -S->MinHeight());					  // reaches the lower level
-			Lo = FMath::Max(Lo, Step + ClearanceCm - S->MaxHeight()); // lifted, clears the upper one
+			Hi = FMath::Min(Hi, -S.MinHeight());					 // reaches the lower level
+			Lo = FMath::Max(Lo, Step + ClearanceCm - S.MaxHeight()); // lifted, clears the upper one
 		}
 		if (Lo > Hi)
 		{
@@ -83,7 +87,21 @@ namespace RammsRammpGen1Curb
 				Step, Lo, Hi);
 			return false;
 		}
+		const float OverCrest = Step + FrameMarginCm - BellyCm + CrestCm;
+		const float Reach = Hi - ReachLostCm;
+		const float Need = FMath::Max(Lo, OverCrest);
+		if (Need > Reach + (ReachLostCm > 0.0f ? 0.5f : 0.0f))
+		{
+			OutReason = FString::Printf(TEXT("no crossing height works for a %.1f cm step where the ground falls away past it: %s %.1f cm, the supports reach the lower level only from %.1f cm"),
+				Step, OverCrest > Lo ? TEXT("with that the frame needs") : TEXT("the frame and the lifts need"), Need, Reach);
+			return false;
+		}
 		OutHeightCm = Lo + 0.25f * (Hi - Lo);
+		if (CrestCm > 0.0f)
+		{
+			// (Half as much again where the reach allows: the ground is seldom just where it was measured.)
+			OutHeightCm = FMath::Min(FMath::Max(Lo, Reach), FMath::Max(OutHeightCm, FMath::Max(OverCrest, FMath::Min(OverCrest + 0.5f * CrestCm, Reach - 0.3f))));
+		}
 		return true;
 	}
 
@@ -196,6 +214,16 @@ namespace RammsRammpGen1Curb
 		const float Within = FMath::Max(1.0f, 0.5f * FMath::Abs(StepCm));
 		const float Under = bGroundFound && FMath::Abs(GroundZ - LevelZ) <= Within ? GroundZ : LevelZ;
 		return BottomZ - Under;
+	}
+
+	bool StandsOnHigherGround(float GapCm, float HeightCm, float& LowestGapCm, float& HeightAtLowestCm, float AfterCm)
+	{
+		if (GapCm < LowestGapCm - 0.05f)
+		{
+			LowestGapCm = GapCm;
+			HeightAtLowestCm = HeightCm;
+		}
+		return GapCm <= 2.0f && HeightAtLowestCm - HeightCm >= AfterCm;
 	}
 
 	float LandHubPastCm(float RadiusCm, float CornerCm)

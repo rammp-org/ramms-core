@@ -124,9 +124,14 @@ ExecCommand turned_about(const ExecCommand &command) {
   return out;
 }
 
+/** The way back is held to what any plan is from this far (cm) short of where the robot stands. */
+constexpr double kBackFromSpareCm = 6.0;
+/** No bound on the chassis' height (cm). */
+constexpr double kNoBandCm = 1e6;
+
 /** back_out_plan at one speed (cm/s). */
 static bool back_out_at(double speed, const PlannerInput &in, const CurbSchedule &plan,
-                        CurbSchedule &out, std::string &out_why) {
+                        double come_cm, CurbSchedule &out, std::string &out_why) {
   const int all = count(plan.samples);
   const double ds = plan.sample_cm;
   const int first = clamp(ceil_to_int(plan.level_from_s / ds - 1e-6), 0, max(0, all - 1));
@@ -135,6 +140,8 @@ static bool back_out_at(double speed, const PlannerInput &in, const CurbSchedule
     return false;
   }
   const double end = (all - 1) * ds;
+  // Where the robot is on the way back.
+  const double from_s = max(0.0, end - come_cm - kBackFromSpareCm);
   PlannerInput back = turned_about(in);
   back.origin = plan.origin + plan.heading * end;
   back.heading = plan.heading * -1.0;
@@ -272,9 +279,14 @@ static bool back_out_at(double speed, const PlannerInput &in, const CurbSchedule
       if (back.model.seat.shifts()) {
         q.seat_x = seat[k];
       }
-      const Vec2d heights = standing_heights(m, q, wish[k], t.min_stability_margin, &out.plan_work);
-      const double off = 0.5 * t.min_corridor_cm;
-      bands.push_back(Vec2d(heights.x() + off, heights.y() - off));
+      if (k * ds < from_s) {
+        bands.push_back(Vec2d(-kNoBandCm, kNoBandCm));
+      } else {
+        const Vec2d heights =
+            standing_heights(m, q, wish[k], t.min_stability_margin, &out.plan_work);
+        const double off = 0.5 * t.min_corridor_cm;
+        bands.push_back(Vec2d(heights.x() + off, heights.y() - off));
+      }
       // (Slower while a wheel is set down: its leg turns from going down to following the chassis.)
       const double about = v[k] * kLandingSettleSeconds, s = k * ds;
       const bool landing = any_of(out.wheels, [&](const WheelPlan &w) {
@@ -326,7 +338,7 @@ static bool back_out_at(double speed, const PlannerInput &in, const CurbSchedule
     }
   }
   out.summary = text("back out of it at %.0f cm/s, margin %.2f cm", speed, out.min_margin);
-  const PlanCheck found = check_plan(back, out, PlanFrom::MIDWAY);
+  const PlanCheck found = check_plan(back, out, PlanFrom::MIDWAY, from_s);
   if (!found.is_ok()) {
     out_why = found.wrong.empty() ? std::string("?") : found.wrong.front();
     return false;
@@ -334,12 +346,12 @@ static bool back_out_at(double speed, const PlannerInput &in, const CurbSchedule
   return true;
 }
 
-bool back_out_plan(const PlannerInput &in, const CurbSchedule &plan, CurbSchedule &out,
-                   std::string &out_why) {
+bool back_out_plan(const PlannerInput &in, const CurbSchedule &plan, double come_cm,
+                   CurbSchedule &out, std::string &out_why) {
   // (Slower where one wheel has to be down just as the next one lifts: at speed its leg takes too
   // much of the way for that. What is said is why not at the least.)
   return any_of(kBackOutSpeeds,
-                [&](double speed) { return back_out_at(speed, in, plan, out, out_why); });
+                [&](double speed) { return back_out_at(speed, in, plan, come_cm, out, out_why); });
 }
 
 } // namespace rammp::curb

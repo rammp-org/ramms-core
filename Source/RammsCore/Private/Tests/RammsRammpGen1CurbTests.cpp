@@ -47,6 +47,11 @@ bool FRammsRammpGen1CurbTableTest::RunTest(const FString& Parameters)
 	TestNearlyEqual(TEXT("and back"), T.HeightAt(A), -10.0f, 1e-3f);
 	TestFalse(TEXT("16 cm is out of reach"), T.AngleFor(16.0f, A));
 	TestNearlyEqual(TEXT("past the end clamps"), T.HeightAt(2.0f), -15.0f, 1e-4f);
+	TestNearlyEqual(TEXT("before the start too"), T.HeightAt(-2.0f), 15.0f, 1e-4f);
+	for (int32 i = -44; i <= 44; ++i)
+	{
+		TestNearlyEqual(TEXT("each entry's own height, and halfway to the next"), T.HeightAt(FMath::DegreesToRadians(i + 0.5f)), -(i + 0.5f) / 3.0f, 1e-3f);
+	}
 	RammsRammpGen1Curb::FSupportTable Bad;
 	Bad.AngleRad = { 0.0f };
 	Bad.HeightCm = { 0.0f };
@@ -59,7 +64,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsRammpGen1CurbHeightTest, "Ramms.Curb.Ramm
 bool FRammsRammpGen1CurbHeightTest::RunTest(const FString& Parameters)
 {
 	const RammsRammpGen1Curb::FSupportTable	 Long = RammpGen1CurbLinearTable(15.0f, 15.0f), Short = RammpGen1CurbLinearTable(5.0f, 14.0f);
-	const RammsRammpGen1Curb::FSupportTable* Both[] = { &Long, &Short };
+	const RammsRammpGen1Curb::FSupportTableView Both[] = { Long, Short };
 	float									 H = 0.0f;
 	FString									 Why;
 	// 12 cm, 3 cm clearance, a 5 cm belly with 2 cm margin: the frame needs 9, Long's lift 0 and Short's 10;
@@ -68,11 +73,28 @@ bool FRammsRammpGen1CurbHeightTest::RunTest(const FString& Parameters)
 	TestNearlyEqual(TEXT("a quarter up the band"), H, 11.0f, 1e-3f);
 	TestTrue(TEXT("a step down is the same band"), RammsRammpGen1Curb::CrossingHeight(Both, -12.0f, 3.0f, 5.0f, 2.0f, H, Why));
 	TestNearlyEqual(TEXT("down"), H, 11.0f, 1e-3f);
+	// Over ground that falls away past the edge, with the frame 3 cm nearer it half way: 12 to clear it, and half the 3
+	// again while the reach allows, 0.3 cm short of its end.
+	TestTrue(TEXT("over a crest"), RammsRammpGen1Curb::CrossingHeight(Both, 12.0f, 3.0f, 5.0f, 2.0f, H, Why, 3.0f));
+	TestNearlyEqual(TEXT("high enough for it"), H, 13.5f, 1e-3f);
+	// Down, the front wheels have a centimetre further to go for it: in reach from 13.
+	TestTrue(TEXT("down over a crest"), RammsRammpGen1Curb::CrossingHeight(Both, -12.0f, 3.0f, 5.0f, 2.0f, H, Why, 3.0f, 1.0f));
+	TestNearlyEqual(TEXT("within that reach"), H, 12.7f, 1e-3f);
+	TestTrue(TEXT("the frame a little short of its margin, if need be"), RammsRammpGen1Curb::CrossingHeight(Both, -12.0f, 3.0f, 5.0f, 2.0f, H, Why, 3.0f, 2.4f));
+	TestNearlyEqual(TEXT("at the end of it"), H, 11.6f, 1e-3f);
+	// (The lifts' own need, 10, has as much leave.)
+	TestTrue(TEXT("the lifts' need within half a centimetre of it"), RammsRammpGen1Curb::CrossingHeight(Both, -12.0f, 3.0f, 5.0f, 2.0f, H, Why, 0.5f, 4.3f));
+	TestNearlyEqual(TEXT("at what they need"), H, 10.0f, 1e-3f);
+	TestFalse(TEXT("no more than a little"), RammsRammpGen1Curb::CrossingHeight(Both, -12.0f, 3.0f, 5.0f, 2.0f, H, Why, 3.0f, 2.6f));
+	TestTrue(TEXT("a slight one is within the band"), RammsRammpGen1Curb::CrossingHeight(Both, 12.0f, 3.0f, 5.0f, 2.0f, H, Why, 0.5f));
+	TestNearlyEqual(TEXT("as without it"), H, 11.0f, 1e-3f);
+	TestFalse(TEXT("one too much for its reach"), RammsRammpGen1Curb::CrossingHeight(Both, 12.0f, 3.0f, 5.0f, 2.0f, H, Why, 5.5f));
+	TestTrue(TEXT("and says so"), Why.Contains(TEXT("falls away")));
 	// 17 cm: Short's lift needs 15, the reach stops at 14.
 	TestFalse(TEXT("17 cm does not"), RammsRammpGen1Curb::CrossingHeight(Both, 17.0f, 3.0f, 5.0f, 2.0f, H, Why));
 	TestTrue(TEXT("and says why"), Why.Contains(TEXT("no crossing height")));
 	const RammsRammpGen1Curb::FSupportTable	 Empty;
-	const RammsRammpGen1Curb::FSupportTable* WithEmpty[] = { &Long, &Empty };
+	const RammsRammpGen1Curb::FSupportTableView WithEmpty[] = { Long, Empty };
 	TestFalse(TEXT("a missing table refuses"), RammsRammpGen1Curb::CrossingHeight(WithEmpty, 10.0f, 3.0f, 5.0f, 2.0f, H, Why));
 	return true;
 }
@@ -212,6 +234,30 @@ bool FRammsRammpGen1CurbTouchGroundTest::RunTest(const FString& Parameters)
 	TestNearlyEqual(TEXT("and no more"), WheelGapOverGround(1.0f, true, 1.2f, 0.0f, 1.0f), 1.0f, 1e-4f);
 	// Over ground falling away (lower than the level), a wheel at the level is above it, not down.
 	TestTrue(TEXT("hovering over lower ground"), WheelGapOverGround(0.0f, true, -2.0f, 0.0f, -15.24f) > 1.0f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsRammpGen1CurbHigherGroundTest, "Ramms.Curb.RammpGen1.HigherGround",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsRammpGen1CurbHigherGroundTest::RunTest(const FString& Parameters)
+{
+	// A pair lowered 1 mm a tick onto ground GroundCm higher than measured: the gap by the numbers stops there, and the
+	// lift goes on. How far it has gone on by when it is said to stand (under 0: never).
+	const auto GoneOn = [](float FromCm, float GroundCm, float ForCm) {
+		float Lowest = 1.0e9f, At = 0.0f;
+		for (float Down = 0.0f; Down <= ForCm; Down += 0.1f)
+		{
+			if (RammsRammpGen1Curb::StandsOnHigherGround(FMath::Max(GroundCm, FromCm - Down), -Down, Lowest, At))
+			{
+				return Down - (FromCm - GroundCm);
+			}
+		}
+		return -1.0f;
+	};
+	TestNearlyEqual(TEXT("ground 1 cm higher than measured: known by the lift going on"), GoneOn(6.0f, 1.0f, 10.0f), RammsRammpGen1Curb::StandsAfterCm, 0.15f);
+	TestNearlyEqual(TEXT("ground where it was measured, too"), GoneOn(6.0f, 0.0f, 10.0f), RammsRammpGen1Curb::StandsAfterCm, 0.15f);
+	TestEqual(TEXT("still on its way down: not"), GoneOn(6.0f, 1.0f, 5.0f), -1.0f);
+	TestEqual(TEXT("stopped by something 3 cm up (the edge it is to clear): not"), GoneOn(6.0f, 3.0f, 12.0f), -1.0f);
 	return true;
 }
 

@@ -153,7 +153,8 @@
  *    off asks for a re-fit and a re-plan (take_replan_ask).
  *    Once a wheel has begun to cross (too late to re-plan), a surface further
  *    off than a bias takes up (kMaxPlaneBiasCm, if under terrain_mismatch_cm)
- *    faults.
+ *    faults -- ahead of a wheel that has crossed, taken from the ground that
+ *    wheel stands on: it lands no more, and rolls over what slope there is.
  *    Every wheel planted on a surface standing more than terrain_mismatch_cm
  *    above it faults too. A lifted wheel is carried as much higher as the
  *    higher surface's bias puts it;
@@ -368,6 +369,10 @@ constexpr double kStallCm = 0.4;
  */
 constexpr double kStallSpeedCmS = 1.0;
 constexpr double kStallFilterSeconds = 0.05;
+/** A landing leg that by its lag model is about down (tick_ahead) is waited for this long (s). Legs
+ *  under the robot's load trail the model by some 0.2 s: waited for no longer than that, they
+ *  landed hard. */
+constexpr double kLegNearSeconds = 0.5;
 /**
  * How far ahead (cm of travel) reach_gate looks for the plan's chassis to
  * come down to a leg at its reach.
@@ -533,8 +538,23 @@ inline double walk_ahead_cm(double x_now, double x_here, double x_there, bool tr
  * further forward then, comes to window_cm (cos the heading's share along the edge normal);
  * kTouchMarginCm less where that is past one_to_one_cm (the room taken 1:1).
  */
+template <typename Walk>
 double walked_room_cm(double past_edge_cm, double window_cm, double cos, double one_to_one_cm,
-                      const std::function<double(double)> &walk);
+                      const Walk &walk) {
+  const double most = one_to_one_cm + kWalkedSearchCm;
+  // The room taken 1:1 is the least there is, where it does not walk forward into its window within
+  // that. (kTouchMarginCm less than a step past it was less: a robot braked to rest on that stood
+  // short of where the wheel lifts, and waited there for it to lift.)
+  const double least =
+      past_edge_cm + (one_to_one_cm + walk(one_to_one_cm)) * cos <= window_cm + 1e-6 ? one_to_one_cm
+                                                                                     : 0.0;
+  for (double a = 0.0; a <= most; a += kTouchStepCm) {
+    if (past_edge_cm + (a + walk(a)) * cos >= window_cm) {
+      return a > one_to_one_cm ? max(least, a - kTouchMarginCm) : a;
+    }
+  }
+  return most;
+}
 
 /**
  * Whether a robot held at rest at travel s (cm) waits for a lift planned at lift_s that it comes no
@@ -642,6 +662,13 @@ struct ExecLeg {
  * limit, share 0 or less, or any other leg).
  */
 double hip_walk_accel_cm_s2(const ExecLeg &l, double share);
+
+/**
+ * A trapezoid tracker: the command c moving at cv toward target, at most speed, its speed changing
+ * by at most accel -- in ticks: slowed so that it can still stop on the target a tick from now (as
+ * for continuous time, it went past by up to half a tick's braking, 1 cm at 16 fps, and came back).
+ */
+void track_trapezoid(double &c, double &cv, double target, double speed, double accel, double dt);
 
 /**
  * One tick of a command that follows a target, within a rate and a change of rate: Cmd (moving at
@@ -938,6 +965,10 @@ struct ExecWheel {
   Persist load_touch;
   PressWatch press;
   double planting_for = 0.0;
+  /** Landing: its leg is about down, or not waited for to be any longer; and for how long (s) it has
+   *  been due there. */
+  bool near = false;
+  double near_due = 0.0;
   bool late_logged = false;
   bool relift = false;
   bool drift_logged = false;
@@ -1275,6 +1306,12 @@ public:
    * been carried on): a re-plan is no longer possible.
    */
   bool has_crossing_begun() const;
+  /**
+   * Whether it can still stop with nothing of the robot over the edge: no wheel has begun to cross
+   * but those the drive stance holds up already, which are on their way over by name
+   * (has_crossing_begun) from the level-in on, well short of the edge.
+   */
+  bool can_stop_short() const;
 
 private:
   /** tick, in the frame of the way it goes (is_going_back). */
@@ -1292,6 +1329,10 @@ private:
     double seat_x = 0.0;
   };
   PlanAt between(double s_at) const;
+  /** Of between, the chassis' height alone, and a centre wheel's fore/aft: for a search along the
+   *  plan. */
+  double plan_height_at(double s_at) const;
+  double plan_centre_x_at(int side, double s_at) const;
 
   /**
    * Where the robot is along the plan (s_), as this tick measures it -- steering out, with the plan
@@ -1480,6 +1521,11 @@ private:
   /** The robot has a seat that is measured: not measured, it is lost, not a robot without one. */
   bool is_seat_due() const { return seen_.seat.valid || in_.model.seat.shifts(); }
   void watch_measuring(const char *lost, double dt);
+  /**
+   * The probes on the far side of the wheels that have crossed, taken from the ground each stands
+   * on instead of from the plane: what is there for it to roll over.
+   */
+  void from_where_they_stand(std::span<TerrainProbe> probes) const;
   /** The halted executor's tick: the speed braked to rest, the legs to their targets. */
   void tick_halted(const ExecMeasure &measure, LevelState &level, ExecCommand &out, double dt,
                    bool wheels_measured);
@@ -1530,7 +1576,18 @@ private:
    * kTrackingErrorCm), or more than kLagFreeCm off the plan's, is taken not to walk aft at all
    * (stalled, it would not).
    */
-  double walk_ahead(int leg, const ExecMeasure &measure, double ahead_cm) const;
+  struct WalkAhead {
+    const Executor &executor;
+    int side = 0;
+    double x_now = 0.0;
+    double x_here = 0.0;
+    bool tracking = false;
+    double operator()(double ahead_cm) const {
+      return walk_ahead_cm(x_now, x_here, executor.plan_centre_x_at(side, executor.s_ + ahead_cm),
+                           tracking);
+    }
+  };
+  WalkAhead walk_ahead(int leg, const ExecMeasure &measure) const;
   /**
    * The highest the chassis origin may be commanded (world, cm) for support leg leg to still reach
    * its wheel's ground with its preload, leg_margin_ kept, in the attitude ahead; the largest
@@ -1586,6 +1643,8 @@ private:
     double c = 0.0;
     double cv = 0.0;
     double h = 0.0;
+    /** The time up to which it stays as it is. */
+    double still_until = 0.0;
   };
   double predict_rise(int leg, const ExecMeasure &measure, double ahead, Rise &sim) const;
   /**
@@ -1774,6 +1833,8 @@ private:
    */
   double s_end_ = 0.0;
   double settled_at_ = -1.0;
+  /** How long (s) the seat's command has been at its end and at rest, all else settled. */
+  double seat_sent_for_ = 0.0;
   bool logged_base_wait_ = false;
   bool logged_seat_wait_ = false;
   /**
@@ -2034,6 +2095,9 @@ struct ExecDryRunResult {
    */
   double level_in_begun_seconds = -1.0;
   double seat_shifted_to_height_cm = 0.0;
+  /** How fast (cm/s) the seat's fore/aft command moved in the last tick: at Done, what it is stopped
+   *  from by a drive mode that keeps the seat where it finds it. */
+  double seat_last_cm_s = 0.0;
   /**
    * Ticks the plan had a margin of its own where the robot was (ExecDiag::plan_margin): in the
    * approach (the drive stance, not a planned pose: none), and after it.

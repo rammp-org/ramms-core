@@ -147,7 +147,9 @@ rammp::Setting<int> setting_choreography(
 rammp::Setting<float> setting_choreography_front(
     "Curb.ChoreographyFrontCm", 12.0f,
     "Where the centre wheels stand (cm ahead of the chassis origin) while a front corner is off "
-    "the ground: the support's front edge under the mass. Bounded by how far forward the centre "
+    "the ground: the support's front edge under the mass. Less where the drive stance has them (a "
+    "stance with them 3 cm forward walks them 3 cm less far; so with Rear, Lift and Land too, "
+    "which are tuned as such). Bounded by how far forward the centre "
     "legs reach with the chassis still inside its corner legs' corridor; tune per robot, on "
     "inputs recorded from it.");
 rammp::Setting<float> setting_choreography_rear(
@@ -515,12 +517,14 @@ rammp::Setting<int> setting_grid_budget_at_rest(
     "after the other had its plan). 0: on the move only, as before.");
 
 rammp::Setting<int> setting_plan_work_budget(
-    "Curb.PlanWorkBudget", 600000,
+    "Curb.PlanWorkBudget", 1500000,
     "The most work (instants of the robot evaluated, the same for the same input: not wall time) "
     "one grid spends looking for a plan once no plan is level at its own speeds -- the slowed, "
     "tilted and planned-stop searches: past it the grid gives up and the crossing is refused, "
     "saying so, rather than the robot waiting at the curb while a hard curb's searches run out. "
-    "The default sits well above what a crossing that plans needs. 0 or less: no budget.");
+    "The default takes as long as 600000 did when an instant took 2.5 times as long: on slopes of "
+    "up to 3 deg one crossing in fifty was refused for that, half of which had a plan. 0 or less: "
+    "no budget.");
 std::int64_t plan_work_budget() {
   return static_cast<std::int64_t>(setting_plan_work_budget.get());
 }
@@ -555,7 +559,8 @@ rammp::Setting<int> setting_plan_forks(
     "in the order one at a time takes them, so the plan is the same, only sooner, wherever no work "
     "budget decides (PlanWorkBudget, the slowed tilt search's, the grid budget): the work counted "
     "-- the plans taken, a fork reading the memos as they were when it was made -- is not one at a "
-    "time's, though it is the same from run to run. 1 (or 0): one at a time, as before.");
+    "time's, though it is the same from run to run. 1 (or 0): one at a time -- and so where the "
+    "program does one piece of work after the other anyhow (no rammp::Workers of its own).");
 
 int plan_forks() { return clamp(setting_plan_forks.get(), 1, 32); }
 
@@ -1317,6 +1322,10 @@ PlanModel::PlanModel(const PlannerInput &in)
   seat_enough_over_cm_ = max(0.0, static_cast<double>(setting_seat_enough.get()));
   hand_off_seat_reserve_cm_ =
       hand_off_ ? max(0.0, static_cast<double>(setting_climb_seat_reserve.get())) : 0.0;
+  if (model_.mass_kg > 0.0) {
+    mechanism_share_ = model_.seat.mechanism_mass_kg / model_.mass_kg;
+    payload_share_ = model_.seat.payload_mass_kg / model_.mass_kg;
+  }
   const int n = min(count(model_.legs), count(in.legs));
   legs_.resize(n);
   for (int i = 0; i < n; ++i) {
@@ -1331,6 +1340,8 @@ PlanModel::PlanModel(const PlannerInput &in)
     l.tyre = pl.tyre_width_cm;
     l.preload = pl.preload_cm;
     l.roll_local = unit(ml.roll_direction);
+    l.mass_share = model_.mass_kg > 0.0 ? ml.moving_mass_kg / model_.mass_kg : 0.0;
+    l.zero_pose = ml.zero_pose;
     if (l.five_bar) {
       l.grid_x0 = kColumnFromCm;
       l.grid_dx = kColumnStepCm;
@@ -1342,7 +1353,11 @@ PlanModel::PlanModel(const PlannerInput &in)
       }
     } else {
       l.table = &ml.four_bar;
+      l.x_of = FourBarLookup::x_of(ml.four_bar);
+      l.crank_of = FourBarLookup::crank_of(ml.four_bar);
       l.table_range = ml.four_bar.height_range();
+      l.table_mid = 0.5 * (l.table_range.x() + l.table_range.y());
+      l.x_mid = l.table->x_at(l.table_mid);
     }
   }
   face(in.origin, in.heading);
@@ -1354,6 +1369,7 @@ void PlanModel::face(const Vec2d &origin, const Vec2d &heading) {
   if (nearly_zero(heading_)) {
     heading_ = Vec2d(1.0, 0.0);
   }
+  margin_heading_ = unit(heading_);
   // +Y is the robot's right.
   right_ = Vec2d(-heading_.y(), heading_.x());
   cos_approach_ = max(1e-3, dot(heading_, terrain_.edge_normal));
@@ -1366,7 +1382,9 @@ void PlanModel::face(const Vec2d &origin, const Vec2d &heading) {
     for (int far_side = 0; far_side < 2; ++far_side) {
       l.level_offset[far_side] = contact_offset(i, level_, far_side != 0);
     }
+    l.clearance = WheelClearance(terrain_, l.roll_world, l.radius, l.tyre, dilation_);
   }
+  level_attitude_ = attitude_at(0.0, 0.0);
 }
 
 PlanModel::Axes PlanModel::axes(double pitch_deg, double roll_deg) const {
@@ -1405,9 +1423,7 @@ Vec2d PlanModel::wheel_xy(int leg, double s, double x) const {
 }
 
 double PlanModel::clearance_z(int leg, const Vec2d &xy) const {
-  const Leg &l = legs_[leg];
-  return tuning_.swing_clearance +
-         clearance_height(terrain_, xy, l.roll_world, l.radius, l.tyre, dilation_);
+  return tuning_.swing_clearance + legs_[leg].clearance.at(terrain_, xy);
 }
 
 double PlanModel::support_z(int leg, const Vec2d &xy, bool far_side) const {
@@ -1429,11 +1445,17 @@ double PlanModel::contact_centre_z(int leg, const Vec2d &xy, bool far_side, doub
 
 double PlanModel::corner_x(int leg, double z) const {
   const Leg &l = legs_[leg];
+  if (l.x_of.covers(z)) {
+    return l.x_of.at(z);
+  }
   return l.table ? l.table->x_at(z) : 0.0;
 }
 
 double PlanModel::corner_crank(int leg, double z) const {
   const Leg &l = legs_[leg];
+  if (l.crank_of.covers(z)) {
+    return l.crank_of.at(z);
+  }
   return l.table ? l.table->crank_at(z) : 0.0;
 }
 
@@ -1485,26 +1507,72 @@ double PlanModel::pose_margin_at(std::span<const Vec2d> leg_xz, std::uint32_t su
       ground += c.z();
     }
   }
+  const SupportHull hull(contacts);
+  const Vec3d legs = mass_with(xz);
+  const Vec2d swing = swing_at(seat_pitch_at(pitch_deg));
   Vec2d seat_pivot;
-  double seat_pitch = 0.0;
-  seat_at(pitch_deg, kFreeSeatX, support, on_far, 0u, xz, contacts, ground, a, o3, seat_pivot,
-          seat_pitch);
-  const Vec3d com = model_.seat.has ? model_.center_of_mass_at(xz, seat_pivot, seat_pitch)
-                                    : model_.center_of_mass_at(xz);
+  seat_at(kFreeSeatX, support, on_far, 0u, legs, swing, hull, count(contacts), ground, a, o3,
+          seat_pivot);
+  const Vec3d com = mass_with(legs, seat_pivot, swing);
   const Vec3d w = o3 + a.x * com.x() + a.y * com.y() + a.z * com.z();
   if (count(contacts) < 3) {
-    return count(contacts) == 0 ? -1e9 : hull_margin(contacts, xy_of(w));
+    return count(contacts) == 0 ? -1e9 : hull.margin(xy_of(w));
   }
   if (!dynamic) {
-    return hull_margin(contacts, xy_of(w));
+    return hull.margin(xy_of(w));
   }
-  return dynamic_margin(contacts, xy_of(w), w.z() - ground / count(contacts), heading_,
-                        margin_accel_, margin_decel_);
+  return stability::dynamic_margin_along(hull, xy_of(w), w.z() - ground / count(contacts),
+                                         margin_heading_, margin_accel_, margin_decel_);
 }
 
-double PlanModel::margin_for(const Vec3d &com, std::span<const Vec2d> contacts, double ground,
-                             const Axes &a, const Vec3d &o3) const {
-  return margin_for(com, SupportHull(contacts), count(contacts), ground, a, o3);
+Vec3d PlanModel::mass_with(std::span<const Vec2d> leg_xz) const {
+  Vec3d c = model_.center_of_mass;
+  if (model_.mass_kg <= 0.0) {
+    return c;
+  }
+  for (int i = 0; i < count(legs_) && i < count(leg_xz); ++i) {
+    const Leg &l = legs_[i];
+    c[0] += l.mass_share * (leg_xz[i].x() - l.zero_pose.x());
+    c[2] += l.mass_share * (leg_xz[i].y() - l.zero_pose.y());
+  }
+  return c;
+}
+
+Vec3d PlanModel::mass_with(Vec3d legs, const Vec2d &seat_pivot, const Vec2d &swing) const {
+  const ModelSeat &seat = model_.seat;
+  if (!seat.has || model_.mass_kg <= 0.0) {
+    return legs;
+  }
+  const Vec2d d = seat_pivot - seat.zero_pivot;
+  legs[0] += mechanism_share_ * d.x();
+  legs[2] += mechanism_share_ * d.y();
+  if (seat.payload_mass_kg > 0.0) {
+    const Vec2d moved = d + swing;
+    legs[0] += payload_share_ * moved.x();
+    legs[2] += payload_share_ * moved.y();
+  }
+  return legs;
+}
+
+double PlanModel::seat_pitch_at(double pitch_deg) const {
+  // The rider kept level against the base's pitch, as far as the platform
+  // turns.
+  const ModelSeat &seat = model_.seat;
+  return seat.has && seat.tilts
+             ? clamp(-deg_to_rad(pitch_deg), -seat.max_pitch_rad, seat.max_pitch_rad)
+             : 0.0;
+}
+
+Vec2d PlanModel::swing_at(double seat_pitch_rad) const {
+  const ModelSeat &seat = model_.seat;
+  if (!seat.has || !(seat.payload_mass_kg > 0.0)) {
+    return Vec2d{};
+  }
+  // (As stability::center_of_mass_at has it: nose up takes a point above the pivot aft and down.)
+  const double cs = cos(seat_pitch_rad), sn = sin(seat_pitch_rad);
+  const Vec2d off(seat.payload_offset.x() * cs - seat.payload_offset.y() * sn,
+                  seat.payload_offset.x() * sn + seat.payload_offset.y() * cs);
+  return off - seat.payload_offset;
 }
 
 double PlanModel::margin_for(const Vec3d &com, const SupportHull &hull, int num_contacts,
@@ -1513,29 +1581,20 @@ double PlanModel::margin_for(const Vec3d &com, const SupportHull &hull, int num_
   if (num_contacts < 3) {
     return num_contacts == 0 ? -1e9 : hull.margin(xy_of(w));
   }
-  return dynamic_margin(hull, xy_of(w), w.z() - ground / num_contacts, heading_, margin_accel_,
-                        margin_decel_);
+  return stability::dynamic_margin_along(hull, xy_of(w), w.z() - ground / num_contacts,
+                                         margin_heading_, margin_accel_, margin_decel_);
 }
 
-void PlanModel::seat_at(double pitch_deg, double seat_x, std::uint32_t support,
-                        std::uint32_t on_far, std::uint32_t touching, std::span<const Vec2d> leg_xz,
-                        std::span<const Vec2d> contacts, double ground, const Axes &a,
-                        const Vec3d &o3, Vec2d &out_pivot, double &out_pitch_rad, Vec2d *out_band,
+void PlanModel::seat_at(double seat_x, std::uint32_t support, std::uint32_t on_far,
+                        std::uint32_t touching, const Vec3d &legs, const Vec2d &swing,
+                        const SupportHull &hull, int num_contacts, double ground, const Axes &a,
+                        const Vec3d &o3, Vec2d &out_pivot, Vec2d *out_band,
                         std::uint32_t counts_down) const {
   if (out_band) {
     *out_band = Vec2d(1.0, 0.0);
   }
   const ModelSeat &seat = model_.seat;
   out_pivot = seat.zero_pivot;
-  out_pitch_rad = 0.0;
-  if (!seat.has) {
-    return;
-  }
-  // The rider kept level against the base's pitch, as far as the platform
-  // turns.
-  if (seat.tilts) {
-    out_pitch_rad = clamp(-deg_to_rad(pitch_deg), -seat.max_pitch_rad, seat.max_pitch_rad);
-  }
   if (!seat.shifts()) {
     return;
   }
@@ -1572,17 +1631,16 @@ void PlanModel::seat_at(double pitch_deg, double seat_x, std::uint32_t support,
       tuning_.min_stability_margin + (hand_off_ && down <= 3 ? kHandOffTripodReserveCm : 0.0);
   const double enough = required + seat_enough_over_cm_ + hand_off_seat_reserve_cm_;
   double best_x = home, best_score = -1e18;
-  // Every fore/aft tried and its margin, for the band. (The support's hull built once; the centre
-  // of mass affine in the seat's fore/aft: the seat's mechanism and its rider move with it.)
+  // Every fore/aft tried and its margin, for the band. (The centre of mass affine in the seat's
+  // fore/aft: the seat's mechanism and its rider move with it.)
   SmallVector<Vec2d, 64> tried;
-  const SupportHull hull(contacts);
-  const Vec3d com_home =
-      model_.center_of_mass_at(leg_xz, Vec2d(home, out_pivot.y()), out_pitch_rad);
+  const Vec3d com_home = mass_with(legs, Vec2d(home, out_pivot.y()), swing);
   const double per_cm =
       model_.mass_kg > 0.0 ? (seat.mechanism_mass_kg + seat.payload_mass_kg) / model_.mass_kg : 0.0;
+  // (Its margin at x, that weighed.)
   auto Try = [&](double x) {
     const double margin = margin_for(com_home + Vec3d(per_cm * (x - home), 0.0, 0.0), hull,
-                                     count(contacts), ground, a, o3);
+                                     num_contacts, ground, a, o3);
     const double score = min(margin, enough);
     if (out_band) {
       tried.push_back(Vec2d(x, margin));
@@ -1592,13 +1650,36 @@ void PlanModel::seat_at(double pitch_deg, double seat_x, std::uint32_t support,
       best_score = score;
       best_x = x;
     }
+    return margin;
   };
-  Try(home);
-  for (double x = home + kSeatStepCm; x <= r.y() + 1e-9; x += kSeatStepCm) {
-    Try(x);
-  }
-  for (double x = home - kSeatStepCm; x >= r.x() - 1e-9; x -= kSeatStepCm) {
-    Try(x);
+  // Outward from home, one way and then the other, as far as it can matter. The margin is the least
+  // of how far the mass is inside each edge, each a straight line in the fore/aft: where it falls
+  // on the way out it falls all the way, and where it is enough nothing further out is better or
+  // nearer. (For the band, on until it has fallen under what the band asks. kFalls, cm: by more
+  // than rounding.)
+  constexpr double kFalls = 1e-6;
+  auto is_over = [&](double margin, double before) {
+    const bool falls = margin < before - kFalls;
+    return out_band ? falls && margin < required - kFalls : falls || margin >= enough;
+  };
+  const double at_home = Try(home);
+  if (out_band || at_home < enough) {
+    double before = at_home;
+    for (double x = home + kSeatStepCm; x <= r.y() + 1e-9; x += kSeatStepCm) {
+      const double margin = Try(x);
+      if (is_over(margin, before)) {
+        break;
+      }
+      before = margin;
+    }
+    before = at_home;
+    for (double x = home - kSeatStepCm; x >= r.x() - 1e-9; x -= kSeatStepCm) {
+      const double margin = Try(x);
+      if (is_over(margin, before)) {
+        break;
+      }
+      before = margin;
+    }
   }
   out_pivot[0] = best_x;
   if (out_band) {
@@ -1684,69 +1765,193 @@ double PlanModel::belly(const Axes &a, const Vec2d &o) const {
   return floor;
 }
 
-InstantResult PlanModel::evaluate(const InstantQuery &q, double b_guess, bool at_guess,
-                                  int skip_leg) const {
+double PlanModel::support_need(const Instant &at, int i, double x) const {
+  const Leg &l = legs_[i];
+  const Axes &a = at.a;
+  const Vec3d &off = at.legs[i].off;
+  const Vec2d x_y0 = at.o + xy_of(a.x * x + a.y * l.y);
+  const Plane &p = at.legs[i].far_side ? terrain_.far_side : terrain_.near_side;
+  return p.height_at(x_y0 + xy_of(off)) - l.preload - a.x.z() * x - a.y.z() * l.y - off.z();
+}
+
+int PlanModel::planted_corners(const Instant &at, int (&out_on)[kMaxPlanLegs],
+                               double (&out_x)[kMaxPlanLegs]) const {
+  int num = 0;
+  for (int i = 0; i < count(legs_); ++i) {
+    out_x[i] = legs_[i].x_mid;
+    out_on[num] = i;
+    num += !legs_[i].five_bar && !at.legs[i].up ? 1 : 0;
+  }
+  return num;
+}
+
+int PlanModel::step_corners(const Instant &at, double b, const double (&needs)[kMaxPlanLegs],
+                            int (&on)[kMaxPlanLegs], int num, double (&x)[kMaxPlanLegs]) const {
+  int left = 0;
+  for (int n = 0; n < num; ++n) {
+    const int i = on[n];
+    const Leg &l = legs_[i];
+    const double z = (needs[i] - b) / at.legs[i].dd;
+    const double next = corner_x(i, clamp(z, l.table_range.x(), l.table_range.y()));
+    // (Where it comes to the same, or the ground asks the same wherever it is, once more changes
+    // nothing.)
+    on[left] = i;
+    left += at.legs[i].flat || next == x[i] ? 0 : 1;
+    x[i] = next;
+  }
+  return left;
+}
+
+PlanModel::Attitude PlanModel::attitude_at(double pitch_deg, double roll_deg) const {
+  Attitude out;
+  out.pitch_deg = pitch_deg;
+  out.roll_deg = roll_deg;
+  out.a = axes(pitch_deg, roll_deg);
+  const Axes &a = out.a;
+  // (A robot with more legs than a plan handles has its model made before it is refused.)
+  for (int i = 0; i < min(count(legs_), kMaxPlanLegs); ++i) {
+    for (int plane = 0; plane < 2; ++plane) {
+      out.off[i][plane] =
+          (a.z.z() == 1.0) ? legs_[i].level_offset[plane] : contact_offset(i, a, plane != 0);
+    }
+  }
+  for (int plane = 0; plane < 2; ++plane) {
+    const Vec2d &g = (plane ? terrain_.far_side : terrain_.near_side).gradient;
+    out.dd[plane] = a.z.z() - (g.x() * a.z.x() + g.y() * a.z.y());
+    out.flat[plane] = g.x() == 0.0 && g.y() == 0.0 && a.x.z() == 0.0;
+  }
+  out.seat_pitch_rad = seat_pitch_at(pitch_deg);
+  out.swing = swing_at(out.seat_pitch_rad);
+  return out;
+}
+
+PlanModel::Instant PlanModel::instant_of(const InstantQuery &q, bool band,
+                                         const Attitude &attitude) const {
+  Instant out;
+  out.q = q;
+  out.band = band;
+  out.a = attitude.a;
+  const Axes &a = out.a;
+  out.o = origin_at(q.s);
+  out.seat_pitch_rad = attitude.seat_pitch_rad;
+  out.swing = attitude.swing;
+  for (int i = 0; i < count(legs_); ++i) {
+    const Leg &l = legs_[i];
+    Instant::Leg &leg = out.legs[i];
+    // A leg touching down stands on its far surface as a support leg does,
+    // though it carries nothing yet.
+    leg.touch = (q.touching >> i) & 1u;
+    leg.up = ((q.airborne >> i) & 1u) && !leg.touch;
+    leg.far_side = ((q.on_far >> i) & 1u) || leg.touch;
+    if (!leg.up) {
+      const int plane = leg.far_side ? 1 : 0;
+      leg.off = attitude.off[i][plane];
+      leg.dd = attitude.dd[plane];
+      leg.flat = attitude.flat[plane];
+    }
+    if (l.five_bar) {
+      const double x = q.x[i];
+      leg.reach = reach(i, x);
+      leg.z = 0.5 * (leg.reach.x() + leg.reach.y());
+      leg.need = leg.up ? clearance_z(i, out.o + xy_of(a.x * x + a.y * l.y) + xy_of(a.z * leg.z))
+                        : support_need(out, i, x);
+    }
+  }
+  return out;
+}
+
+InstantResult PlanModel::evaluate(const Instant &at, double b_guess, bool at_guess, int skip_leg,
+                                  Corners *corners) const {
+  InstantResult r = corridor(at, b_guess, skip_leg, corners);
+  const double b = at_guess || r.lo > r.hi || r.lo >= std::numeric_limits<double>::max()
+                       ? b_guess
+                       : 0.5 * (r.lo + min(r.hi, r.lo + 60.0));
+  pose_at(at, b, r, corners);
+  return r;
+}
+
+InstantResult PlanModel::corridor(const Instant &at, double b_guess, int skip_leg,
+                                  Corners *corners) const {
   InstantResult r;
-  const Axes a = axes(q.pitch_deg, q.roll_deg);
-  const Vec2d o = origin_at(q.s);
+  const bool known = corners && corners->looked && corners->b_guess == b_guess;
+  const Axes &a = at.a;
+  const Vec2d &o = at.o;
   const double m = tuning_.leg_range_margin;
   r.lo = belly(a, o);
   r.lo_leg = -1;
   r.hi = std::numeric_limits<double>::max();
   r.hi_leg = -2;
+  // The corners on the ground: what each needs of the chassis at the guess.
+  double needs[kMaxPlanLegs];
+  if (!known) {
+    int on[kMaxPlanLegs];
+    double x[kMaxPlanLegs];
+    int num = planted_corners(at, on, x);
+    for (int pass = 0; num > 0; ++pass) {
+      for (int n = 0; n < num; ++n) {
+        needs[on[n]] = support_need(at, on[n], x[on[n]]);
+      }
+      num = pass == 2 ? 0 : step_corners(at, b_guess, needs, on, num, x);
+    }
+  }
   for (int i = 0; i < count(legs_); ++i) {
     if (i == skip_leg) {
       continue;
     }
     const Leg &l = legs_[i];
-    // A leg touching down stands on its far surface as a support leg does,
-    // though it carries nothing yet.
-    const bool touch = (q.touching >> i) & 1u;
-    const bool up = ((q.airborne >> i) & 1u) && !touch;
-    const bool far_side = ((q.on_far >> i) & 1u) || touch;
-    double x = l.five_bar ? q.x[i] : corner_x(i, 0.5 * (l.table_range.x() + l.table_range.y()));
-    // (A 5-bar's own column at its fore/aft: its table range is a corner's.)
-    double z = l.five_bar ? 0.5 * (reach(i, x).x() + reach(i, x).y())
-                          : 0.5 * (l.table_range.x() + l.table_range.y());
+    const Instant::Leg &leg = at.legs[i];
+    const Vec2d &range = l.five_bar ? leg.reach : l.table_range;
+    const double z_lo = range.x() + m, z_hi = range.y() - m;
     double lo = -std::numeric_limits<double>::max(), hi = std::numeric_limits<double>::max();
-    // (Where a support wheel touches against its centre: the leg, the
-    // attitude and the surface's alone, the same every pass.)
-    const Vec3d &off =
-        up ? Vec3d{}
-           : ((a.z.z() == 1.0) ? l.level_offset[far_side ? 1 : 0] : contact_offset(i, a, far_side));
-    for (int pass = 0; pass < 3; ++pass) {
-      const Vec2d reach2 = reach(i, x);
-      if (reach2.x() > reach2.y()) {
-        // Out of reach: no corridor at all (not one up to the top).
-        lo = std::numeric_limits<double>::max();
-        hi = -std::numeric_limits<double>::max();
-        break;
+    // The chassis height at which lifted leg i, at fore/aft x, has its wheel at z_hi for a need, and
+    // the wheel's height in the chassis with that at the guess.
+    auto lowest = [&](double need, double x) {
+      return need - a.x.z() * x - a.y.z() * l.y - a.z.z() * z_hi;
+    };
+    auto height = [&](double need, double x) {
+      return max((need - b_guess - a.x.z() * x - a.y.z() * l.y) / a.z.z(), z_lo);
+    };
+    if (known && !l.five_bar) {
+      lo = corners->bounds[i].x();
+      hi = corners->bounds[i].y();
+    } else if (range.x() > range.y()) {
+      // Out of reach: no corridor at all (not one up to the top).
+      lo = std::numeric_limits<double>::max();
+      hi = -std::numeric_limits<double>::max();
+    } else if (!leg.up) {
+      const double need = l.five_bar ? leg.need : needs[i];
+      lo = need - leg.dd * z_hi;
+      hi = need - leg.dd * z_lo;
+    } else if (l.five_bar) {
+      // (Its fore/aft is given; lifted and tilted, once more with the height just found: the profile
+      // under the wheel moves with it.)
+      const double x = at.q.x[i];
+      lo = lowest(leg.need, x);
+      if (a.z.z() != 1.0) {
+        const double z = height(leg.need, x);
+        lo = lowest(clearance_z(i, o + xy_of(a.x * x + a.y * l.y) + xy_of(a.z * z)), x);
       }
-      const double z_lo = reach2.x() + m, z_hi = reach2.y() - m;
-      const Vec2d x_y0 = o + xy_of(a.x * x + a.y * l.y);
-      if (!up) {
-        const Plane &p = far_side ? terrain_.far_side : terrain_.near_side;
-        const double k =
-            p.height_at(x_y0 + xy_of(off)) - l.preload - a.x.z() * x - a.y.z() * l.y - off.z();
-        const double dd = a.z.z() - (p.gradient.x() * a.z.x() + p.gradient.y() * a.z.y());
-        lo = k - dd * z_hi;
-        hi = k - dd * z_lo;
-        z = (k - b_guess) / dd;
-      } else {
-        const double need = clearance_z(i, x_y0 + xy_of(a.z * z));
-        lo = need - a.x.z() * x - a.y.z() * l.y - a.z.z() * z_hi;
-        hi = std::numeric_limits<double>::max();
-        z = max((need - b_guess - a.x.z() * x - a.y.z() * l.y) / a.z.z(), z_lo);
-      }
-      if (l.five_bar) {
-        // Its fore/aft is given; lifted and tilted, once more with the Z
-        // just found (the profile under the wheel moves with it).
-        if (!up || a.z.z() == 1.0 || pass > 0) {
+    } else {
+      // (As step_corners: a corner's fore/aft is that of its height, found from it three times over,
+      // or until it comes to the same.)
+      double x = l.x_mid, z = l.table_mid;
+      for (int pass = 0; pass < 3; ++pass) {
+        const double was = z;
+        const double need = clearance_z(i, o + xy_of(a.x * x + a.y * l.y) + xy_of(a.z * z));
+        lo = lowest(need, x);
+        z = height(need, x);
+        if (pass == 2) {
           break;
         }
-        continue;
+        const double next = corner_x(i, clamp(z, l.table_range.x(), l.table_range.y()));
+        if (next == x && z == was) {
+          break;
+        }
+        x = next;
       }
-      x = corner_x(i, clamp(z, l.table_range.x(), l.table_range.y()));
+    }
+    if (corners && !known) {
+      corners->bounds[i] = Vec2d(lo, hi);
     }
     if (lo > r.lo) {
       r.lo = lo;
@@ -1757,91 +1962,157 @@ InstantResult PlanModel::evaluate(const InstantQuery &q, double b_guess, bool at
       r.hi_leg = i;
     }
   }
-  const double b = at_guess || r.lo > r.hi || r.lo >= std::numeric_limits<double>::max()
-                       ? b_guess
-                       : 0.5 * (r.lo + min(r.hi, r.lo + 60.0));
-  pose_at(q, b, r);
+  if (corners && skip_leg == kNone) {
+    corners->looked = true;
+    corners->b_guess = b_guess;
+  }
   return r;
 }
 
-void PlanModel::pose_at(const InstantQuery &q, double b, InstantResult &r) const {
-  const Axes a = axes(q.pitch_deg, q.roll_deg);
-  const Vec2d o = origin_at(q.s);
+void PlanModel::stand_at(const Instant &at, double b, bool all, Stand &out,
+                         Corners *corners) const {
+  const bool known = corners && corners->posed && corners->b == b;
+  const Axes &a = at.a;
+  const Vec2d &o = at.o;
   const Vec3d o3(o.x(), o.y(), b);
   const double m = tuning_.leg_range_margin;
-  r.b = b;
-  r.reach = true;
-  SmallVector<Vec2d, kMaxPlanLegs> xz;
-  SmallVector<Vec2d, kMaxPlanLegs> contacts;
-  double ground = 0.0;
+  // The corners on the ground, where they stand.
+  double needs[kMaxPlanLegs], xs[kMaxPlanLegs];
+  if (!known) {
+    int on[kMaxPlanLegs];
+    int num = planted_corners(at, on, xs);
+    for (int pass = 0; pass < 3 && num > 0; ++pass) {
+      for (int n = 0; n < num; ++n) {
+        needs[on[n]] = support_need(at, on[n], xs[on[n]]);
+      }
+      num = step_corners(at, b, needs, on, num, xs);
+    }
+  }
   for (int i = 0; i < count(legs_); ++i) {
     const Leg &l = legs_[i];
-    const bool touch = (q.touching >> i) & 1u;
-    const bool up = ((q.airborne >> i) & 1u) && !touch;
-    const bool far_side = ((q.on_far >> i) & 1u) || touch;
-    double x = l.five_bar ? q.x[i] : corner_x(i, 0.5 * (l.table_range.x() + l.table_range.y()));
-    double z = l.five_bar ? 0.5 * (reach(i, x).x() + reach(i, x).y()) : 0.0;
+    const Instant::Leg &leg = at.legs[i];
+    const Vec2d &range = l.five_bar ? leg.reach : l.table_range;
+    const double z_lo = range.x() + m, z_hi = range.y() - m;
+    double x = l.five_bar ? at.q.x[i] : l.x_mid;
+    double z = l.five_bar ? leg.z : 0.0;
     bool ok = true;
-    // (As Evaluate: the same every pass.)
-    const Vec3d off =
-        up ? Vec3d{}
-           : ((a.z.z() == 1.0) ? l.level_offset[far_side ? 1 : 0] : contact_offset(i, a, far_side));
-    for (int pass = 0; pass < 3; ++pass) {
-      const Vec2d reach2 = reach(i, x);
-      const double z_lo = reach2.x() + m, z_hi = reach2.y() - m;
-      const Vec2d x_y0 = o + xy_of(a.x * x + a.y * l.y);
-      if (!up) {
-        const Plane &p = far_side ? terrain_.far_side : terrain_.near_side;
-        const double k =
-            p.height_at(x_y0 + xy_of(off)) - l.preload - a.x.z() * x - a.y.z() * l.y - off.z();
-        const double dd = a.z.z() - (p.gradient.x() * a.z.x() + p.gradient.y() * a.z.y());
-        z = (k - b) / dd;
-        ok = reach2.x() <= reach2.y() && z >= z_lo - 1e-9 && z <= z_hi + 1e-9;
-      } else {
-        const double need = clearance_z(i, x_y0 + xy_of(a.z * z));
-        const double want = (need - b - a.x.z() * x - a.y.z() * l.y) / a.z.z();
-        ok = reach2.x() <= reach2.y() && want <= z_hi + 1e-9;
-        z = max(want, z_lo);
+    // Where a leg's wheel is for what the ground asks of it.
+    auto stands = [&](double need) {
+      z = (need - b) / leg.dd;
+      ok = range.x() <= range.y() && z >= z_lo - 1e-9 && z <= z_hi + 1e-9;
+    };
+    auto carried = [&](double need) {
+      const double want = (need - b - a.x.z() * x - a.y.z() * l.y) / a.z.z();
+      ok = range.x() <= range.y() && want <= z_hi + 1e-9;
+      z = max(want, z_lo);
+    };
+    auto clearance = [&]() {
+      return clearance_z(i, o + xy_of(a.x * x + a.y * l.y) + xy_of(a.z * z));
+    };
+    if (known && !l.five_bar) {
+      x = corners->xz[i].x();
+      z = corners->xz[i].y();
+      ok = corners->ok[i];
+    } else if (!leg.up) {
+      stands(l.five_bar ? leg.need : needs[i]);
+      x = l.five_bar ? x : xs[i];
+    } else if (l.five_bar) {
+      // (As evaluate: lifted and tilted, once more.)
+      carried(leg.need);
+      if (a.z.z() != 1.0) {
+        carried(clearance());
       }
-      if (l.five_bar) {
-        // (As Evaluate: lifted and tilted, once more.)
-        if (!up || a.z.z() == 1.0 || pass > 0) {
+    } else {
+      for (int pass = 0; pass < 3; ++pass) {
+        const double was = z;
+        carried(clearance());
+        const double next = corner_x(i, clamp(z, l.table_range.x(), l.table_range.y()));
+        const bool same = next == x && z == was;
+        x = next;
+        if (same) {
           break;
         }
-        continue;
       }
-      x = corner_x(i, clamp(z, l.table_range.x(), l.table_range.y()));
     }
-    r.reach = r.reach && ok;
-    r.leg_x[i] = x;
-    r.leg_z[i] = z;
-    xz.push_back(Vec2d(x, z));
-    if (!up && !touch) // one touching down carries nothing yet
+    if (corners && !known) {
+      corners->xz[i] = Vec2d(x, z);
+      corners->ok[i] = ok;
+    }
+    out.reach = out.reach && ok;
+    if (!out.reach && !all) {
+      return;
+    }
+    out.xz.push_back(Vec2d(x, z));
+    if (!leg.up && !leg.touch) // one touching down carries nothing yet
     {
-      const Vec3d c = o3 + a.x * x + a.y * l.y + a.z * z + off;
-      contacts.push_back(xy_of(c));
-      ground += c.z();
+      const Vec3d c = o3 + a.x * x + a.y * l.y + a.z * z + leg.off;
+      out.contacts.push_back(xy_of(c));
+      out.ground += c.z();
     }
   }
-  r.support = count(contacts);
-  Vec2d seat_pivot;
-  double seat_pitch = 0.0;
-  seat_at(q.pitch_deg, q.seat_x, ~q.airborne | q.touching, q.on_far | q.touching,
-          q.touching | q.carried, xz, contacts, ground, a, o3, seat_pivot, seat_pitch, &r.seat_band,
+  if (corners) {
+    corners->posed = true;
+    corners->b = b;
+  }
+}
+
+Vec3d PlanModel::mass_at(const Instant &at, const Vec3d &o3, const Stand &stand,
+                         const SupportHull &hull, Vec2d &out_pivot, Vec2d *out_band) const {
+  const InstantQuery &q = at.q;
+  const Axes &a = at.a;
+  const Vec3d legs = mass_with(stand.xz);
+  seat_at(q.seat_x, ~q.airborne | q.touching, q.on_far | q.touching, q.touching | q.carried, legs,
+          at.swing, hull, count(stand.contacts), stand.ground, a, o3, out_pivot, out_band,
           setting_carried_centre_counts_down.get() != 0 ? q.carried : 0u);
+  const Vec3d com = mass_with(legs, out_pivot, at.swing);
+  return o3 + a.x * com.x() + a.y * com.y() + a.z * com.z();
+}
+
+void PlanModel::pose_at(const Instant &at, double b, InstantResult &r, Corners *corners) const {
+  r.b = b;
+  Stand stand;
+  stand_at(at, b, true, stand, corners);
+  r.reach = stand.reach;
+  for (int i = 0; i < count(stand.xz); ++i) {
+    r.leg_x[i] = stand.xz[i].x();
+    r.leg_z[i] = stand.xz[i].y();
+  }
+  const int contacts = count(stand.contacts);
+  r.support = contacts;
+  const SupportHull hull(stand.contacts);
+  Vec2d seat_pivot;
+  r.seat_band = Vec2d(1.0, 0.0);
+  const Vec3d w = mass_at(at, Vec3d(at.o.x(), at.o.y(), b), stand, hull, seat_pivot,
+                          at.band ? &r.seat_band : nullptr);
   r.seat_x = seat_pivot.x();
-  r.seat_pitch_rad = seat_pitch;
-  const Vec3d com = model_.seat.has ? model_.center_of_mass_at(xz, seat_pivot, seat_pitch)
-                                    : model_.center_of_mass_at(xz);
-  const Vec3d w = o3 + a.x * com.x() + a.y * com.y() + a.z * com.z();
-  if (count(contacts) < 3) {
-    r.margin = r.static_margin = count(contacts) == 0 ? -1e9 : hull_margin(contacts, xy_of(w));
+  r.seat_pitch_rad = at.seat_pitch_rad;
+  if (contacts < 3) {
+    r.margin = r.static_margin = contacts == 0 ? -1e9 : hull.margin(xy_of(w));
     return;
   }
-  const double h = w.z() - ground / count(contacts);
-  const SupportHull hull(contacts);
+  const double h = w.z() - stand.ground / contacts;
   r.static_margin = hull.margin(xy_of(w));
-  r.margin = dynamic_margin(hull, xy_of(w), h, heading_, margin_accel_, margin_decel_);
+  r.margin = stability::dynamic_margin_along(hull, xy_of(w), h, margin_heading_, margin_accel_,
+                                             margin_decel_);
+}
+
+bool PlanModel::holds(const Instant &at, double b, double least_margin) const {
+  Stand stand;
+  stand_at(at, b, false, stand);
+  if (!stand.reach) {
+    return false;
+  }
+  const int contacts = count(stand.contacts);
+  const SupportHull hull(stand.contacts);
+  Vec2d seat_pivot;
+  const Vec3d w = mass_at(at, Vec3d(at.o.x(), at.o.y(), b), stand, hull, seat_pivot, nullptr);
+  const double margin =
+      contacts == 0 ? -1e9
+      : contacts < 3
+          ? hull.margin(xy_of(w))
+          : stability::dynamic_margin_along(hull, xy_of(w), w.z() - stand.ground / contacts,
+                                            margin_heading_, margin_accel_, margin_decel_);
+  return margin >= least_margin - 1e-9;
 }
 
 // --- the planner -------------------------------------------------------------------------
@@ -2286,6 +2557,20 @@ private:
   InstantQuery query(const Plan &p, int k, std::uint32_t air, std::uint32_t far_side,
                      std::uint32_t no_carry = 0) const;
   bool feasible(const InstantQuery &q, double b_guess, InstantResult *out = nullptr) const;
+  /**
+   * q looked into (PlanModel::instant_of); band: its poses are to say their seat_band. The last tilt asked
+   * for is kept: a stretch is searched at one tilt after another, over all its samples at each.
+   */
+  PlanModel::Instant instant(const InstantQuery &q, bool band) const {
+    if (q.pitch_deg == 0.0 && q.roll_deg == 0.0) {
+      return m_.instant_of(q, band);
+    }
+    if (tilted_.pitch_deg != q.pitch_deg || tilted_.roll_deg != q.roll_deg) {
+      tilted_ = m_.attitude_at(q.pitch_deg, q.roll_deg);
+    }
+    return m_.instant_of(q, band, tilted_);
+  }
+  mutable PlanModel::Attitude tilted_;
   /** Feasible, remembered in the plan by everything it is asked with. */
   bool stands(const Plan &p, const InstantQuery &q, double b_guess) const;
   std::uint64_t instant_key(const InstantQuery &q, double b_guess) const;
@@ -2323,9 +2608,11 @@ private:
   std::vector<int> dp_stages(const Plan &q, int ka, int kb) const;
   /**
    * What an instant keeps, for the search: the least of its margin over the requirement and its
-   * corridor over the least (very negative where it has no pose).
+   * corridor over the least (very negative where it has no pose). corners: of the instants a stage
+   * asks about, all with the same corners.
    */
-  double dp_score(const InstantQuery &q, double b_guess) const;
+  double dp_score(const InstantQuery &q, double b_guess,
+                  PlanModel::Corners *corners = nullptr) const;
   /** The time (s) from sample k - 1 to k at the planned speed (a planned stop's dwell apart). */
   double step_seconds(const Plan &p, int k) const {
     return ds_ / max(kMinTimingSpeed, 0.5 * (p.v[k] + p.v[k - 1]));
@@ -2455,6 +2742,10 @@ private:
    * out_why what it is.
    */
   int late_wheel(const Plan &p, double *out_short = nullptr, std::string *out_why = nullptr) const;
+  /** All that late_wheel looks at in p, hashed; and of the last plan it found no wheel late in: its
+   *  heights are found with every wheel in time, and then verified, and with the seat again. */
+  std::uint64_t timing_key(const Plan &p) const;
+  mutable std::uint64_t in_time_key_ = 0;
   bool verify_plan(Plan &p) const;
   void settle(Plan &p) const;
   /**
@@ -2767,9 +3058,12 @@ private:
   void join(Planner &f, bool taken) const;
   /**
    * How many forks to make at once here (1: none; never in a fork, nor
-   * in the tilt search made slower, whose attempts are counted).
+   * in the tilt search made slower, whose attempts are counted; nor where the program does one piece
+   * of work after the other: a plan made ahead of the one it needs is then only more to wait for).
    */
-  int forks_now() const { return is_fork() || slow_tilt_ ? 1 : plan_forks(); }
+  int forks_now() const {
+    return is_fork() || slow_tilt_ || Workers::current().one_by_one() ? 1 : plan_forks();
+  }
 };
 
 std::unique_ptr<Planner> Planner::fork() const {
@@ -2961,7 +3255,7 @@ double Planner::deepest_standing_x(const Plan &at, int side, int k, double from,
     q = query(at, k, air_of[k] & ~(1u << leg), far_of[k] | (1u << leg));
     q.x[leg] = from;
     ++work_;
-    const InstantResult r = m_.evaluate(q, b_guess_at(at, k), false, leg);
+    const InstantResult r = m_.corridor(instant(q, false), b_guess_at(at, k), leg);
     if (r.lo > r.hi) {
       return kNoValue;
     }
@@ -3088,12 +3382,22 @@ void Planner::passes(Plan &p) const {
     auto first = [half](int k) { return max(k - half, (k + 1) / 2); };
     std::vector<double> least;
     least.resize(num_s_);
+    // (Those that may yet be the least of a window, the least first: a window begins and ends no
+    // sooner than the one before it.)
+    std::vector<int> may;
+    may.resize(num_s_);
+    int from = 0, to = 0, in = 0;
     for (int k = 0; k < num_s_; ++k) {
-      double l = p.v[k];
-      for (int j = first(k); j <= min(num_s_ - 1, k + half); ++j) {
-        l = min(l, p.v[j]);
+      for (; in <= min(num_s_ - 1, k + half); ++in) {
+        while (to > from && p.v[may[to - 1]] >= p.v[in]) {
+          --to;
+        }
+        may[to++] = in;
       }
-      least[k] = l;
+      while (may[from] < first(k)) {
+        ++from;
+      }
+      least[k] = p.v[may[from]];
     }
     for (int k = 0; k < num_s_; ++k) {
       double sum = 0.0;
@@ -3311,24 +3615,35 @@ void Planner::compute_air_masks(Plan &p) const {
   // (A centre wheel carrying for its rear's lift once down: from its
   // touchdown a half sample on, the other way about from Touch's pad.)
   const bool carries = touch_lift();
+  p.air.assign(num_s_, 0);
+  p.far_side.assign(num_s_, 0);
+  p.touch.assign(num_s_, 0);
   p.carry.assign(num_s_, 0);
-  for (int k = 0; k < num_s_; ++k) {
-    const double s = s_at(k);
-    std::uint32_t air = 0, far_side = 0, touch = 0, carry = 0;
-    for (int i = 0; i < n_; ++i) {
-      const WheelPlan &w = p.wheels[i];
-      if (s + pad >= w.s_lift_start && s - pad < w.s_loaded) {
-        air |= 1u << i;
-        touch |= (s + pad >= w.s_down ? 1u : 0u) << i;
-        carry |= (carries && m_.is_centre(i) && s - pad >= w.s_down ? 1u : 0u) << i;
-      } else if (s - pad >= w.s_loaded) {
-        far_side |= 1u << i;
-      }
+  // Each wheel's stretches, from the first sample of each: they are in the order of the travel.
+  auto first = [&](double s, double shift) {
+    int k = static_cast<int>(clamp(ceil((s - shift) / ds_), 0.0, static_cast<double>(num_s_)));
+    while (k > 0 && s_at(k - 1) + shift >= s) {
+      --k;
     }
-    p.air[k] = air;
-    p.far_side[k] = far_side;
-    p.touch[k] = touch;
-    p.carry[k] = carry;
+    while (k < num_s_ && !(s_at(k) + shift >= s)) {
+      ++k;
+    }
+    return k;
+  };
+  auto mark = [](std::vector<std::uint32_t> &masks, int from, int to, int leg) {
+    for (int k = from; k < to; ++k) {
+      masks[k] |= 1u << leg;
+    }
+  };
+  for (int i = 0; i < n_; ++i) {
+    const WheelPlan &w = p.wheels[i];
+    const int lifts = first(w.s_lift_start, pad), loaded = first(w.s_loaded, -pad);
+    mark(p.air, lifts, loaded, i);
+    mark(p.touch, max(lifts, first(w.s_down, pad)), loaded, i);
+    if (carries && m_.is_centre(i)) {
+      mark(p.carry, max(lifts, first(w.s_down, -pad)), loaded, i);
+    }
+    mark(p.far_side, loaded, num_s_, i);
   }
 }
 
@@ -3914,7 +4229,7 @@ bool Planner::stands(const Plan &, const InstantQuery &q, double b_guess) const 
 bool Planner::feasible(const InstantQuery &q, double b_guess, InstantResult *out) const {
   ++count_feasible_;
   InstantResult r;
-  return find_pose(m_, q, b_guess, req_for(q), out ? *out : r, &work_);
+  return find_pose(m_, instant(q, false), b_guess, req_for(q), out ? *out : r, &work_);
 }
 
 void Planner::speed_envelope(Plan &p) const {
@@ -4399,7 +4714,19 @@ bool Planner::centre_paths_knots(Plan &p, double xf, double x_lift, double x_lan
       // At the cruise speed first: a walk that keeps to it keeps to any slower one, and never asks
       // the robot to slow for it. Where that does not fit, at the floor speed: the speed envelope
       // then slows the robot where it walks (its walk cap).
-      for (const double v : {cruise_, max(floor_, kMinTimingSpeed)}) {
+      // A bound that asks it forward from where the walk begins on asks no more than it can have
+      // walked by then: at once where a front corner the stance holds up already has it, the
+      // level-in made standing, and otherwise only where neither speed has a walk that is in time.
+      struct Way {
+        double v = 0.0;
+        bool late = false;
+      };
+      const double slow = max(floor_, kMinTimingSpeed);
+      const bool from_here = front_b >= 0.0 && front_a <= level_from_s_;
+      const Way in_time_first[] = {{cruise_, false}, {slow, false}, {cruise_, true}, {slow, true}};
+      const Way late_first[] = {{cruise_, false}, {cruise_, true}, {slow, true}};
+      for (const auto &[v, late] :
+           from_here ? std::span<const Way>(late_first) : std::span<const Way>(in_time_first)) {
         const double step = ds_ * css / v;
         for (int k = 1; k < num_s_; ++k) {
           // Fast aft only inside its own window, where it is off the
@@ -4416,10 +4743,16 @@ bool Planner::centre_paths_knots(Plan &p, double xf, double x_lift, double x_lan
           }
         }
         std::vector<double> path;
-        if (rate_path(bands, up, down, x0, wish, path, stuck)) {
+        std::vector<Vec2d> within = bands;
+        double most = x0;
+        for (int k = 0; late && k < num_s_; ++k) {
+          most += k > 0 ? up[k] : 0.0;
+          within[k][0] = min(within[k].x(), most);
+        }
+        if (rate_path(within, up, down, x0, wish, path, stuck)) {
           p.x[side] = smooth_centre_path(path, smooth, ds_);
           path_found = true;
-          ground_hold_path(p, at_floor, side, bands, up, down, wish, smooth, hold);
+          ground_hold_path(p, at_floor, side, within, up, down, wish, smooth, hold);
           break;
         }
       }
@@ -4534,7 +4867,7 @@ void Planner::ground_hold_path(Plan &p, const Plan &at_floor, int side,
       q.x[leg] = x;
       q.seat_x = seat.x_range.x();
       ++work_;
-      return m_.evaluate(q, b_guess_at(timed, k)).margin;
+      return m_.evaluate(instant(q, false), b_guess_at(timed, k)).margin;
     };
     const double mf = margin_at(from);
     if (mf >= need) {
@@ -4712,11 +5045,11 @@ std::vector<int> Planner::dp_stages(const Plan &q, int ka, int kb) const {
   return stages;
 }
 
-double Planner::dp_score(const InstantQuery &q, double b_guess) const {
+double Planner::dp_score(const InstantQuery &q, double b_guess, PlanModel::Corners *corners) const {
   // What an instant keeps: its margin over the requirement and its corridor over the least,
   // whichever is less; a pose that does not reach, or a set never lifted together, is no pose.
   ++work_;
-  const InstantResult r = m_.evaluate(q, b_guess);
+  const InstantResult r = m_.evaluate(instant(q, false), b_guess, false, kNone, corners);
   ++count_feasible_;
   return r.lo > r.hi || !r.reach || is_forbidden_set(in_.model, q.airborne, m_.is_climb())
              ? -1e6
@@ -4830,10 +5163,12 @@ void Planner::centre_paths_dp(Plan &p) const {
         const double stage_cm = s > 0 ? s_at(k) - s_at(stages[s - 1]) : 0.0;
         const double step =
             dwell ? 1e6 : (s > 0 && stages[s - 1] < k_walk ? 0.0 : stage_cm * css / v_max);
+        PlanModel::Corners corners;
         for (int j = 0; j < nx; ++j) {
           const double x = x_of(j);
-          const double here = k >= k0 ? dp_score(query_at(k, x, v_dp[k]), b_guess_at(q, k))
-                                      : std::numeric_limits<double>::max();
+          const double here = k >= k0
+                                  ? dp_score(query_at(k, x, v_dp[k]), b_guess_at(q, k), &corners)
+                                  : std::numeric_limits<double>::max();
           Cell &c = cells[s * nx + j];
           const double Short = min(here, 0.0);
           if (s == 0) {
@@ -5033,6 +5368,7 @@ void Planner::centre_paths_joint(Plan &p, int ka, int kb) const {
     const double stage_cm = s > 0 ? s_at(k) - s_at(stages[s - 1]) : 0.0;
     const double step =
         dwell ? 1e6 : (s > 0 && stages[s - 1] < k_walk ? 0.0 : stage_cm * css / v_max);
+    PlanModel::Corners corners;
     for (int jl = 0; jl < nx[0]; ++jl) {
       for (int jr = 0; jr < nx[1]; ++jr) {
         // The first and last stages are the paths' own.
@@ -5042,8 +5378,9 @@ void Planner::centre_paths_joint(Plan &p, int ka, int kb) const {
         }
         const double xl = s == last ? x_to[0] : x_of(0, jl);
         const double xr = s == last ? x_to[1] : x_of(1, jr);
-        const double here = k >= k0 ? dp_score(query_at(k, xl, xr, q.v[k]), b_guess_at(q, k))
-                                    : std::numeric_limits<double>::max();
+        const double here = k >= k0
+                                ? dp_score(query_at(k, xl, xr, q.v[k]), b_guess_at(q, k), &corners)
+                                : std::numeric_limits<double>::max();
         Cell &c = cells[s * ns + jl * nx[1] + jr];
         const double Short = min(here, 0.0);
         if (s == 0) {
@@ -5196,7 +5533,7 @@ bool Planner::height_path(Plan &p) const {
       // Known to fail already: carried through on the legs' reach alone,
       // so that the rest of the path is still planned.
       ++work_;
-      const InstantResult r0 = m_.evaluate(q, b_guess_at(p, k));
+      const InstantResult r0 = m_.corridor(instant(q, false), b_guess_at(p, k));
       const bool band = r0.lo <= r0.hi;
       bands[c] = band ? Vec2d(r0.lo, min(r0.hi, r0.lo + 80.0)) : Vec2d(-1e6, 1e6);
       wish[c] = band ? 0.5 * (bands[c].x() + bands[c].y()) : b_guess_at(p, k);
@@ -5213,7 +5550,8 @@ bool Planner::height_path(Plan &p) const {
       hi = found->y();
     } else {
       ++count_feasible_;
-      const Vec2d heights = standing_heights(m_, q, b_guess_at(p, k), req_for(q), &work_);
+      const Vec2d heights =
+          standing_heights(m_, instant(q, false), b_guess_at(p, k), req_for(q), &work_);
       lo = heights.x();
       hi = heights.y();
       band_memo_[key] = Vec2d(lo, hi);
@@ -5245,7 +5583,7 @@ bool Planner::height_path(Plan &p) const {
       InstantQuery q0 = q;
       q0.touching = 0;
       ++work_;
-      const InstantResult r0 = m_.evaluate(q0, b_guess_at(p, k));
+      const InstantResult r0 = m_.corridor(instant(q0, false), b_guess_at(p, k));
       if (r0.lo <= r0.hi) {
         wish[c] = clamp(0.5 * (r0.lo + min(r0.hi, r0.lo + 80.0)), lo, hi);
       }
@@ -5503,7 +5841,7 @@ Vec2d Planner::level_in_heights(const InstantQuery &q, double b) const {
     (s_curve_seconds(mid, speed, accel) <= level_in_seconds_ ? most : too_far) = mid;
   }
   ++work_;
-  const InstantResult r = m_.evaluate(q, b);
+  const InstantResult r = m_.evaluate(instant(q, false), b);
   Vec2d out(-std::numeric_limits<double>::max(), std::numeric_limits<double>::max());
   for (int i = 0; i < n_; ++i) {
     // (A chassis higher by some has every leg lower by that.)
@@ -5513,7 +5851,25 @@ Vec2d Planner::level_in_heights(const InstantQuery &q, double b) const {
   return out;
 }
 
+std::uint64_t Planner::timing_key(const Plan &p) const {
+  std::uint64_t key = 0x5bd1e995;
+  for (const std::vector<double> *path : {&p.x[0], &p.x[1], &p.b, &p.v}) {
+    key = hash64(path->data(), path->size() * sizeof(double), key);
+  }
+  for (const WheelPlan &w : p.wheels) {
+    const double wheel[6] = {w.s_clear,      w.s_land,     w.t_plant,
+                             w.s_lift_start, w.lift_speed, w.held_from_start ? 1.0 : 0.0};
+    key = hash64(wheel, sizeof(wheel), key);
+  }
+  return key;
+}
+
 int Planner::late_wheel(const Plan &p, double *out_short, std::string *out_why) const {
+  // (A plan with stops rests at them as long as its poses take: not in the key.)
+  const std::uint64_t key = p.stops > 0 ? 0 : timing_key(p);
+  if (key != 0 && key == in_time_key_) {
+    return kNone;
+  }
   std::vector<double> rests;
   if (p.stops > 0) {
     rests.resize(num_s_);
@@ -5560,6 +5916,7 @@ int Planner::late_wheel(const Plan &p, double *out_short, std::string *out_why) 
       return i;
     }
   }
+  in_time_key_ = key;
   return kNone;
 }
 
@@ -5615,7 +5972,7 @@ bool Planner::verify_plan(Plan &p) const {
   // A pose: reaching, inside its margin and its corridor.
   auto check_pose = [&](int k, const InstantQuery &q, double b, const char *what) {
     ++work_;
-    const InstantResult r = m_.evaluate(q, b, true);
+    const InstantResult r = m_.evaluate(instant(q, false), b, true);
     if (!r.reach) {
       fail(k, text("%s: a leg cannot reach at %.0f cm", what, s_at(k)));
     } else if (r.margin < req_for(q) - 1e-6) {
@@ -5630,7 +5987,7 @@ bool Planner::verify_plan(Plan &p) const {
   for (int k = k0; k < num_s_; ++k) {
     const InstantQuery q = query(p, k, p.air[k], p.far_side[k]);
     ++work_;
-    const InstantResult r = m_.evaluate(q, p.b[k], true);
+    const InstantResult r = m_.evaluate(instant(q, true), p.b[k], true);
     p.margin[k] = r.margin;
     p.seat_x[k] = r.seat_x;
     if (has(p.seat_band, k) && !has(p.seat_fix, k)) {
@@ -8472,7 +8829,7 @@ bool Planner::stopped() const {
   if (!stopped_why_.empty()) {
     return true;
   }
-  if (give_up_ && give_up_->load(std::memory_order_acquire)) {
+  if ((give_up_ && give_up_->load(std::memory_order_acquire)) || in_.is_given_up()) {
     stopped_why_ = "no longer wanted";
     return true;
   }
@@ -8613,6 +8970,11 @@ bool is_better_plan(const CurbSchedule &a, const CurbSchedule &b) {
 
 static CurbSchedule plan_crossing_on(const PlannerInput &in,
                                      const std::atomic<bool> *give_up = nullptr) {
+  if ((give_up && give_up->load(std::memory_order_acquire)) || in.is_given_up()) {
+    CurbSchedule none;
+    none.summary = "no longer wanted";
+    return none;
+  }
   // The plan's samples laid on the terrain (anchor_plan_origin): where the robot stands no longer
   // decides where they fall against the edge. A plan sampled every centimetre still turns on where
   // its samples fall, so it is made twice, side by side -- the edge on a sample, and half a sample
@@ -8716,14 +9078,14 @@ static CurbSchedule plan_crossing_at_seat_height(const PlannerInput &in,
     // No longer wanted: neither is.
     if (whole_task.is_valid()) {
       drop_whole.store(true, std::memory_order_release);
-      whole_task.wait();
+      whole_task.drop();
     }
     return out;
   }
   if (out.is_valid()) {
     if (whole_task.is_valid()) {
       drop_whole.store(true, std::memory_order_release);
-      whole_task.wait();
+      whole_task.drop();
     }
     out.lines.push_back(
         text("the seat planned over %.0f%% of its forward reach (to %.1f cm; SeatTravel)",
@@ -8775,6 +9137,9 @@ std::string problem(const PlannerInput &in) {
                seat.height_cm, seat.x_range, seat.max_pitch_rad, seat.shift_speed_cm_s,
                seat.aft_speed_up_cm_s, seat.fore_slow_down_cm_s, seat.shift_accel_cm_s2)) {
     return "the robot's model has a number that is none";
+  }
+  if (const Vec2d &r = seat.x_range; seat.has && max(abs(r.x()), abs(r.y())) > kMostSeatCm) {
+    return text("the seat goes %.0f to %.0f cm fore and aft", r.x(), r.y());
   }
   const Terrain &t = in.terrain;
   if (!numbers(t.near_side.origin, t.near_side.gradient, t.far_side.origin, t.far_side.gradient,
@@ -8834,7 +9199,7 @@ CurbSchedule plan_crossing(const PlannerInput &in) {
   if (first.is_valid()) {
     if (low_task.is_valid()) {
       give_up.store(true, std::memory_order_release);
-      low_task.wait();
+      low_task.drop();
     }
     first.lines.push_back(
         text("the seat held at %.1f cm (its reach there %+.1f..%+.1f cm), not the fallback's %.1f",

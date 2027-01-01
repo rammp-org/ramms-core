@@ -250,16 +250,21 @@ std::vector<std::uint8_t> about_stops(std::span<const double> v, std::span<const
  * Whether the robot stands at an instant with least_margin (cm), over min_corridor_cm of chassis
  * heights: every leg reaching, the belly clear, and no set off the ground that is never lifted
  * together (is_forbidden_set). out: the pose it does so with (or the best there is), looked for
- * about b_guess first. evaluated, where given, counts what was looked at.
+ * about b_guess first (its seat_band left empty). evaluated, where given, counts what was looked at.
  */
 bool find_pose(const PlanModel &m, const InstantQuery &q, double b_guess, double least_margin,
                InstantResult &out, std::int64_t *evaluated = nullptr);
+/** The same of an instant already looked into (PlanModel::instant_of). */
+bool find_pose(const PlanModel &m, const PlanModel::Instant &at, double b_guess,
+               double least_margin, InstantResult &out, std::int64_t *evaluated = nullptr);
 
 /**
  * The chassis heights (world, cm; X least, Y most) the robot stands at an instant with, those about
  * find_pose's: X over Y where there is none.
  */
 Vec2d standing_heights(const PlanModel &m, const InstantQuery &q, double b_guess,
+                       double least_margin, std::int64_t *evaluated = nullptr);
+Vec2d standing_heights(const PlanModel &m, const PlanModel::Instant &at, double b_guess,
                        double least_margin, std::int64_t *evaluated = nullptr);
 
 // --- a path ----------------------------------------------------------------------------

@@ -105,12 +105,15 @@ bool same_but_numbers(std::string_view a, std::string_view b) {
 
 class Check {
 public:
-  Check(const PlannerInput &in, const CurbSchedule &plan, PlanCheck &out)
+  /** from_s: what the plan has short of there (cm) is not looked at. */
+  Check(const PlannerInput &in, const CurbSchedule &plan, PlanCheck &out,
+        double from_s = std::numeric_limits<double>::lowest())
       : in_(in)
       , plan_(plan)
       , t_(in.tuning)
       , num_(count(plan.samples))
       , ds_(plan.sample_cm)
+      , from_s_(from_s)
       , out_(out) {}
 
   /** Whether it is a plan at all: nothing else can be asked of one that is not. */
@@ -162,6 +165,7 @@ private:
   const Tuning &t_;
   const int num_;
   const double ds_;
+  const double from_s_;
   PlanCheck &out_;
 };
 
@@ -335,6 +339,9 @@ void Check::poses(const PlanModel &m) {
   }
   for (int k = 0; k < num_; ++k) {
     const ScheduleSample &s = plan_.samples[k];
+    if (s.s < from_s_) {
+      continue;
+    }
     const InstantQuery q = instant(m, k);
     if (const double tilt = inclination_deg(s.pitch_deg, s.roll_deg); tilt > most + kSame) {
       wrong(text("at %.0f cm: the base is inclined %.2f deg (%.2f at most)", s.s, tilt, most));
@@ -802,6 +809,9 @@ void Check::timing(const PlanModel &m) {
   };
   for (int i = 0; i < n; ++i) {
     const WheelPlan &w = plan_.wheels[i];
+    if (w.s_lift_start < from_s_) {
+      continue;
+    }
     const WheelMove g = wheel_move(in_, m, i, w.d_up, w.d_down, paths);
     // (Its window by the plan's own paths, a sample or two either side for how they were found.)
     const double early = g.k_up * ds_ - w.s_clear, late = w.s_land - g.k_down * ds_;
@@ -883,7 +893,8 @@ void Check::timing(const PlanModel &m) {
 }
 } // namespace
 
-PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan, PlanFrom from) {
+PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan, PlanFrom from,
+                     double from_s) {
   PlanCheck out;
   auto none = [&out](const std::string &why) {
     out.num_wrong = 1;
@@ -926,7 +937,8 @@ PlanCheck check_plan(const PlannerInput &in, const CurbSchedule &plan, PlanFrom 
   }
   at_plan_origin(asked, plan);
   const PlanModel m(asked);
-  Check rest(asked, plan, out);
+  Check rest(asked, plan, out,
+             from == PlanFrom::MIDWAY ? from_s : std::numeric_limits<double>::lowest());
   if (from == PlanFrom::START) {
     rest.level_in(m);
   }

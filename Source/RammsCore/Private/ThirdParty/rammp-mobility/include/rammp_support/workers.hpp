@@ -35,6 +35,9 @@ public:
   /// @brief Call body(0) to body(count - 1), each once, on any threads and in any order, and return
   ///        when all of them have.
   virtual void for_each(int count, const std::function<void(int)> &body) = 0;
+  /// @brief It does one piece after the other: nothing comes sooner for being begun before it is
+  ///        known to be wanted.
+  virtual bool one_by_one() const { return false; }
   /// @brief Begin work without waiting for it.
   virtual std::shared_ptr<Job> start(std::function<void()> work) = 0;
 

@@ -13,10 +13,10 @@ namespace RammsRammpGen1Curb
 {
 	/** A support's height table: how far its wheels' bottom rises (cm, chassis level) from the reference
 	 *  pose as its joint turns (rad). Heights fall as the angle rises (positive puts the wheels down). */
-	struct FSupportTable
+	struct FSupportTableView
 	{
-		TArray<float> AngleRad;
-		TArray<float> HeightCm;
+		TConstArrayView<float> AngleRad;
+		TConstArrayView<float> HeightCm;
 
 		bool  IsValid() const;
 		float MinHeight() const;
@@ -27,15 +27,34 @@ namespace RammsRammpGen1Curb
 		float HeightAt(float AngleRad) const;
 	};
 
+	/** One with its own numbers. */
+	struct FSupportTable
+	{
+		TArray<float> AngleRad;
+		TArray<float> HeightCm;
+
+		FSupportTableView View() const { return { AngleRad, HeightCm }; }
+						  operator FSupportTableView() const { return View(); }
+
+		bool  IsValid() const { return View().IsValid(); }
+		float MinHeight() const { return View().MinHeight(); }
+		float MaxHeight() const { return View().MaxHeight(); }
+		bool  AngleFor(float Height, float& OutAngleRad) const { return View().AngleFor(Height, OutAngleRad); }
+		float HeightAt(float Angle) const { return View().HeightAt(Angle); }
+	};
+
 	/**
 	 * The chassis's height for a crossing (cm above the lower level, from its reference pose), a
 	 * quarter of the way up the band where every support reaches the lower level, a lifted support clears
 	 * the upper level by ClearanceCm, and the frame (BellyCm off the ground at the reference pose) clears
 	 * the upper level by FrameMarginCm. The band's top is what a sprung support's sag and the touchdowns
-	 * eat into, so the height stays near its bottom. False, with the reason, when no height works.
+	 * eat into, so the height stays near its bottom. Over ground that falls away past the edge the frame comes
+	 * CrestCm nearer it half way: no lower than clears it by the margin then too. Going down there, the front wheels have
+	 * ReachLostCm further to go: no higher than lets them (the frame half a centimetre short of its margin, if need be).
+	 * False, with the reason, when no height works.
 	 */
-	bool CrossingHeight(TConstArrayView<const FSupportTable*> Supports, float StepCm, float ClearanceCm, float BellyCm,
-		float FrameMarginCm, float& OutHeightCm, FString& OutReason);
+	bool CrossingHeight(TConstArrayView<FSupportTableView> Supports, float StepCm, float ClearanceCm, float BellyCm,
+		float FrameMarginCm, float& OutHeightCm, FString& OutReason, float CrestCm = 0.0f, float ReachLostCm = 0.0f);
 
 	/** Where the ground steps, along a line: SurfaceAt(distance, OutZ) samples it (false: nothing there). */
 	struct FStep
@@ -85,6 +104,16 @@ namespace RammsRammpGen1Curb
 	 * under the wheel, not the level found at the edge, is what it lands on.
 	 */
 	float WheelGapOverGround(float BottomZ, bool bGroundFound, float GroundZ, float LevelZ, float StepCm);
+
+	/**
+	 * Whether a pair being lowered stands on ground that is higher than it was measured to be: that leaves a gap by the
+	 * numbers for good, and what the lift still goes down raises the chassis. It does once the pair's height under the
+	 * chassis (HeightCm, which falls as the lift goes down) has gone on by AfterCm with its lower wheel (GapCm) no
+	 * lower, within 2 cm of the ground as measured (less than the least step: a wheel on the edge it is to clear is not
+	 * down). The last two are kept from call to call, from 1e9 and 0: the least gap so far, and the height it was at.
+	 */
+	constexpr float StandsAfterCm = 0.7f;
+	bool			StandsOnHigherGround(float GapCm, float HeightCm, float& LowestGapCm, float& HeightAtLowestCm, float AfterCm = StandsAfterCm);
 
 	/**
 	 * How far past a curb's face (cm) a wheel of RadiusCm needs its hub to be set straight down on the curb's top with

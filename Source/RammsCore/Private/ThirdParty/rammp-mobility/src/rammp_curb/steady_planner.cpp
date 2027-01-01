@@ -87,6 +87,15 @@ private:
   std::vector<double> b_;
   std::int64_t looked_ = 0;
   double steps_ = 0.0;
+  /**
+   * The wheels as the last speed tried times them with the centre wheels where they stand and no
+   * heights planned -- how every try of that speed begins, whatever its walk -- and the steps it
+   * took, one after the other.
+   */
+  double begun_speed_ = -1.0;
+  std::vector<WheelPlan> begun_wheels_;
+  std::vector<double> begun_steps_;
+  bool beginning_ = false;
   Miss miss_ = Miss::NONE;
   std::string why_;
 };
@@ -132,8 +141,12 @@ void Steady::time_wheels(CurbSchedule &plan, bool b_planned) {
     // lift begun sooner, until it is over it.)
     for (int more = 0; more < 20; ++more) {
       w.s_lift_start = travel_before(v_, kSampleCm, w.s_clear, w.t_lift);
-      steps_ +=
+      const double steps =
           (w.t_lift + (g.k_down - g.k_up) * kSampleCm / max(kMinTimingSpeed, v)) / kStepSeconds;
+      steps_ += steps;
+      if (beginning_) {
+        begun_steps_.push_back(steps);
+      }
       if (rising(m_, i, g, window.d_up, w.s_lift_start, g.speed_up, v_, paths).over_edge >=
           kRisingOver * t_.swing_clearance) {
         break;
@@ -297,7 +310,19 @@ bool Steady::attempt(const Try &way, CurbSchedule &out) {
       s.x[1] = x_[1][k];
     }
   };
-  time_wheels(plan, false);
+  if (way.speed != begun_speed_) {
+    begun_steps_.clear();
+    beginning_ = true;
+    time_wheels(plan, false);
+    beginning_ = false;
+    begun_wheels_ = plan.wheels;
+    begun_speed_ = way.speed;
+  } else {
+    plan.wheels = begun_wheels_;
+    for (const double steps : begun_steps_) {
+      steps_ += steps;
+    }
+  }
   for (int round = 0; round < kRounds; ++round) {
     if (!walk_centres(plan, way)) {
       return false;

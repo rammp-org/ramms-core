@@ -73,11 +73,13 @@ Vec2 GroundGate::tick(const Vec2 &raw_ground_deg, Real speed_cm_s, Real turn_deg
   if (dt <= 0.0) {
     return value_;
   }
-  // How hard the base is being braked or driven off: from one tick's
-  // speed to the next. (None on the first: there is no tick before it.)
+  // How hard the base is being braked or driven off: how its speed changes
+  // over kSpeedChangeSeconds. (None on the first: there is no tick before it.)
   const Real speed = abs(speed_cm_s);
-  const Real accel = has_speed_ ? abs(speed - last_speed_cm_s_) / dt : 0.0;
-  last_speed_cm_s_ = speed;
+  const Real change = loop_filter_share(dt, kSpeedChangeSeconds);
+  const Real smooth = has_speed_ ? last_speed_cm_s_ + (speed - last_speed_cm_s_) * change : speed;
+  const Real accel = has_speed_ ? abs(smooth - last_speed_cm_s_) / dt : 0.0;
+  last_speed_cm_s_ = smooth;
   has_speed_ = true;
   const Real start = max(0.0, tuning.body_accel_start_cm_s2);
   const Real full = max(start, tuning.body_accel_full_cm_s2);
@@ -93,10 +95,13 @@ Vec2 GroundGate::tick(const Vec2 &raw_ground_deg, Real speed_cm_s, Real turn_deg
   // them: it says how the base moved BETWEEN them, and a braking that
   // began late in that time hardly shows in it. So the tick before the
   // one that shows the braking has already read some of the body's
-  // pitch, and followed it as ground: as much of that last step as the
-  // trust now lost says was not the ground's is taken back.
+  // pitch, and followed it as ground: as much of that last step -- of what
+  // was followed over kSpeedChangeSeconds, the time the braking takes to
+  // show -- as the trust now lost says was not the ground's is taken back.
   if (trust_ < trust_before && trust_before > 0.0) {
-    value_ -= last_step_ * ((trust_before - trust_) / trust_before);
+    const Vec2 back = last_step_ * ((trust_before - trust_) / trust_before);
+    value_ -= back;
+    last_step_ -= back;
   }
 
   if (tuning.break_deg <= 0.0) {
@@ -126,7 +131,8 @@ Vec2 GroundGate::tick(const Vec2 &raw_ground_deg, Real speed_cm_s, Real turn_deg
   // base is doing: that part of a step is never taken back.)
   const Real explained = max(0.0, explained_deg);
   const Real taken = length(step);
-  last_step_ = taken > explained ? step * ((taken - explained) / taken) : Vec2{};
+  last_step_ = last_step_ * (1.0 - change) +
+               (taken > explained ? step * ((taken - explained) / taken) : Vec2{});
   return value_;
 }
 
@@ -495,9 +501,12 @@ Real SpeedScale::tick(const SpeedCapInputs &in, Real dt, const Tuning &tuning) {
   // been steady for a while.
   const Real asked_now = out_ * free_speed_;
   const Real ask_accel = has_asked_ ? abs(asked_now - last_asked_cm_s_) / dt : 0.0;
-  const Real speed_accel = has_asked_ ? abs(speed - last_speed_cm_s_) / dt : 0.0;
+  const Real smooth = has_asked_ ? last_speed_cm_s_ + (speed - last_speed_cm_s_) *
+                                                          loop_filter_share(dt, kSpeedChangeSeconds)
+                                 : speed;
+  const Real speed_accel = has_asked_ ? abs(smooth - last_speed_cm_s_) / dt : 0.0;
   last_asked_cm_s_ = asked_now;
-  last_speed_cm_s_ = speed;
+  last_speed_cm_s_ = smooth;
   has_asked_ = true;
   const Real believed = min(
       loop_ramp(ask_accel, max(0.0, cap.steady_ask_cm_s2), 1.0, cap.unsteady_ask_cm_s2, 0.0),
@@ -975,6 +984,8 @@ void Clearance::tick(std::span<const LegReach> legs, const ClearInputs &in,
     found_cm_.assign(num, 0.0);
     forget_per_cm_.assign(num, max(0.0, tuning.bear_forget_cm_per_cm));
     bearing_.assign(num, false);
+    stood_on_.assign(num, true);
+    clear_seconds_.assign(num, kStoodOnClearSeconds); // clear on the first tick: carried
     bears_ = false;
   }
   if (dt <= 0.0) {
@@ -1110,6 +1121,18 @@ void Clearance::tick(std::span<const LegReach> legs, const ClearInputs &in,
     // load is the body's doing and nothing is found.)
     const bool now = in.body_trust >= tuning.bear_min_trust && leg.load_n >= 0.0 &&
                      leg.load_n >= tuning.bear_min_n && leg.load_n >= tuning.bear_share * total_n;
+    // (One that bears from the start, before anything was asked of it, is not carried: the robot
+    // stands on it, higher than on the others -- astride a step, or levelled on a slope already. It
+    // is one once it has been clear of the ground, for a moment. A load that is not believed, the
+    // base rocking as it drives off or brakes, says nothing of that.)
+    if (in.body_trust >= tuning.bear_min_trust && leg.load_n >= 0.0) {
+      clear_seconds_[index] = now ? 0.0 : clear_seconds_[index] + dt;
+      stood_on_[index] = stood_on_[index] && clear_seconds_[index] < kStoodOnClearSeconds;
+    }
+    if (stood_on_[index]) {
+      found_cm_[index] = 0.0;
+      continue;
+    }
     if (!now) {
       found_cm_[index] =
           max(0.0, found_cm_[index] - (has(forget_per_cm_, index)

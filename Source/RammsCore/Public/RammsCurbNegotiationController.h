@@ -22,6 +22,7 @@ class UCanvas;
  *  public call reaches without a whole crossing run in a simulator. Defined only in the plugin's own tests. */
 struct FRammsCurbControllerTestAccess;
 class APlayerController;
+struct FCollisionQueryParams;
 // The curb planner and executor are a library's, rammp-mobility (Private/Curb/RammsCurbLibrary.h).
 namespace rammp::curb
 {
@@ -42,6 +43,10 @@ namespace rammp::curb
 	class Executor;
 	class PlanTask;
 } // namespace rammp::curb
+namespace rammp::monitor
+{
+	struct ReadingWatch;
+} // namespace rammp::monitor
 namespace rammp::stability
 {
 	struct MeasuredSeat;
@@ -1164,6 +1169,9 @@ private:
 	 *  rammp::curb::kRedetectEveryCm since the last look (or now, bForce), blend
 	 *  it in, confirm the far depth, and re-plan when it moved. */
 	void LookAgain(bool bForce);
+	/** The last look, with no wheel over the edge yet, found something in the way, or no terrain that is as the crossing's: the robot
+	 *  brakes until one does, or until enough of them in a row have not. */
+	bool IsLookInDoubt() const;
 
 	/** Rebuild the plan on ActiveTerrain; false, with why, when it cannot be
 	 *  crossed. */
@@ -1779,6 +1787,12 @@ private:
 	 *  the level-in is done (Private/Curb). */
 	TPimplPtr<rammp::curb::LevelState> Level;
 
+	/** The robot not measured on a tick or two (MeasureThisTick), and the time since it was (s). */
+	TPimplPtr<rammp::monitor::ReadingWatch> MeasureWatch;
+	float									UnmeasuredSeconds = 0.0f;
+	/** What the batch of traces under way passes through (RammsCurb::FSurfaceTraceBatch); null outside one. */
+	mutable const FCollisionQueryParams* SurfaceTraceParams = nullptr;
+
 	/** The robot model: each 4-bar's table, the centre of mass and the legs'
 	 *  moving masses, the belly (Private/Curb); built with the legs. */
 	TPimplPtr<rammp::curb::RobotModel> Model;
@@ -2058,7 +2072,13 @@ private:
 	 *  the largest of them (cm): enough of them, and the terrain is not as
 	 *  detected. */
 	int32  LookMismatches = 0;
+	/** Those in a row that found nothing to use. */
+	int32  LookFailures = 0;
 	double LookMismatchCm = 0.0;
+	/** How long (simulated s) the looks have been in doubt (IsLookInDoubt) with the stick held forward. */
+	double LookDoubtSeconds = 0.0;
+	/** When (Elapsed) the last look was. */
+	double LastLookSeconds = -1.0;
 	/** What a runtime trigger's re-plan under way changed as it was launched:
 	 *  the re-fit (cm; X near, Y far) moved into ActiveTerrain -- once the
 	 *  re-plan is adopted, the re-fitted planes' biases start again --, and
@@ -2089,10 +2109,19 @@ private:
 	/** The planner's input from the robot as measured now and ActiveTerrain
 	 *  (PreparePerWheel's last part, without its checks and resets). */
 	void FillPlannerInput(rammp::curb::PlannerInput& Out);
+	/** Where the plan's first lift is, less 5 cm: PerWheelCommitS. */
+	void SetPerWheelCommit();
 	/** One tick of the per-wheel crossing. */
 	void StepPerWheel(float DeltaTime);
+	/** Measure, with a reading or two lost ridden out (MeasureWatch): then true, DeltaTime -1 -- nothing to go by this
+	 *  tick, the commands stand -- and the next one measured is given the time since the last. False: lost for too
+	 *  long, and why. */
+	bool MeasureThisTick(float& DeltaTime, FString& OutUnmeasured);
+	/** Whether the rider's stick, required (Stick.bRequired), keeps the per-axle gait, which does not read it, from
+	 *  being begun: with no one holding it, it would cross. */
+	bool StickBarsPerAxle(FString& OutReason) const;
 	/** The executor's measurement from the controller's. */
-	void GatherExecMeasure(float DeltaTime, rammp::curb::ExecMeasure& Out) const;
+	void GatherExecMeasure(float DeltaTime, rammp::curb::ExecMeasure& Out, bool bProbes = true) const;
 	/** While the plan of a crossing begun on the move is being made: each
 	 *  wheel's braking cap short of its window (cm/s); and, where asked, the
 	 *  room (cm, along the heading) to the line the level-in must be done by. */
