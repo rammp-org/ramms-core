@@ -427,7 +427,8 @@ bool URammsRammpGen1CurbController::TriggerControl(FName Id)
 	}
 	if (Id == RammsCurb::OverrideControlId())
 	{
-		return AssistStop.IsValid() && !IsCrossing() && AssistStop->DriveOn();
+		RammsCurb::FAssistStop* const Stop = IsCrossing() ? nullptr : RammsCurb::FAssistStop::Stopped(AssistStop.Get(), AssistStopBehind.Get());
+		return Stop && Stop->DriveOn();
 	}
 	if (Id == RammsCurb::AssistControlId())
 	{
@@ -524,7 +525,7 @@ FString URammsRammpGen1CurbController::GetStatusLine(ERammsControlTextSeverity& 
 		return FString::Printf(TEXT("Crossing %s: %s"), *Crossing, RammpGen1CurbPhaseLabel(Phase));
 	}
 	// Curb assist has stopped the robot short of a curb it does not cross, or lets the rider drive on over it.
-	if (const FString Words = AssistStop.IsValid() ? AssistStop->Words(Assist) : FString(); !Words.IsEmpty())
+	if (const FString Words = RammsCurb::FAssistStop::Words(Assist, AssistStop.Get(), AssistStopBehind.Get()); !Words.IsEmpty())
 	{
 		OutSeverity = ESeverity::Attention;
 		return Words;
@@ -583,12 +584,12 @@ FString URammsRammpGen1CurbController::RetryHint() const
 			? (At <= static_cast<uint8>(EPhase::RearUp)
 					  ? TEXT("To back off instead: set the drive wheels down to where they were before the crossing with the lift controls "
 							 "(lift.motor_swing_arm_l and _r); the drive then has the robot, to drive it back slowly (each pair on the curb's "
-							 "top drops off it as it leaves).")
+							 "top drops off it as it leaves; with curb assist on, once the stick is let go and then held back).")
 					  : TEXT("It cannot be backed off from here (the rear omni wheels are over the curb or on it): go on."))
 			: (At <= static_cast<uint8>(EPhase::DriveUp)
 					  ? TEXT("To back off instead: set the drive wheels down and the front omni wheels up to where they were before the "
 							 "crossing with the lift controls (lift.motor_swing_arm_l and _r, lift.front_caster_swing_arm); the drive then has "
-							 "the robot, to drive it back.")
+							 "the robot, to drive it back (with curb assist on, once the stick is let go and then held back).")
 					  : TEXT("It cannot be backed off from here (the drive wheels are over the edge: the drive cannot back it up the curb): go "
 							 "on, or get help."));
 		if (bTakeUp)
@@ -782,10 +783,7 @@ void URammsRammpGen1CurbController::SetDriveModeActive(bool bActive)
 				AssistWatch = MakePimpl<RammsCurb::FAssistWatch>();
 			}
 			AssistWatch->CrossingEnded(false); // however it was begun: no other until the stick is let go
-			if (AssistStop.IsValid())
-			{
-				AssistStop->Reset();
-			}
+			ResetAssistStops();
 		}
 		bStartPending = bTakeUpPending = false;
 		bHoldUntilDown = false;
@@ -1477,10 +1475,7 @@ void URammsRammpGen1CurbController::Finish(bool bAborted, const FString& Why)
 		AssistWatch = MakePimpl<RammsCurb::FAssistWatch>();
 	}
 	AssistWatch->CrossingEnded(!bAborted);
-	if (AssistStop.IsValid())
-	{
-		AssistStop->Reset();
-	}
+	ResetAssistStops();
 	bCancelling = bStickPaused = false;
 	// Braked where it stands, it hands back on the next tick: the other mode holds it from there. Stopped with
 	// the drive wheels up (lifted and not yet touched down: a wheel a few millimetres over the curb reads as on
@@ -3218,6 +3213,18 @@ float URammsRammpGen1CurbController::StopDecelNow() const
 	return Pick ? Pick->GetStopDecelerationNowCmS2(1.0f) : 0.0f;
 }
 
+void URammsRammpGen1CurbController::ResetAssistStops()
+{
+	for (const TPimplPtr<RammsCurb::FAssistStop>* const Stop : { &AssistStop, &AssistStopBehind })
+	{
+		if (Stop->IsValid())
+		{
+			(*Stop)->Reset();
+		}
+	}
+	AssistLastSim = -1.0; // (the time that a crossing took is none of the next tick's)
+}
+
 void URammsRammpGen1CurbController::StepAssist(float Dt)
 {
 	if (!AssistWatch.IsValid())
@@ -3237,6 +3244,10 @@ void URammsRammpGen1CurbController::StepAssist(float Dt)
 	{
 		AssistStop = MakePimpl<RammsCurb::FAssistStop>();
 	}
+	if (!AssistStopBehind.IsValid())
+	{
+		AssistStopBehind = MakePimpl<RammsCurb::FAssistStop>(true);
+	}
 	const FVector				  Rider = RammsCurb::RiderStick(URammsRobotControlSurfaceComponent::FindGoverningSurface(this));
 	RammsCurb::FAssistStop::FTick Tick;
 	Tick.Dt = bStepped ? Since : 0.0;
@@ -3247,16 +3258,31 @@ void URammsRammpGen1CurbController::StepAssist(float Dt)
 	Tick.Slide = Rider.Z;
 	Tick.bWatchLooks = AssistWatch->Step(Assist, Stick, Tick.Forward, Dt);
 	// The stop short of a curb that is not crossed: held, or let go at the rider's word. (Nothing of it, nor of the way the
-	// robot goes, is asked while it stands and the rider does not drive it forward.)
+	// robot goes, is asked while it stands and the rider does not drive it.)
 	IRammsDriveMode* Mode = nullptr;
-	if (const USceneComponent* const Chassis = Body(Config.ChassisBody); Chassis && Assist.bEnabled && AssistStop->WantsTicks(Tick))
+	const bool		 bAhead = AssistStop->WantsTicks(Tick), bBehind = AssistStopBehind->WantsTicks(Tick);
+	if (const USceneComponent* const Chassis = Body(Config.ChassisBody); Chassis && Assist.bEnabled && (bAhead || bBehind))
 	{
 		Mode = RammsCurb::ActiveDriveMode(GetOwner(), this);
 		const FVector At = BodyPos(Config.ChassisBody), Fwd = Chassis->GetForwardVector();
 		Tick.At = FVector2D(At.X, At.Y);
 		Tick.Heading = FVector2D(Fwd.X, Fwd.Y).GetSafeNormal();
 	}
-	const bool bLook = AssistStop->Step(Assist, Stick, Tick, Mode);
+	const auto Brakes = [&](bool bGoingBack) {
+		RammsCurb::FAssistBrakes	Out = RammsCurb::BrakesNow(GetOwner(), this, Mode, 3.0 * Config.BlendAccelCmS2, Config.DriveLagSeconds, TickSeconds, bGoingBack);
+		rammp::curb::StepInWayInput In;
+		if (WayInput(In))
+		{
+			RammsCurb::SetBrakesOfWheels(Out, In);
+		}
+		return Out;
+	};
+	// Where it backs first: what it is stopped for there, it is not turned into either.
+	AssistStopBehind->StepBehind(
+		Assist, Stick, Tick, bBehind ? Mode : nullptr, [&]() { return Brakes(true); }, [this](float RangeCm) { return StepInTheWay(RangeCm, nullptr, true); },
+		[this](float RangeCm) { return WayOver(RangeCm, true); });
+	Tick.Behind = AssistStopBehind.Get();
+	const bool bLook = AssistStop->Step(Assist, Stick, Tick, bAhead ? Mode : nullptr);
 	LogAssistStop();
 	if (AssistStop->IsDrivingOn())
 	{
@@ -3266,24 +3292,15 @@ void URammsRammpGen1CurbController::StepAssist(float Dt)
 		}
 		return;
 	}
-	const auto Brakes = [&]() {
-		RammsCurb::FAssistBrakes	Out = RammsCurb::BrakesNow(GetOwner(), this, Mode, 3.0 * Config.BlendAccelCmS2, Config.DriveLagSeconds, TickSeconds);
-		rammp::curb::StepInWayInput In;
-		if (WayInput(In))
-		{
-			RammsCurb::SetBrakesOfWheels(Out, In);
-		}
-		return Out;
-	};
 	if (AssistStop->WantsLookBeside(Tick))
 	{
-		AssistStop->LookBeside(Assist, Tick, Brakes(), Mode, [this](float ReachCm, double Turn, double Slide, bool bDropsOnly) { return StepBeside(ReachCm, Turn, Slide, nullptr, bDropsOnly); });
+		AssistStop->LookBeside(Assist, Tick, Brakes(false), Mode, [this](float ReachCm, double Turn, double Slide, bool bDropsOnly) { return StepBeside(ReachCm, Turn, Slide, nullptr, bDropsOnly); });
 	}
 	if (!bLook && !Tick.bWatchLooks)
 	{
 		return;
 	}
-	const float					  Reach = bLook ? AssistStop->BeginLook(Assist, Brakes()) : 0.0f;
+	const float					  Reach = bLook ? AssistStop->BeginLook(Assist, Brakes(false)) : 0.0f;
 	FString						  Why;
 	RammsCurb::FCurbEdge		  Edge;
 	const RammsCurb::EAssistFound Found = Tick.bWatchLooks ? LookToCross(TickSeconds, Reach, Why, Edge) : RammsCurb::EAssistFound::NotAsked;
@@ -3297,9 +3314,12 @@ void URammsRammpGen1CurbController::StepAssist(float Dt)
 
 void URammsRammpGen1CurbController::LogAssistStop()
 {
-	if (FString News; AssistStop->TakeNews(News))
+	for (RammsCurb::FAssistStop* const Stop : { AssistStopBehind.Get(), AssistStop.Get() })
 	{
-		UE_LOG(LogRammsRammpGen1Curb, Log, TEXT("%s: curb assist: %s"), *GetNameSafe(GetOwner()), *News);
+		if (FString News; Stop->TakeNews(News))
+		{
+			UE_LOG(LogRammsRammpGen1Curb, Log, TEXT("%s: curb assist: %s"), *GetNameSafe(GetOwner()), *News);
+		}
 	}
 }
 
@@ -3329,15 +3349,15 @@ bool URammsRammpGen1CurbController::WayInput(rammp::curb::StepInWayInput& Out) c
 	return true;
 }
 
-rammp::curb::StepInWay URammsRammpGen1CurbController::StepInTheWay(float RangeCm, const RammsCurb::FCurbEdge* Before) const
+rammp::curb::StepInWay URammsRammpGen1CurbController::StepInTheWay(float RangeCm, const RammsCurb::FCurbEdge* Before, bool bBehind) const
 {
-	return StepBeside(RangeCm, 0.0, 0.0, Before);
+	return StepBeside(RangeCm, 0.0, 0.0, Before, false, bBehind);
 }
 
-rammp::curb::StepInWay URammsRammpGen1CurbController::StepBeside(float ReachCm, double Turn, double Slide, const RammsCurb::FCurbEdge* Before, bool bDropsOnly) const
+rammp::curb::StepInWay URammsRammpGen1CurbController::StepBeside(float ReachCm, double Turn, double Slide, const RammsCurb::FCurbEdge* Before, bool bDropsOnly, bool bBehind) const
 {
 	rammp::curb::StepInWay Out;
-	LookFor(ReachCm, Before, [&](const rammp::curb::StepInWayInput& All, const auto& SurfaceAt) {
+	LookFor(ReachCm, Before, bBehind, [&](const rammp::curb::StepInWayInput& All, const auto& SurfaceAt) {
 		rammp::curb::StepInWayInput In = All;
 		In.drops_only = bDropsOnly;
 		if (Turn == 0.0 && Slide == 0.0)
@@ -3353,20 +3373,24 @@ rammp::curb::StepInWay URammsRammpGen1CurbController::StepBeside(float ReachCm, 
 	return Out;
 }
 
-double URammsRammpGen1CurbController::WayOver(float RangeCm) const
+double URammsRammpGen1CurbController::WayOver(float RangeCm, bool bBehind) const
 {
 	double Out = 0.0;
-	LookFor(RangeCm, nullptr, [&Out](const rammp::curb::StepInWayInput& In, const auto& SurfaceAt) { Out = rammp::curb::way_over(In, SurfaceAt); });
+	LookFor(RangeCm, nullptr, bBehind, [&Out](const rammp::curb::StepInWayInput& In, const auto& SurfaceAt) { Out = rammp::curb::way_over(In, SurfaceAt); });
 	return Out;
 }
 
 template <typename FLook>
-void URammsRammpGen1CurbController::LookFor(float ReachCm, const RammsCurb::FCurbEdge* Before, const FLook& Look) const
+void URammsRammpGen1CurbController::LookFor(float ReachCm, const RammsCurb::FCurbEdge* Before, bool bBehind, const FLook& Look) const
 {
 	rammp::curb::StepInWayInput In;
 	if (!WayInput(In))
 	{
 		return;
+	}
+	if (bBehind)
+	{
+		In.heading = In.heading * -1.0; // the way it goes
 	}
 	RammsCurb::SetWayInput(In, Assist, ReachCm, Before);
 	const RammsCurb::FSurfaceTraceBatch Batch(SurfaceTraceParams, GetOwner());
@@ -4365,10 +4389,7 @@ bool URammsRammpGen1CurbController::AllowsControlWhileStopped(FName Id) const
 
 void URammsRammpGen1CurbController::OnRobotStopped(ERammsStopCause Cause)
 {
-	if (AssistStop.IsValid())
-	{
-		AssistStop->Reset();
-	}
+	ResetAssistStops();
 	// A crossing with a wheel already gone up for the curb, as the stop finds it: taken up from here when it is asked
 	// for again (FStoppedCrossing). One with nothing across yet is begun again from where it stands (RetryHere).
 	if (IsCrossing() && CrossedAny() && Base)
@@ -4518,10 +4539,7 @@ void URammsRammpGen1CurbController::OnRobotPowerRestored()
 	{
 		AssistWatch->Reset();
 	}
-	if (AssistStop.IsValid())
-	{
-		AssistStop->Reset();
-	}
+	ResetAssistStops();
 	if (Meter.IsValid())
 	{
 		Meter.Reset();

@@ -97,8 +97,8 @@ namespace RammsCurb
 		double ScanLeft = 0.0;
 	};
 
-	/** A step ahead in words: "a 24 cm step up 31 cm ahead", or without how far. */
-	FString StepWords(const rammp::curb::StepInWay& Step, bool bHowFar = true);
+	/** A step ahead in words: "a 24 cm step up 31 cm ahead" (or "behind"), or without how far. */
+	FString StepWords(const rammp::curb::StepInWay& Step, bool bHowFar = true, bool bBehind = false);
 
 	/** The drive mode that has the robot, other than Self (a curb controller), on Owner: none while Self has it. */
 	IRammsDriveMode* ActiveDriveMode(const AActor* Owner, const UObject* Self);
@@ -119,8 +119,8 @@ namespace RammsCurb
 	/** Brakes' RadiusCm and LengthCm, of the wheels of In. */
 	void SetBrakesOfWheels(FAssistBrakes& Brakes, const rammp::curb::StepInWayInput& In);
 
-	/** Who curb assist asks a drive mode to go slower, or not forward, as. */
-	FName AssistRequester();
+	/** Who curb assist asks a drive mode to go slower, or not forward, as; and not back. */
+	FName AssistRequester(bool bBehind = false);
 
 	/** What came of looking for a curb to cross. */
 	enum class EAssistFound : uint8
@@ -162,10 +162,10 @@ namespace RammsCurb
 	/** Those of the drive mode that has the robot, as it stands now: a differential drive's stop; where it does not say how
 	 *  it brakes, ElseDecelCmS2, LagSeconds after it is asked to. TickSeconds: a tick's. It may be asked only on the next one,
 	 *  having ticked already on this. */
-	FAssistBrakes BrakesOf(const IRammsDriveMode* Mode, double ElseDecelCmS2, double LagSeconds, double TickSeconds);
+	FAssistBrakes BrakesOf(const IRammsDriveMode* Mode, double ElseDecelCmS2, double LagSeconds, double TickSeconds, bool bBehind = false);
 	/** Those, and while Owner changes from one drive mode to another the weaker of what its modes, other than Self, brake at:
-	 *  by the time it is to stop, the other may have it. */
-	FAssistBrakes BrakesNow(const AActor* Owner, const UObject* Self, const IRammsDriveMode* Mode, double ElseDecelCmS2, double LagSeconds, double TickSeconds);
+	 *  by the time it is to stop, the other may have it. bBehind: going back. */
+	FAssistBrakes BrakesNow(const AActor* Owner, const UObject* Self, const IRammsDriveMode* Mode, double ElseDecelCmS2, double LagSeconds, double TickSeconds, bool bBehind = false);
 
 	/**
 	 * Curb assist's stop short of a curb that is not crossed (FRammsCurbAssist::bStopAtRefused), and the rider's way on
@@ -173,10 +173,18 @@ namespace RammsCurb
 	 * has the robot, and that mode held back from going forward (IRammsDriveMode::HoldBack), or asked to go slowly, as it
 	 * says. The controller looks ahead when asked to (Step) and says what it found (Found, Refused); and, stopped, whether
 	 * turning or sliding the way the rider asks takes a wheel over a step (LookBeside).
+	 *
+	 * A second one, made for it (bInBehind), does the same where the robot backs (StepBehind): no step is crossed going back.
+	 * All it is told is as the robot has it, and all it says and asks is of going back.
 	 */
 	class FAssistStop
 	{
 	public:
+		explicit FAssistStop(bool bInBehind = false)
+			: bBehind(bInBehind)
+		{
+		}
+
 		/** A tick, as the controller has it. */
 		struct FTick
 		{
@@ -194,6 +202,8 @@ namespace RammsCurb
 			FVector2D Heading = FVector2D(1.0, 0.0);
 			/** FAssistWatch looks on this tick. */
 			bool bWatchLooks = false;
+			/** The stop for where the robot backs, stepped on this tick already: what is near that is not turned into either. */
+			const FAssistStop* Behind = nullptr;
 		};
 		/** Nothing in the way, and nothing asked of Mode. */
 		void Reset(IRammsDriveMode* Mode = nullptr);
@@ -240,8 +250,20 @@ namespace RammsCurb
 		 *  step ahead (Step, however far). The stick's hold to drive on, if that is what it is being held for, goes on. */
 		void Refused(const rammp::curb::StepInWay& Step, const FString& Why);
 
+		/**
+		 * The whole of a tick of the stop for where the robot backs (bInBehind): Step, and the looks it asks for. Brakes() says
+		 * how the robot brakes going back, InTheWay(RangeCm) what is in the way of its wheels going back that far
+		 * (rammp::curb::step_in_way, the heading the way it goes), and WayOver(RangeCm) how far until all of it is over
+		 * that (rammp::curb::way_over).
+		 */
+		void StepBehind(const FRammsCurbAssist& Assist, const FRammsCurbStick& Stick, const FTick& Tick, IRammsDriveMode* Mode, TFunctionRef<FAssistBrakes()> Brakes,
+			TFunctionRef<rammp::curb::StepInWay(float)> InTheWay, TFunctionRef<double(float)> WayOver);
+
 		/** The rider's word by curb.override. False where the robot is not stopped. */
 		bool DriveOn();
+		/** Of a stop ahead and one behind, either of which may not be: the one that curb.override is for, the robot stopped for
+		 *  both the one that the stick was last pushed towards. Null: stopped for neither. */
+		static FAssistStop* Stopped(FAssistStop* Ahead, FAssistStop* Behind);
 
 		/** Driving on has begun: SetWayOver is to say once how far the robot has to go until all of it is over what it was
 		 *  stopped for (rammp::curb::way_over, as far as WayOverRangeCm; 0: not known). */
@@ -253,17 +275,22 @@ namespace RammsCurb
 		bool IsDrivingOn() const { return Core.is_overridden(); }
 		/** How fast the robot goes forward, from the way it came over the last tick (cm/s). */
 		double GetSpeedCmS() const { return SpeedCmS; }
-		/** What the status says of it: empty with nothing in the way. */
-		FString Words(const FRammsCurbAssist& Assist) const;
+		/** What the status says of it: empty with nothing in the way. bHeldTheOtherWay: that is no way out of it. */
+		FString Words(const FRammsCurbAssist& Assist, bool bHeldTheOtherWay = false) const;
+		/** And of both, one ahead and one behind, either of which may not be. */
+		static FString Words(const FRammsCurbAssist& Assist, const FAssistStop* Ahead, const FAssistStop* Behind);
 		/** It stopped the robot, or lets it drive on, since this was last asked: in words, for the log. */
 		bool TakeNews(FString& OutNews);
 
 	private:
+		/** Where the robot backs. Everything else here is as if it went forward that way: a tick is turned round as it comes in. */
+		bool				   bBehind = false;
 		rammp::curb::StopShort Core;
 		FString				   Why;
 		/** What it is stopped for, and how far ahead of the centre of the wheel that comes to it first that is, and how much
 		 *  less of its tyre (cm). */
 		FString StoppedFor;
+		bool	bMayTip = false;
 		float	StoppedAheadCm = 0.0f;
 		float	StoppedTyreCm = 0.0f;
 		/** It was stopped as it drove (not where a crossing was refused it). */
@@ -319,13 +346,24 @@ namespace RammsCurb
 		/** Where the robot was last stopped. */
 		bool	  bStoppedHere = false;
 		FVector2D StoppedAt = FVector2D::ZeroVector;
+		/** Which way it looked as it was stopped: on the first tick after, as it may be before the robot is followed. */
+		TOptional<FVector2D> StoppedHeading;
 		bool	  IsNearStop() const;
+		/** Stopped, or on its way up to what it was stopped for. */
+		bool IsAtStop() const { return Core.is_stopped() || bCloser; }
+		/** As near to that as a robot that slides may drift. */
+		bool IsTooNearToSlide(const FRammsCurbAssist& Assist) const { return IsAtStop() && StoppedAheadCm <= StoppedTyreCm + 0.5f * Assist.StopShortCm; }
 		/** Mode is being held back, or slowed, at its word. */
 		bool	bHolding = false;
 		bool	bScaling = false;
 		FString News;
-		/** The stick is forward on this tick. */
-		bool bDrivenNow = false;
+		/** The stick is forward on this tick; and how long ago it last was (s). */
+		bool   bDrivenNow = false;
+		double SinceDriven = 1.0e9;
+		/** The rider backs on over what is behind, at their word: no way to the side is held either, unless it is stopped for what
+		 *  is ahead by now. */
+		bool bBackingOn = false;
+		bool IsBackingOn() const { return bBackingOn && !Core.is_stopped(); }
 		/** How far it has to go from where driving on began (cm; 0: not known), and that it is still to be looked for. */
 		double WayOverCm = 0.0;
 		bool   bWayOverDue = false;

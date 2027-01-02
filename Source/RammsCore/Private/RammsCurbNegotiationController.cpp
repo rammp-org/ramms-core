@@ -4691,6 +4691,17 @@ void URammsCurbNegotiationController::FollowSteering()
 	HeadingErrorRad = 0.0f;
 }
 
+void URammsCurbNegotiationController::ResetAssistStops()
+{
+	for (const TPimplPtr<RammsCurb::FAssistStop>* const Stop : { &AssistStop, &AssistStopBehind })
+	{
+		if (Stop->IsValid())
+		{
+			(*Stop)->Reset();
+		}
+	}
+}
+
 void URammsCurbNegotiationController::StepAssist(float DeltaTime)
 {
 	if (!AssistWatch.IsValid())
@@ -4700,6 +4711,10 @@ void URammsCurbNegotiationController::StepAssist(float DeltaTime)
 	if (!AssistStop.IsValid())
 	{
 		AssistStop = MakePimpl<RammsCurb::FAssistStop>();
+	}
+	if (!AssistStopBehind.IsValid())
+	{
+		AssistStopBehind = MakePimpl<RammsCurb::FAssistStop>(true);
 	}
 	const URammsRobotBaseComponent* const Base = EnsureBase();
 	const FVector						  Rider = RammsCurb::RiderStick(URammsRobotControlSurfaceComponent::FindGoverningSurface(this));
@@ -4712,19 +4727,40 @@ void URammsCurbNegotiationController::StepAssist(float DeltaTime)
 	Tick.Slide = Rider.Z;
 	Tick.bWatchLooks = AssistWatch->Step(Assist, Stick, Tick.Forward, DeltaTime);
 	// The stop short of a step that is not crossed: held, or let go at the rider's word. (Nothing of it, nor of the way the
-	// robot goes, is asked while it stands and the rider does not drive it forward.)
+	// robot goes, is asked while it stands and the rider does not drive it.)
 	IRammsDriveMode* Mode = nullptr;
-	if (Assist.bEnabled && AssistStop->WantsTicks(Tick))
+	const bool		 bAhead = AssistStop->WantsTicks(Tick), bBehind = AssistStopBehind->WantsTicks(Tick);
+	if (Assist.bEnabled && (bAhead || bBehind))
 	{
 		Mode = RammsCurb::ActiveDriveMode(GetOwner(), this);
+		Mode = Mode && AssistSlowPlace(Tick.At, Tick.Heading) ? Mode : nullptr;
 	}
-	const bool bLook = AssistStop->Step(Assist, Stick, Tick, Mode && AssistSlowPlace(Tick.At, Tick.Heading) ? Mode : nullptr);
-	const auto Log = [this]() {
-		if (FString News; AssistStop->TakeNews(News))
+	const auto Brakes = [&](bool bGoingBack) {
+		RammsCurb::FAssistBrakes	Out = RammsCurb::BrakesNow(GetOwner(), this, Mode, Tuning.Deceleration, 2.0 * rammp::curb::kDriveLagSeconds, DeltaTime, bGoingBack);
+		rammp::curb::StepInWayInput In;
+		double						Ground = 0.0;
+		FString						NoMatter;
+		if (WayInput(In, Ground, NoMatter))
 		{
-			UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': curb assist: %s"), *GetNameSafe(GetOwner()), *News);
+			RammsCurb::SetBrakesOfWheels(Out, In);
+		}
+		return Out;
+	};
+	const auto Log = [this]() {
+		for (RammsCurb::FAssistStop* const Stop : { AssistStopBehind.Get(), AssistStop.Get() })
+		{
+			if (FString News; Stop->TakeNews(News))
+			{
+				UE_LOG(LogRammsCurb, Log, TEXT("[Curb] '%s': curb assist: %s"), *GetNameSafe(GetOwner()), *News);
+			}
 		}
 	};
+	// Where it backs first: what it is stopped for there, it is not turned into either.
+	AssistStopBehind->StepBehind(
+		Assist, Stick, Tick, bBehind ? Mode : nullptr, [&]() { return Brakes(true); }, [this](float RangeCm) { return StepInTheWay(RangeCm, nullptr, true); },
+		[this](float RangeCm) { return WayOver(RangeCm, true); });
+	Tick.Behind = AssistStopBehind.Get();
+	const bool bLook = AssistStop->Step(Assist, Stick, Tick, bAhead ? Mode : nullptr);
 	Log();
 	if (AssistStop->IsDrivingOn())
 	{
@@ -4739,26 +4775,15 @@ void URammsCurbNegotiationController::StepAssist(float DeltaTime)
 	}
 	// Slowing for a step seen at the last look, between looks.
 	StepAssistSlowDown();
-	const auto Brakes = [&]() {
-		RammsCurb::FAssistBrakes	Out = RammsCurb::BrakesNow(GetOwner(), this, Mode, Tuning.Deceleration, 2.0 * rammp::curb::kDriveLagSeconds, DeltaTime);
-		rammp::curb::StepInWayInput In;
-		double						Ground = 0.0;
-		FString						NoMatter;
-		if (WayInput(In, Ground, NoMatter))
-		{
-			RammsCurb::SetBrakesOfWheels(Out, In);
-		}
-		return Out;
-	};
 	if (AssistStop->WantsLookBeside(Tick))
 	{
-		AssistStop->LookBeside(Assist, Tick, Brakes(), Mode, [&](float ReachCm, double Turn, double Slide, bool bDropsOnly) { return StepBeside(Mode, ReachCm, Turn, Slide, nullptr, bDropsOnly); });
+		AssistStop->LookBeside(Assist, Tick, Brakes(false), Mode, [&](float ReachCm, double Turn, double Slide, bool bDropsOnly) { return StepBeside(Mode, ReachCm, Turn, Slide, nullptr, bDropsOnly); });
 	}
 	if (!bLook && !Tick.bWatchLooks)
 	{
 		return;
 	}
-	const float					  Reach = bLook ? AssistStop->BeginLook(Assist, Brakes()) : 0.0f;
+	const float					  Reach = bLook ? AssistStop->BeginLook(Assist, Brakes(false)) : 0.0f;
 	FString						  Why;
 	RammsCurb::FCurbEdge		  Edge;
 	const RammsCurb::EAssistFound Found = Tick.bWatchLooks ? LookToCross(Reach, Why, Edge) : RammsCurb::EAssistFound::NotAsked;
@@ -5035,9 +5060,9 @@ void URammsCurbNegotiationController::Finish(ERammsCurbPhase EndPhase, const FSt
 		AssistWatch = MakePimpl<RammsCurb::FAssistWatch>();
 	}
 	AssistWatch->CrossingEnded(EndPhase == ERammsCurbPhase::Done);
-	if (AssistStop.IsValid() && !bRefusal)
+	if (!bRefusal)
 	{
-		AssistStop->Reset(); // (refused at rest: below, once the robot is handed back)
+		ResetAssistStops(); // (refused at rest: below, once the robot is handed back)
 	}
 	const FString Line = FString::Printf(TEXT("t=%5.2fs %s: %s"), Elapsed, PhaseName(EndPhase), *Why);
 	StepLog.Add(Line);
@@ -9330,15 +9355,15 @@ bool URammsCurbNegotiationController::WayInput(rammp::curb::StepInWayInput& Out,
 	return true;
 }
 
-rammp::curb::StepInWay URammsCurbNegotiationController::StepInTheWay(float RangeCm, const RammsCurb::FCurbEdge* Before) const
+rammp::curb::StepInWay URammsCurbNegotiationController::StepInTheWay(float RangeCm, const RammsCurb::FCurbEdge* Before, bool bBehind) const
 {
-	return StepBeside(nullptr, RangeCm, 0.0, 0.0, Before);
+	return StepBeside(nullptr, RangeCm, 0.0, 0.0, Before, false, bBehind);
 }
 
-rammp::curb::StepInWay URammsCurbNegotiationController::StepBeside(const IRammsDriveMode* Mode, float ReachCm, double Turn, double Slide, const RammsCurb::FCurbEdge* Before, bool bDropsOnly) const
+rammp::curb::StepInWay URammsCurbNegotiationController::StepBeside(const IRammsDriveMode* Mode, float ReachCm, double Turn, double Slide, const RammsCurb::FCurbEdge* Before, bool bDropsOnly, bool bBehind) const
 {
 	rammp::curb::StepInWay Out;
-	LookFor(ReachCm, Before, [&](const rammp::curb::StepInWayInput& All, const auto& SurfaceAt) {
+	LookFor(ReachCm, Before, bBehind, [&](const rammp::curb::StepInWayInput& All, const auto& SurfaceAt) {
 		rammp::curb::StepInWayInput In = All;
 		In.drops_only = bDropsOnly;
 		if (Mode == nullptr)
@@ -9367,15 +9392,15 @@ rammp::curb::StepInWay URammsCurbNegotiationController::StepBeside(const IRammsD
 	return Out;
 }
 
-double URammsCurbNegotiationController::WayOver(float RangeCm) const
+double URammsCurbNegotiationController::WayOver(float RangeCm, bool bBehind) const
 {
 	double Out = 0.0;
-	LookFor(RangeCm, nullptr, [&Out](const rammp::curb::StepInWayInput& In, const auto& SurfaceAt) { Out = rammp::curb::way_over(In, SurfaceAt); });
+	LookFor(RangeCm, nullptr, bBehind, [&Out](const rammp::curb::StepInWayInput& In, const auto& SurfaceAt) { Out = rammp::curb::way_over(In, SurfaceAt); });
 	return Out;
 }
 
 template <typename FLook>
-void URammsCurbNegotiationController::LookFor(float ReachCm, const RammsCurb::FCurbEdge* Before, const FLook& Look) const
+void URammsCurbNegotiationController::LookFor(float ReachCm, const RammsCurb::FCurbEdge* Before, bool bBehind, const FLook& Look) const
 {
 	const UWorld* const			World = GetWorld();
 	rammp::curb::StepInWayInput In;
@@ -9384,6 +9409,10 @@ void URammsCurbNegotiationController::LookFor(float ReachCm, const RammsCurb::FC
 	if (!World || !WayInput(In, Ground, Why))
 	{
 		return;
+	}
+	if (bBehind)
+	{
+		In.heading = In.heading * -1.0; // the way it goes
 	}
 	RammsCurb::SetWayInput(In, Assist, ReachCm, Before);
 	const RammsCurb::FSurfaceTraceBatch Batch(SurfaceTraceParams, GetOwner());
@@ -9957,17 +9986,19 @@ FString URammsCurbNegotiationController::GetStatusLine(ERammsControlTextSeverity
 		return TEXT("Faulted, trying again: ") + FirstFaultWhy;
 	}
 	// Stopped astride the curb by the robot's stop: said first, whatever was asked since.
-	const FString Astride = AstrideWords();
+	const FString Astride = AstrideWords(), Stopped = RammsCurb::FAssistStop::Words(Assist, AssistStop.Get(), AssistStopBehind.Get());
 	if (!Astride.IsEmpty())
 	{
 		OutSeverity = ESeverity::Attention;
-		return !Status.IsEmpty() && Status != EndStatus ? Astride + TEXT(" Not crossing: ") + Status : Astride;
+		return !Stopped.IsEmpty()					   ? Astride + TEXT(" ") + Stopped
+			: !Status.IsEmpty() && Status != EndStatus ? Astride + TEXT(" Not crossing: ") + Status
+													   : Astride;
 	}
 	// Curb assist has stopped the robot short of a curb it does not cross, or lets the rider drive on over it.
-	if (const FString Words = AssistStop.IsValid() ? AssistStop->Words(Assist) : FString(); !Words.IsEmpty())
+	if (!Stopped.IsEmpty())
 	{
 		OutSeverity = ESeverity::Attention;
-		return Words;
+		return Stopped;
 	}
 	// A start refused since the last crossing ended says why; else how that one ended.
 	if (!Status.IsEmpty() && Status != EndStatus)
@@ -10175,7 +10206,8 @@ bool URammsCurbNegotiationController::TriggerControl(FName Id)
 	}
 	if (Id == RammsCurb::OverrideControlId())
 	{
-		return AssistStop.IsValid() && !IsNegotiating() && AssistStop->DriveOn();
+		RammsCurb::FAssistStop* const Stop = IsNegotiating() ? nullptr : RammsCurb::FAssistStop::Stopped(AssistStop.Get(), AssistStopBehind.Get());
+		return Stop && Stop->DriveOn();
 	}
 	if (Id == RammsCurb::AssistControlId())
 	{
@@ -10619,10 +10651,7 @@ bool URammsCurbNegotiationController::AllowsControlWhileStopped(FName Id) const
 
 void URammsCurbNegotiationController::OnRobotStopped(ERammsStopCause Cause)
 {
-	if (AssistStop.IsValid())
-	{
-		AssistStop->Reset();
-	}
+	ResetAssistStops();
 	const FString Why = Cause == ERammsStopCause::EmergencyStop ? TEXT("emergency stop") : TEXT("power lost");
 	// Ended astride the curb (a wheel already across): said for as long as the robot stands there.
 	{
@@ -10701,10 +10730,7 @@ void URammsCurbNegotiationController::OnRobotPowerRestored()
 	{
 		AssistWatch->Reset();
 	}
-	if (AssistStop.IsValid())
-	{
-		AssistStop->Reset();
-	}
+	ResetAssistStops();
 	Assist = AuthoredAssist;
 	Preferences = AuthoredPreferences;
 	LastSimTime = IdleSimTime = IdleHoldSimTime = -1.0;

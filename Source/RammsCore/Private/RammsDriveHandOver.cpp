@@ -985,20 +985,21 @@ namespace RammsDrive
 		}
 		if (!IsHolding())
 		{
-			bStood = false;
+			bStoodAhead = bStoodBehind = false;
 			return Asked;
 		}
-		// Kept from going forward it is to stand first; from the sides alone it goes on ahead.
-		const bool bFromForward = EnumHasAnyFlags(Held, ERammsDriveWays::Forward);
-		bStood = bFromForward && (bStood || !(ForwardCmS > DriveHoldRestCmS));
-		if (bFromForward && !bStood)
+		// Kept from going forward, or back, it is to stand first if it goes that way; from the sides alone it goes on.
+		const bool bFromForward = EnumHasAnyFlags(Held, ERammsDriveWays::Forward), bFromBack = EnumHasAnyFlags(Held, ERammsDriveWays::Back);
+		bStoodAhead = bFromForward && (bStoodAhead || !(ForwardCmS > DriveHoldRestCmS));
+		bStoodBehind = bFromBack && (bStoodBehind || !(ForwardCmS < -DriveHoldRestCmS));
+		if ((bFromForward && !bStoodAhead) || (bFromBack && !bStoodBehind))
 		{
 			return FVector::ZeroVector;
 		}
 		const auto May = [this](double Value, ERammsDriveWays Below, ERammsDriveWays Above) {
 			return EnumHasAnyFlags(Held, Value < 0.0 ? Below : Above) ? 0.0 : Value;
 		};
-		return FVector(May(Asked.X, ERammsDriveWays::None, ERammsDriveWays::Forward), May(Asked.Y, ERammsDriveWays::SlideLeft, ERammsDriveWays::SlideRight),
+		return FVector(May(Asked.X, ERammsDriveWays::Back, ERammsDriveWays::Forward), May(Asked.Y, ERammsDriveWays::SlideLeft, ERammsDriveWays::SlideRight),
 			May(Asked.Z, ERammsDriveWays::TurnLeft, ERammsDriveWays::TurnRight));
 	}
 
@@ -1006,7 +1007,7 @@ namespace RammsDrive
 	{
 		Requests.Reset();
 		Held = ERammsDriveWays::None;
-		bStood = false;
+		bStoodAhead = bStoodBehind = false;
 	}
 
 	FRammsDriveMotion ScaledMotion(const FRammsDriveMotion& Motion, double Scale)

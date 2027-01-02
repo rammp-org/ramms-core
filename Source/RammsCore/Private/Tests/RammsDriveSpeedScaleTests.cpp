@@ -340,6 +340,16 @@ bool FRammsDriveHoldBack::RunTest(const FString& Parameters)
 		TestTrue(TEXT("held from the sides alone, under way: on ahead"), Hold.Step(Ahead, 80.0, 1.2) == FVector(1.0, 0.0, 0.0));
 		Hold.Set(Who, Ways::Forward, 0.25, 1.25);
 		TestTrue(TEXT("...and then from going forward too: to rest first"), Hold.Step(Ahead, 80.0, 1.25) == FVector::ZeroVector && Hold.Step(FVector(0.0, 0.0, -0.3), 70.0, 1.27) == FVector::ZeroVector);
+		// From going back, as from going forward.
+		const FVector Back(-1.0, 0.2, 0.3);
+		Hold.Set(FName(TEXT("another")), Ways::None, 0.0, 2.0);
+		Hold.Set(Who, Ways::Back, 0.25, 2.0);
+		TestTrue(TEXT("held from going back at 80 cm/s: to rest first"), Hold.Step(Back, -80.0, 2.0) == FVector::ZeroVector && Hold.Step(Back, -10.0, 2.05) == FVector::ZeroVector);
+		TestTrue(TEXT("...then all but back"), Hold.Step(Back, -1.0, 2.1) == FVector(0.0, 0.2, 0.3) && Hold.Step(Ahead, 0.0, 2.12) == Ahead);
+		Hold.Set(FName(TEXT("another")), Ways::Forward, 0.25, 2.15);
+		TestTrue(TEXT("from both, going forward: to rest first"), Hold.Step(Back, 50.0, 2.15) == FVector::ZeroVector);
+		TestTrue(TEXT("...then neither"), Hold.Step(Back, 0.0, 2.2) == FVector(0.0, 0.2, 0.3) && Hold.Step(Ahead, 0.0, 2.2) == FVector(0.0, 0.2, 0.3));
+		TestTrue(TEXT("going forward, held from going back alone: on"), [&]() { RammsDrive::FDriveHold One; One.Set(Who, Ways::Back, 0.25, 0.0); return One.Step(Ahead, 80.0, 0.0) == Ahead; }());
 		Hold.Set(Who, Ways::Forward, 0.25, 9.0);
 		TestTrue(TEXT("the clock set back: as asked"), Hold.Step(Ahead, 0.0, 0.1) == Ahead);
 	}

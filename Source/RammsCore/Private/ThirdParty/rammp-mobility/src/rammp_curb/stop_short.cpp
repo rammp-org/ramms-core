@@ -575,7 +575,8 @@ StopShortState StopShort::step(const StopShortSpec &spec, const StickSpec &stick
   auto number = [](double x) { return is_finite(x) ? x : 0.0; };
   const double dt = max(0.0, number(tick.dt));
   const double forward = number(tick.forward);
-  const bool pushed = forward >= clamp(static_cast<double>(stick.release_fraction), 0.0, 1.0);
+  const double release = clamp(static_cast<double>(stick.release_fraction), 0.0, 1.0);
+  const bool pushed = forward >= release;
   // (Not told where it is, or which way it looks, it is taken to be where it was.)
   const Vec2d heading = unit(tick.heading);
   const bool known = is_finite(tick.at) && is_finite(heading) && !nearly_zero(heading);
@@ -604,8 +605,8 @@ StopShortState StopShort::step(const StopShortSpec &spec, const StickSpec &stick
   if (known) {
     if (backed_cm_ >= 0.0 && placed_) {
       backed_cm_ = max(0.0, backed_cm_ - dot(tick.at - at_, heading));
-    } else if (rested_) {
-      backed_cm_ = 0.0; // from where it comes to rest
+    } else if (rested_ || (is_finite(tick.speed_cm_s) && tick.speed_cm_s < -kStopShortRestCmS)) {
+      backed_cm_ = 0.0; // from where it comes to rest, or goes back without
     }
     at_ = tick.at;
     placed_ = true;
@@ -617,13 +618,18 @@ StopShortState StopShort::step(const StopShortSpec &spec, const StickSpec &stick
 
   // A push of the stick: from its first tick until it has been let go for let_go_seconds.
   out_seconds_ = pushed ? 0.0 : out_seconds_ + min(dt, kStopShortTickSeconds);
+  // (Pulled back it is not let go: pushed forward straight from there, it is another try.)
+  if (!pushed) {
+    middle_seconds_ = forward <= -release ? 0.0 : middle_seconds_ + min(dt, kStopShortTickSeconds);
+  }
   if (pushing_) {
     pushing_ = pushed || out_seconds_ < spec.let_go_seconds - 1e-9;
   } else if (pushed) {
     pushing_ = true;
-    counts_ = rested_ && (!known || !aimed_ ||
-                          (!turned_by(aimed_heading_, spec.aimed_deg) &&
-                           length(tick.at - aimed_at_) <= spec.aimed_cm));
+    counts_ = rested_ && middle_seconds_ >= spec.let_go_seconds - 1e-9 &&
+              (!known || !aimed_ ||
+               (!turned_by(aimed_heading_, spec.aimed_deg) &&
+                length(tick.at - aimed_at_) <= spec.aimed_cm));
   }
   if (known && (pushed || backed_cm_ < 0.0)) {
     aimed_ = true;
@@ -632,6 +638,8 @@ StopShortState StopShort::step(const StopShortSpec &spec, const StickSpec &stick
   }
   const StickIntent intent = gate_.step(stick, forward, number(tick.turn), number(tick.strafe), dt);
   if (!pushing_ || !counts_ || !rested_ || intent != StickIntent::FORWARD) {
+    // (Nor is a push that the stick was pulled back in, for longer than a hand wavers, that word any more.)
+    counts_ = counts_ && !(forward <= -release && intent != StickIntent::FORWARD);
     held_seconds_ = 0.0;
     return state_;
   }
