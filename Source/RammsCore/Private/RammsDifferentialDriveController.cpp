@@ -828,34 +828,6 @@ void URammsDifferentialDriveController::UpdateTorqueControl(float DeltaTime)
 	ApplyWheelTorque(RightMotorId, RightWheelBoneName, RightTorque, RightMotorParams, RightWheelState);
 }
 
-FVector2D URammsDifferentialDriveController::StepPitchTorque(double DeltaSeconds)
-{
-	if ((RammsDrive::DriveFixes() & RammsDrive::FixGrip) == 0)
-	{
-		PitchTorque = FVector2D(-1.0, -1.0);
-	}
-	else if (bGravityKnown)
-	{
-		const double Radius = FMath::Max(WheelRadius, 1.0f) / 100.0;
-		const auto	 Most = [this, Radius](double Sign) {
-			  const double Force = RammsDrive::PitchDrivingForce(*DriveGround, Sign, DrivePitchShare, HoldDecelerationCmS2);
-			  return Force < 0.0 ? -1.0 : Force * Radius;
-		};
-		PitchTorque = FVector2D(Most(1.0), Most(-1.0));
-		PitchTorqueAge = 0.0;
-	}
-	else
-	{
-		constexpr double StandsSeconds = 0.25; // a reading drops out for a moment (UpdateGround): the last one stands for it
-		PitchTorqueAge += DeltaSeconds;
-		if (PitchTorqueAge > StandsSeconds)
-		{
-			PitchTorque = FVector2D(-1.0, -1.0);
-		}
-	}
-	return FVector2D(PitchTorque.X < 0.0 ? UE_BIG_NUMBER : 0.5 * PitchTorque.X, PitchTorque.Y < 0.0 ? UE_BIG_NUMBER : 0.5 * PitchTorque.Y);
-}
-
 void URammsDifferentialDriveController::UpdateVelocityControl(float DeltaTime)
 {
 	// Convert joystick input to differential drive commands (velocity values).
@@ -907,7 +879,8 @@ void URammsDifferentialDriveController::UpdateVelocityControl(float DeltaTime)
 	}
 
 	// How hard the two sides may push the robot, on average, its other wheels staying on the ground (DrivePitchShare).
-	const FVector2D MostPush = StepPitchTorque(DeltaTime);
+	const bool		bPitch = (RammsDrive::DriveFixes() & RammsDrive::FixGrip) != 0;
+	const FVector2D MostPush(bPitch && PitchTorque.X >= 0.0 ? 0.5 * PitchTorque.X : UE_BIG_NUMBER, bPitch && PitchTorque.Y >= 0.0 ? 0.5 * PitchTorque.Y : UE_BIG_NUMBER);
 	// What of the two sides' torques is over that: the same off both, so that it turns as it did.
 	const auto OverPush = [&MostPush](float LeftAsked, float RightAsked) {
 		const double Mean = 0.5 * (static_cast<double>(LeftAsked) + RightAsked);
@@ -1162,6 +1135,12 @@ void URammsDifferentialDriveController::UpdateGround(double DeltaSeconds)
 		const double	MostRight = RightMotorParams.MaxTorque * TorqueMultiplier;
 		const FVector2D Torques = RammsDrive::GravityWheelTorques(*DriveGround, WheelRadius);
 		GravityModel = FVector2D(FMath::Clamp(Torques.X, -MostLeft, MostLeft), FMath::Clamp(Torques.Y, -MostRight, MostRight));
+		// And how hard the two may push the robot, its other wheels staying down.
+		const auto Push = [this](double Sign) {
+			const double Force = RammsDrive::PitchDrivingForce(*DriveGround, Sign, DrivePitchShare, HoldDecelerationCmS2);
+			return Force < 0.0 ? -1.0 : Force * FMath::Max(WheelRadius, 1.0f) / 100.0;
+		};
+		PitchTorque = FVector2D(Push(1.0), Push(-1.0));
 	}
 	// A reading drops out when a drive wheel bears nothing for a moment (a bump,
 	// a kerb's edge, the robot rocking as it brakes). The slope has not gone
@@ -1180,6 +1159,10 @@ void URammsDifferentialDriveController::UpdateGround(double DeltaSeconds)
 	const double	 Dt = FMath::Max(DeltaSeconds, 0.0);
 	const double	 BlendWas = GravityBlend;
 	GravityUnknownSeconds = bGravityKnown ? 0.0 : GravityUnknownSeconds + Dt;
+	if (GravityUnknownSeconds > GravityHoldOverSeconds)
+	{
+		PitchTorque = FVector2D(-1.0, -1.0);
+	}
 	GravityFadeDelta = FVector2D::ZeroVector;
 	if (bGravityKnown && !bGravityEverKnown)
 	{
@@ -1207,7 +1190,6 @@ void URammsDifferentialDriveController::ResetGravityFeed()
 	GravityModel = FVector2D::ZeroVector;
 	GravityTorque = FVector2D::ZeroVector;
 	PitchTorque = FVector2D(-1.0, -1.0);
-	PitchTorqueAge = 0.0;
 }
 
 void URammsDifferentialDriveController::HandOnHeldLoads(const FVector2D& Held)

@@ -911,11 +911,9 @@ private:
 	FVector2D GravityModel = FVector2D::ZeroVector;
 
 	/** The most torque (Nm) the two drive wheels may push the robot with between them ahead (X) and back (Y), its other wheels
-	 *  staying down (DrivePitchShare); below 0: no bound. As last read, PitchTorqueAge (s) ago. */
+	 *  staying down (DrivePitchShare); below 0: no bound. As last read (UpdateGround), for as long as a reading that has
+	 *  dropped out stands. */
 	FVector2D PitchTorque = FVector2D(-1.0, -1.0);
-	double	  PitchTorqueAge = 0.0;
-	/** Reads it, and gives it as half a wheel's: what each side's torque may be on average, ahead (X) and back (Y). */
-	FVector2D StepPitchTorque(double DeltaSeconds);
 	double	  GravityBlend = 0.0;
 	double	  GravityUnknownSeconds = 0.0;
 	/** What the fade put on the feed this tick (N.m: left, right; taken off it: negative): handed to the speed

@@ -2584,6 +2584,16 @@ bool FRammsDrivePlantSetsOff::RunTest(const FString& Parameters)
 			const int32 Stands = Rig.Robot->RearLiftedSteps;
 			Rig.Run(1.0, 1.0 / 60.0, Back);
 			TestTrue(*FString::Printf(TEXT("no reading any more as it sets off: the last one stands for a quarter of a second (%d steps off), and then none does (%d)"), Stands, Rig.Robot->RearLiftedSteps), Stands == 0 && Rig.Robot->RearLiftedSteps > 5);
+			// Gone while it stood, it is as old when it is driven again.
+			Rig.Robot->bReportsGround = true;
+			Rig.Run(1.5, 1.0 / 60.0, FVector2D::ZeroVector);
+			Rig.Run(0.3, 1.0 / 60.0, Back);
+			Rig.Run(1.0, 1.0 / 60.0, FVector2D::ZeroVector);
+			Rig.Robot->bReportsGround = false;
+			Rig.Run(0.5, 1.0 / 60.0, FVector2D::ZeroVector);
+			Rig.ResetCounts();
+			Rig.Run(0.2, 1.0 / 60.0, Back);
+			TestTrue(*FString::Printf(TEXT("...gone while it stood: none stands (%d steps off)"), Rig.Robot->RearLiftedSteps), Rig.Robot->RearLiftedSteps > 5);
 		}
 	}
 	{
