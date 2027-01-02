@@ -835,16 +835,14 @@ bool FRammsCurbAssistBehindTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("the edge ahead: stopped: ") + R.Words(), R.Stop.IsStopped() && R.Words().Contains(TEXT("25 cm step down:")));
 		R.For(2.0, -0.3);
 		TestTrue(TEXT("...and the block behind: ") + R.Words(), R.Behind.IsStopped() && R.Words().Contains(TEXT("12 cm step up behind")));
-		if (R.Stop.IsStopped())
-		{
-			TestTrue(TEXT("curb.override is for the one it was last driven to"), FAssistStop::Stopped(&R.Stop, &R.Behind) == &R.Behind);
-			R.For(0.1, 0.3);
-			TestTrue(TEXT("...either of them: ") + R.Words(), FAssistStop::Stopped(&R.Stop, &R.Behind) == &R.Stop && !R.Words().Contains(TEXT("behind")));
-		}
+		TestTrue(TEXT("for both, and forward is said to be no way out of it: ") + R.Words(), R.Stop.IsStopped() && !R.Words().Contains(TEXT("drive forward")));
+		TestTrue(TEXT("curb.override is for the one it was last driven to"), FAssistStop::Stopped(&R.Stop, &R.Behind) == &R.Behind);
+		R.For(0.1, 0.3);
+		TestTrue(TEXT("...either of them: ") + R.Words(), FAssistStop::Stopped(&R.Stop, &R.Behind) == &R.Stop && !R.Words().Contains(TEXT("behind")) && !R.Words().Contains(TEXT("back away")));
 		const double X = R.Drive.At.X;
 		R.For(1.5, -0.3);
 		R.For(1.5, 0.3);
-		TestTrue(TEXT("neither over the one nor into the other"), R.Least > 10.0 && FMath::Abs(R.Drive.At.X - X) < 15.0);
+		TestTrue(TEXT("neither over the one nor into the other"), R.Least > 10.0 && FMath::Abs(R.Drive.At.X - X) < 15.0 && R.Drive.Wheel(3).X - 10.0 > -90.0);
 	}
 	// Stopped short of it at an angle, and then turned or slid: no wheel over it, nor into it.
 	for (const double Height : { -25.0, 12.0 })
@@ -876,6 +874,70 @@ bool FRammsCurbAssistBehindTest::RunTest(const FString& Parameters)
 		const double Yaw = R.Drive.Yaw;
 		R.For(0.5, -0.5, 0.3);
 		TestTrue(TEXT("...and turns"), FMath::Abs(R.Drive.Yaw - Yaw) > 0.1);
+	}
+	for (const double Back : { 1.0, 0.5 })
+	{
+		// Forward on the very tick that it is stopped on, as in a turn in three moves: it stands for no longer than that, and the stop is
+		// over all the same once it is clear of it.
+		FAssistRide R;
+		Turned(R);
+		for (int32 i = 0; i < 1200 && !R.Behind.IsStopped(); ++i)
+		{
+			R.Tick(FVector(-Back, 0.0, 0.0));
+		}
+		R.For(2.0, 1.0);
+		TestTrue(TEXT("stopped, and forward at once: clear of it, it is over: ") + R.Words(), !R.Behind.IsStopped() && R.Words().IsEmpty() && R.Drive.Speed == 100.0);
+		// So another step behind it, further on, is stopped for as the first one was; and the first push back there is no word.
+		R.For(1.0, 0.0);
+		R.EdgeAt.X = R.Drive.At.X + 60.0 + 25.0;
+		R.Least = 1.0e6;
+		R.For(4.0, -0.6);
+		TestTrue(FString::Printf(TEXT("...one behind it there: it stays, %.1f cm short: "), R.Least) + R.Words(), R.Behind.IsStopped() && R.Least > 10.0);
+	}
+	{
+		// The word to back on is for that, and no longer than the rider backs: driven forward instead and turned, no wheel goes over
+		// an edge that is beside it.
+		for (const double Turn : { -1.0, 1.0 })
+		{
+			FAssistRide R;
+			R.BlockAt = FVector2D(-110.0, 0.0);
+			R.BlockHalf = 20.0;
+			R.BlockHeight = 6.0;
+			R.BlockAt.Y = 25.0;
+			R.EdgeAt = FVector2D(0.0, Turn * 40.0);
+			R.AcrossDeg = Turn * 90.0;
+			R.For(3.0, -0.3);
+			TestTrue(TEXT("stopped for a block behind, and the word given: ") + R.Words(), R.Behind.IsStopped() && R.Behind.DriveOn());
+			R.For(0.1, -0.3);
+			TestTrue(TEXT("...on"), R.Behind.IsDrivingOn());
+			R.For(0.3, 0.3);
+			TestTrue(TEXT("...forward instead: no more, nor said: ") + R.Words(), !R.Behind.IsDrivingOn() && R.Words().IsEmpty());
+			R.For(1.0, 0.0, Turn);
+			R.For(1.0, 0.0, -Turn);
+			TestTrue(FString::Printf(TEXT("...and turned beside an edge: %.1f cm short at the least"), R.Least), R.Least > 2.5);
+		}
+	}
+	{
+		// Somebody behind it as it is turned away: what it was stopped for is not that way.
+		FAssistRide R;
+		Turned(R);
+		R.For(8.0, -1.0);
+		R.For(0.5, 0.0);
+		R.Drive.Yaw = 0.5 * UE_DOUBLE_PI;
+		R.BlockAt = FVector2D(R.Drive.At.X, -115.0);
+		R.BlockHalf = 30.0;
+		R.BlockHeight = 170.0;
+		R.For(0.5, -0.1);
+		TestTrue(TEXT("turned square away from it, somebody behind: no longer stopped: ") + R.Words(), !R.Behind.IsStopped());
+		FAssistRide Still;
+		Turned(Still);
+		Still.For(8.0, -1.0);
+		Still.For(0.5, 0.0);
+		Still.BlockAt = FVector2D(Still.EdgeAt.X + 20.0, 0.0);
+		Still.BlockHalf = 30.0;
+		Still.BlockHeight = 170.0;
+		Still.For(0.5, -0.1);
+		TestTrue(TEXT("...between it and what it was stopped for: still: ") + Still.Words(), Still.Behind.IsStopped());
 	}
 	// Driven on over what is ahead at the rider's word, and back instead, to an edge at an angle behind it: it is not turned or slid
 	// over that one. And the word stands where the robot is stopped behind as well, and drives forward.

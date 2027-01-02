@@ -275,8 +275,8 @@ namespace RammsCurb
 		bool IsDrivingOn() const { return Core.is_overridden(); }
 		/** How fast the robot goes forward, from the way it came over the last tick (cm/s). */
 		double GetSpeedCmS() const { return SpeedCmS; }
-		/** What the status says of it: empty with nothing in the way. */
-		FString Words(const FRammsCurbAssist& Assist) const;
+		/** What the status says of it: empty with nothing in the way. bHeldTheOtherWay: that is no way out of it. */
+		FString Words(const FRammsCurbAssist& Assist, bool bHeldTheOtherWay = false) const;
 		/** And of both, one ahead and one behind, either of which may not be. */
 		static FString Words(const FRammsCurbAssist& Assist, const FAssistStop* Ahead, const FAssistStop* Behind);
 		/** It stopped the robot, or lets it drive on, since this was last asked: in words, for the log. */
@@ -345,6 +345,8 @@ namespace RammsCurb
 		/** Where the robot was last stopped. */
 		bool	  bStoppedHere = false;
 		FVector2D StoppedAt = FVector2D::ZeroVector;
+		/** Which way it looked as it was stopped. */
+		FVector2D StoppedHeading = FVector2D(1.0, 0.0);
 		bool	  IsNearStop() const;
 		/** Stopped, or on its way up to what it was stopped for. */
 		bool IsAtStop() const { return Core.is_stopped() || bCloser; }

@@ -584,12 +584,12 @@ FString URammsRammpGen1CurbController::RetryHint() const
 			? (At <= static_cast<uint8>(EPhase::RearUp)
 					  ? TEXT("To back off instead: set the drive wheels down to where they were before the crossing with the lift controls "
 							 "(lift.motor_swing_arm_l and _r); the drive then has the robot, to drive it back slowly (each pair on the curb's "
-							 "top drops off it as it leaves).")
+							 "top drops off it as it leaves; with curb assist on, once the stick is let go and then held back).")
 					  : TEXT("It cannot be backed off from here (the rear omni wheels are over the curb or on it): go on."))
 			: (At <= static_cast<uint8>(EPhase::DriveUp)
 					  ? TEXT("To back off instead: set the drive wheels down and the front omni wheels up to where they were before the "
 							 "crossing with the lift controls (lift.motor_swing_arm_l and _r, lift.front_caster_swing_arm); the drive then has "
-							 "the robot, to drive it back.")
+							 "the robot, to drive it back (with curb assist on, once the stick is let go and then held back).")
 					  : TEXT("It cannot be backed off from here (the drive wheels are over the edge: the drive cannot back it up the curb): go "
 							 "on, or get help."));
 		if (bTakeUp)
@@ -3222,6 +3222,7 @@ void URammsRammpGen1CurbController::ResetAssistStops()
 			(*Stop)->Reset();
 		}
 	}
+	AssistLastSim = -1.0; // (the time that a crossing took is none of the next tick's)
 }
 
 void URammsRammpGen1CurbController::StepAssist(float Dt)
@@ -3257,7 +3258,7 @@ void URammsRammpGen1CurbController::StepAssist(float Dt)
 	Tick.Slide = Rider.Z;
 	Tick.bWatchLooks = AssistWatch->Step(Assist, Stick, Tick.Forward, Dt);
 	// The stop short of a curb that is not crossed: held, or let go at the rider's word. (Nothing of it, nor of the way the
-	// robot goes, is asked while it stands and the rider does not drive it forward.)
+	// robot goes, is asked while it stands and the rider does not drive it.)
 	IRammsDriveMode* Mode = nullptr;
 	const bool		 bAhead = AssistStop->WantsTicks(Tick), bBehind = AssistStopBehind->WantsTicks(Tick);
 	if (const USceneComponent* const Chassis = Body(Config.ChassisBody); Chassis && Assist.bEnabled && (bAhead || bBehind))

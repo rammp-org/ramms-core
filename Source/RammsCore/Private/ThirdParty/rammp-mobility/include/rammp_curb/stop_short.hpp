@@ -185,7 +185,7 @@ private:
   StopShortState state_ = StopShortState::CLEAR;
   StickGate gate_;
   /** Stopped, how long it has stood (s), whether it stands, and how far it has backed since it first
-   *  did (cm). */
+   *  did, or went back without (cm). */
   double still_seconds_ = 0.0;
   bool rested_ = false;
   double backed_cm_ = -1.0;

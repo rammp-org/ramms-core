@@ -4727,7 +4727,7 @@ void URammsCurbNegotiationController::StepAssist(float DeltaTime)
 	Tick.Slide = Rider.Z;
 	Tick.bWatchLooks = AssistWatch->Step(Assist, Stick, Tick.Forward, DeltaTime);
 	// The stop short of a step that is not crossed: held, or let go at the rider's word. (Nothing of it, nor of the way the
-	// robot goes, is asked while it stands and the rider does not drive it forward.)
+	// robot goes, is asked while it stands and the rider does not drive it.)
 	IRammsDriveMode* Mode = nullptr;
 	const bool		 bAhead = AssistStop->WantsTicks(Tick), bBehind = AssistStopBehind->WantsTicks(Tick);
 	if (Assist.bEnabled && (bAhead || bBehind))

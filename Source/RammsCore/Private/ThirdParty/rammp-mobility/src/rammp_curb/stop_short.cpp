@@ -605,8 +605,8 @@ StopShortState StopShort::step(const StopShortSpec &spec, const StickSpec &stick
   if (known) {
     if (backed_cm_ >= 0.0 && placed_) {
       backed_cm_ = max(0.0, backed_cm_ - dot(tick.at - at_, heading));
-    } else if (rested_) {
-      backed_cm_ = 0.0; // from where it comes to rest
+    } else if (rested_ || (is_finite(tick.speed_cm_s) && tick.speed_cm_s < -kStopShortRestCmS)) {
+      backed_cm_ = 0.0; // from where it comes to rest, or goes back without
     }
     at_ = tick.at;
     placed_ = true;
