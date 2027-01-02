@@ -403,6 +403,10 @@ namespace RammsCurb
 		{
 			StoppedAt = Tick.At;
 			bStoppedHere = true;
+			if (!StoppedHeading.IsSet())
+			{
+				StoppedHeading = Tick.Heading;
+			}
 		}
 		const rammp::curb::StopShortState Was = Core.get_state();
 		rammp::curb::StopShortSpec		  Spec;
@@ -516,7 +520,7 @@ namespace RammsCurb
 		if (!Seen.Step.found)
 		{
 			// (Somebody stands between: what it is stopped for is there still, unless the robot looks another way by now.)
-			if (!Seen.Step.hidden || FVector2D::DotProduct(LastHeading, StoppedHeading) < TurnedAwayCos)
+			if (!Seen.Step.hidden || (StoppedHeading.IsSet() && FVector2D::DotProduct(LastHeading, StoppedHeading.GetValue()) < TurnedAwayCos))
 			{
 				Core.clear();
 				bCloser = false;
@@ -671,7 +675,7 @@ namespace RammsCurb
 		if (!Core.is_stopped())
 		{
 			Core.stop();
-			StoppedHeading = LastHeading;
+			StoppedHeading.Reset();
 			bCloser = bStoppedDriving = false;
 			StoppedAheadCm = Step.ahead_cm;
 			StoppedTyreCm = Step.tyre_cm;

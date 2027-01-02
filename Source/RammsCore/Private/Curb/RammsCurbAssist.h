@@ -346,8 +346,8 @@ namespace RammsCurb
 		/** Where the robot was last stopped. */
 		bool	  bStoppedHere = false;
 		FVector2D StoppedAt = FVector2D::ZeroVector;
-		/** Which way it looked as it was stopped. */
-		FVector2D StoppedHeading = FVector2D(1.0, 0.0);
+		/** Which way it looked as it was stopped: on the first tick after, as it may be before the robot is followed. */
+		TOptional<FVector2D> StoppedHeading;
 		bool	  IsNearStop() const;
 		/** Stopped, or on its way up to what it was stopped for. */
 		bool IsAtStop() const { return Core.is_stopped() || bCloser; }

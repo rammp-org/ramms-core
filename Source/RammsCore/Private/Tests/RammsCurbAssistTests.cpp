@@ -913,8 +913,8 @@ bool FRammsCurbAssistBehindTest::RunTest(const FString& Parameters)
 			TestTrue(TEXT("...on"), R.Behind.IsDrivingOn());
 			R.For(0.3, 0.3);
 			TestTrue(TEXT("...forward instead: no more, nor said: ") + R.Words(), !R.Behind.IsDrivingOn() && R.Words().IsEmpty());
-			R.For(1.0, 0.0, Turn);
 			R.For(1.0, 0.0, -Turn);
+			R.For(1.0, 0.0, Turn);
 			TestTrue(FString::Printf(TEXT("...and turned beside an edge: %.1f cm short at the least"), R.Least), R.Least > 2.5);
 		}
 	}
@@ -931,10 +931,11 @@ bool FRammsCurbAssistBehindTest::RunTest(const FString& Parameters)
 		R.For(0.5, -0.1);
 		TestTrue(TEXT("turned square away from it, somebody behind: no longer stopped: ") + R.Words(), !R.Behind.IsStopped());
 		FAssistRide Still;
-		Turned(Still);
+		Still.EdgeAt.X = -360.0;
+		Still.AcrossDeg = 180.0;
 		Still.For(8.0, -1.0);
 		Still.For(0.5, 0.0);
-		Still.BlockAt = FVector2D(Still.EdgeAt.X + 20.0, 0.0);
+		Still.BlockAt = FVector2D(Still.EdgeAt.X - 20.0, 0.0);
 		Still.BlockHalf = 30.0;
 		Still.BlockHeight = 170.0;
 		Still.For(0.5, -0.1);
