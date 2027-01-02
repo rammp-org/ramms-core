@@ -296,6 +296,12 @@ shares' place on every robot, for A/B runs. On a backend without a torque hold o
 reading of the ground (Chaos) the stop is the brake ramp at `BrakeDeceleration` and
 the two shares do nothing. A robot nobody re-authors stops exactly as before.
 
+Driven by speed (velocity control), the drive wheels push the robot no harder than takes
+`DrivePitchShare` ("Drive | Velocity Control", 0.8; 0 switches it off) of the load off its other
+wheels, where the weight is thrown onto the drive wheels alone: one with nothing on the ground ahead of
+them would pitch over onto its front, thrown into full reverse. With the stick pulled back it stops as
+`BrakePitchShare` has it stop.
+
 The holonomic mode ramps its body velocity to rest; `StopDeceleration` and
 `StopYawDeceleration` (`URammsHolonomicDriveController`, "Holonomic | Holding")
 set that rate, as asked, within two bounds it reads from what the robot stands on as

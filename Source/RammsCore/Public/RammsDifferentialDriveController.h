@@ -135,6 +135,22 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drive|Velocity Control", meta = (ClampMin = "0.0"))
 	float MaxVelocity = 200.0f;
 
+	/**
+	 * Driven by speed (VelocityControl), the two drive wheels push the robot no harder than leaves its other wheels on the
+	 * ground: the share of the load on them that the push may take off them, where the weight is thrown onto the drive wheels
+	 * alone. A robot with nothing on the ground ahead of them, thrown into full reverse from rest or from full speed ahead,
+	 * pitches over onto its front, and so does one whose stick is eased at speed down a slope. Under 1 every wheel stays
+	 * down; 0: driven as hard as the motors can. Pulled back to stop, the robot brakes as hard as it does with the stick let
+	 * go, where BrakePitchShare is the same. On a slope steeper than the share has it stand on, it is pushed hard enough to be
+	 * held there and to change its speed by 30 cm/s^2, and no harder: it slows down little there. While those other wheels bear
+	 * nothing it is half the share, so that they come down again: a robot that stands on its drive wheels alone sets off and
+	 * slows half as quickly. Only the push along its way is held to it, not how it turns. Needs the backend to say what the
+	 * robot stands on (MuJoCo), as BrakePitchShare does; where something bears on the side the weight goes to, there is
+	 * nothing to hold it to.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drive|Velocity Control", meta = (ClampMin = "0.0", ClampMax = "2.0"))
+	double DrivePitchShare = 0.8;
+
 	/** PID Proportional gain */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drive|Velocity Control|PID", meta = (ClampMin = "0.0"))
 	float PID_Kp = 10.0f;
@@ -893,6 +909,13 @@ private:
 	 *  in (UpdateGround), so bGravityFed (something is fed forward) can stand after bGravityKnown (read this
 	 *  tick) has gone. GravityUnknownSeconds: how long there has been no reading. */
 	FVector2D GravityModel = FVector2D::ZeroVector;
+
+	/** The most torque (Nm) the two drive wheels may push the robot with between them ahead (X) and back (Y), its other wheels
+	 *  staying down (DrivePitchShare); below 0: no bound. As last read, PitchTorqueAge (s) ago. */
+	FVector2D PitchTorque = FVector2D(-1.0, -1.0);
+	double	  PitchTorqueAge = 0.0;
+	/** Reads it, and gives it as half a wheel's: what each side's torque may be on average, ahead (X) and back (Y). */
+	FVector2D StepPitchTorque(double DeltaSeconds);
 	double	  GravityBlend = 0.0;
 	double	  GravityUnknownSeconds = 0.0;
 	/** What the fade put on the feed this tick (N.m: left, right; taken off it: negative): handed to the speed

@@ -398,7 +398,9 @@ namespace RammsDrive
 	 *   4 (FixGravity)     the slope's loads fed forward and carried across a
 	 *                      hold's release (FDriveGround, ReleaseLoads);
 	 *   8 (FixGrip)        the hold's braking kept within what the drive
-	 *                      wheels grip (GripBrakingDecel).
+	 *                      wheels grip (GripBrakingDecel), and the speed
+	 *                      loops' push within what leaves the robot's other
+	 *                      wheels down (PitchDrivingForce).
 	 */
 	int32			DriveFixes();
 	constexpr int32 FixHoldTiming = 1;
@@ -887,6 +889,18 @@ namespace RammsDrive
 	 * known and nothing to pitch over): no limit then.
 	 */
 	double GripBrakingDecel(const FDriveGround& Ground, double TravelSign, double GripShare = BrakingGripShare, double PitchShare = BrakingPitchShare);
+
+	/**
+	 * The most (N) the drive wheels may push the robot with the way of Sign (+1 ahead, -1 back), the rest of it staying on the
+	 * ground: GripBrakingDecel's second bound, as a force, for a robot that is driven. Pushed, its weight is thrown the other
+	 * way; where nothing of it bears there it comes off what does on this side, and all of it once Height x F is the weight's
+	 * moment about the drive wheels' line, when the robot pitches over them. PitchShare of that, and half as much while
+	 * nothing bears there any more, so that it comes down again -- whatever the push is for: the robot's speeding up, or what
+	 * pulls it along its way. But no less than holds that pull and gives the robot
+	 * LeastCmS2: on a slope steeper than the share has it stand on, it is driven all the same. Negative where there is no such
+	 * bound: something bears on the side the weight is thrown to, no PitchShare, or Ground is not valid.
+	 */
+	double PitchDrivingForce(const FDriveGround& Ground, double Sign, double PitchShare, double LeastCmS2 = 0.0);
 
 	/** What bounds a stop that brakes the robot in any direction over the ground (a holonomic mode's): PlanarBrakingDecel. */
 	struct FPlanarBrakingBound

@@ -1279,6 +1279,48 @@ bool FRammsDriveGripBraking::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDrivePitchDriving, "Ramms.Drive.Gravity.PitchDriving", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsDrivePitchDriving::RunTest(const FString& Parameters)
+{
+	// The made-up robot, its other wheels behind the drive wheels: pushed back, its weight comes off them.
+	RammsDrive::FDriveGround G;
+	G.bValid = true;
+	G.MassKg = 180.0;
+	G.NormalWeightN = 180.0 * PlantGravity;
+	G.CentreAheadM = -0.10;
+	G.CentreHeightM = 0.50;
+	G.OtherBehindM = 0.45;
+	G.OtherBehindN = (0.10 / 0.45) * G.NormalWeightN;
+	const double ByHand = 0.8 * 0.10 / 0.50 * G.NormalWeightN; // N
+	TestTrue(TEXT("pushed back: a share of what has it pitch over its drive wheels"), FMath::IsNearlyEqual(RammsDrive::PitchDrivingForce(G, -1.0, 0.8), ByHand, 0.5));
+	TestTrue(TEXT("as much as it may brake at from ahead"), FMath::IsNearlyEqual(RammsDrive::PitchDrivingForce(G, -1.0, 0.8) / G.MassKg * 100.0, RammsDrive::GripBrakingDecel(G, 1.0), 0.5));
+	TestTrue(TEXT("pushed ahead its weight goes onto what is behind: no bound"), RammsDrive::PitchDrivingForce(G, 1.0, 0.8) < 0.0);
+	TestTrue(TEXT("no share: no bound"), RammsDrive::PitchDrivingForce(G, -1.0, 0.0) < 0.0);
+	TestTrue(TEXT("not known: no bound"), RammsDrive::PitchDrivingForce(RammsDrive::FDriveGround(), -1.0, 0.8) < 0.0);
+	// Lifted off what it stood on behind: held to half of it, so that it comes down again; and nothing in steps between.
+	RammsDrive::FDriveGround Lifted = G;
+	Lifted.OtherBehindN = Lifted.OtherBehindM = 0.0;
+	TestTrue(TEXT("with the rest of it off the ground: half as much"), FMath::IsNearlyEqual(RammsDrive::PitchDrivingForce(Lifted, -1.0, 0.8), 0.5 * ByHand, 0.5));
+	Lifted.OtherBehindN = 0.025 * G.NormalWeightN;
+	TestTrue(TEXT("...hardly on it: in between"), FMath::IsNearlyEqual(RammsDrive::PitchDrivingForce(Lifted, -1.0, 0.8), 0.75 * ByHand, 0.5));
+	Lifted.OtherBehindN = 0.0;
+	RammsDrive::FDriveGround Front = G;
+	Front.OtherAheadN = 0.1 * G.NormalWeightN;
+	Front.OtherAheadM = 0.40;
+	TestTrue(TEXT("with a wheel down ahead: no bound back"), RammsDrive::PitchDrivingForce(Front, -1.0, 0.8) < 0.0);
+	// Backing up a slope, the force is the same: the slope's pull takes its part of it, and what is left speeds the robot up.
+	RammsDrive::FDriveGround Up = G;
+	Up.AlongForceN = 180.0 * PlantGravity * FMath::Sin(FMath::DegreesToRadians(4.0));
+	TestTrue(TEXT("backing up a slope: the same push"), FMath::IsNearlyEqual(RammsDrive::PitchDrivingForce(Up, -1.0, 0.8, 30.0), ByHand, 0.5));
+	TestTrue(TEXT("...and braking on it going ahead, which that pulls on: as much as its stop has"),
+		FMath::IsNearlyEqual((RammsDrive::PitchDrivingForce(Up, -1.0, 0.8) - Up.AlongForceN) / G.MassKg * 100.0, RammsDrive::GripBrakingDecel(Up, 1.0), 0.5));
+	// Steeper than the share has it stand on, it is held and driven all the same.
+	Up.AlongForceN = 180.0 * PlantGravity * FMath::Sin(FMath::DegreesToRadians(12.0));
+	TestTrue(TEXT("...on a steep one, what holds it there and a little more"), FMath::IsNearlyEqual(RammsDrive::PitchDrivingForce(Up, -1.0, 0.8, 30.0), Up.AlongForceN + 180.0 * 0.3, 0.5));
+	TestTrue(TEXT("never less than nothing"), RammsDrive::PitchDrivingForce(Up, 1.0, 0.8, 30.0) < 0.0 && RammsDrive::PitchDrivingForce(Lifted, 1.0, 0.8, 0.0) == 0.0);
+	return true;
+}
+
 // --- the torque hold's timing --------------------------------------------------------
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDriveHoldTiming, "Ramms.Drive.Hold.Timing", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -2232,10 +2274,12 @@ bool FRammsDrivePlantPreviousStop::RunTest(const FString& Parameters)
 {
 	// A robot nobody re-authors stops exactly as it did: the authored shares at their defaults are the very
 	// numbers the drive braked with when they were constants (doubles: a float 0.8 is not the double 0.8).
+	// (Brought to speed as it was then too, at once: DrivePitchShare came later, and is not of the stop.)
 	const auto Nothing = [](FSlopeDriveRig&) {};
+	const auto AtOnce = [](FSlopeDriveRig& Rig) { Rig.Drive->DrivePitchShare = 0.0; };
 	for (int32 i = 0; i < UE_ARRAY_COUNT(StopCases); ++i)
 	{
-		const FStopTrace Now = TraceStop(StopCases[i], Nothing, Nothing);
+		const FStopTrace Now = TraceStop(StopCases[i], AtOnce, Nothing);
 		AddInfo(FString::Printf(TEXT("Dump %d: 0x%016llxull  (%s: %.3f cm, peak %.2f N.m, %d frames at the limit, the rest off the ground %d steps)"), i, Now.Hash, StopCases[i].Name,
 			Now.Stop.Distance * 100.0, Now.Stop.MostTorque, Now.Stop.FramesAtLimit, Now.Stop.RearLifted));
 		TestTrue(*FString::Printf(TEXT("%s: it ran"), StopCases[i].Name), Now.bRan);
@@ -2262,6 +2306,7 @@ bool FRammsDrivePlantShareIsADouble::RunTest(const FString& Parameters)
 	const auto		Programmed = [](FSlopeDriveRig& Rig) {
 		 Rig.Drive->BrakeDeceleration = 5000.0f;
 		 Rig.Robot->Friction = 3.0;
+		 Rig.Drive->DrivePitchShare = 0.0; // (brought to speed as it was when this was pinned)
 	};
 	const FStopTrace Now = TraceStop(StopCases[1], Programmed, [&](FSlopeDriveRig& Rig) { Bound = Rig.Drive->GetLastStopBound(); });
 	const FStopTrace AsFloat = TraceStop(
@@ -2364,6 +2409,209 @@ bool FRammsDrivePlantStopKeepsRearDown::RunTest(const FString& Parameters)
 		// brake more gently than that, and stops in the same way.)
 		TestTrue(*FString::Printf(TEXT("%s: a smaller share stops in no shorter a way (%.1f against %.1f cm), still down"), StopCases[Index].Name, Soft.Stop.Distance * 100.0, Default.Stop.Distance * 100.0),
 			Soft.Stop.Distance > Default.Stop.Distance + (Index == 0 ? 0.02 : -1e-9) && Soft.Stop.RearLifted == 0);
+	}
+	return true;
+}
+
+// Catches: a robot with nothing on the ground ahead of its drive wheels pitching over onto its front as it is thrown into
+// reverse, from rest or from full speed ahead, and the more so up a slope; one held to less where its weight goes onto a wheel
+// that is there, or as it turns; the way there given up where a reading of the ground drops out for a moment, or where nobody
+// says what it stands on; the switch and the robot's own setting not read; and one that is driven on the way it went, or goes on
+// further than it need to keep its wheels down, once the stick is put back or aside (a short push is what shows it: the robot has hardly
+// set off, and asks for all of its speed).
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsDrivePlantSetsOff, "Ramms.Drive.Plant.SetsOffWithTheRestDown", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsDrivePlantSetsOff::RunTest(const FString& Parameters)
+{
+	struct FWent
+	{
+		int32  Lifted = 999;
+		double Seconds = -1.0;
+		double Speed = 0.0;
+		double Yaw = 0.0;
+	};
+	// After From at the stick for a second and a half, To for two: how many steps the rest of it was off the ground, and how soon
+	// it was within a tenth of full speed.
+	const auto Went = [](const FVector2D& From, const FVector2D& To, double SlopeDeg, double FrameDt, TFunctionRef<void(FSlopeDriveRig&)> Author, int32 BlindEvery = 0) {
+		FWent		   Out;
+		FSlopeDriveRig Rig;
+		if (!Rig.IsReady())
+		{
+			return Out;
+		}
+		Rig.Robot->Slope = FMath::DegreesToRadians(SlopeDeg);
+		Author(Rig);
+		const bool bReports = Rig.Robot->bReportsGround;
+		Rig.Run(1.5, FrameDt, FVector2D::ZeroVector);
+		if (!From.IsZero())
+		{
+			Rig.Run(1.5, FrameDt, From);
+		}
+		Rig.ResetCounts();
+		const double T0 = Rig.Robot->Time, Yaw0 = Rig.HeadingDeg();
+		for (int32 k = 0; k < FMath::RoundToInt32(2.0 / FrameDt); ++k)
+		{
+			Rig.Robot->bReportsGround = bReports && !(BlindEvery > 0 && k % BlindEvery == BlindEvery - 1);
+			Rig.Frame(FrameDt, To);
+			if (Out.Seconds < 0.0 && Rig.Robot->Speed * To.Y > 0.9 * 0.6 * To.Y * To.Y)
+			{
+				Out.Seconds = Rig.Robot->Time - T0;
+			}
+		}
+		Out.Lifted = Rig.Robot->RearLiftedSteps;
+		Out.Speed = Rig.Robot->Speed;
+		Out.Yaw = Rig.HeadingDeg() - Yaw0;
+		return Out;
+	};
+	const auto		AsItIs = [](FSlopeDriveRig&) {};
+	const auto		Off = [](FSlopeDriveRig& Rig) { Rig.Drive->DrivePitchShare = 0.0; };
+	const FVector2D Rest = FVector2D::ZeroVector, Back(0.0, -1.0), Ahead(0.0, 1.0);
+	for (const double SlopeDeg : { 0.0, -4.0, 4.0 }) // (below 0: it backs up the slope)
+	{
+		for (const double FrameDt : { 0.0625, 1.0 / 60.0 })
+		{
+			const FWent Now = Went(Rest, Back, SlopeDeg, FrameDt, AsItIs);
+			const FWent Was = Went(Rest, Back, SlopeDeg, FrameDt, Off);
+			AddInfo(FString::Printf(TEXT("back from rest on %.0f deg at %.1f ms: %.2f s to speed, %d steps off the ground (not held to it %.2f s, %d)"), SlopeDeg, FrameDt * 1000.0, Now.Seconds, Now.Lifted, Was.Seconds, Was.Lifted));
+			TestTrue(*FString::Printf(TEXT("back from rest on %.0f deg at %.1f ms: the rest of it stays down (%d steps off)"), SlopeDeg, FrameDt * 1000.0, Now.Lifted), Now.Lifted == 0);
+			TestTrue(*FString::Printf(TEXT("...and it is at speed in %.2f s"), Now.Seconds), Now.Seconds > 0.0 && Now.Seconds < 1.0 && FMath::Abs(Now.Speed + 0.6) < 0.03);
+			if (SlopeDeg <= 0.0)
+			{
+				TestTrue(*FString::Printf(TEXT("...authored at 0 it is thrown off the ground (%d steps): the fault is there to fix"), Was.Lifted), Was.Lifted > 5 && Was.Seconds < Now.Seconds);
+			}
+		}
+	}
+	{
+		const FWent Now = Went(Ahead, Back, 0.0, 1.0 / 60.0, AsItIs), Was = Went(Ahead, Back, 0.0, 1.0 / 60.0, Off);
+		TestTrue(*FString::Printf(TEXT("from full speed ahead into reverse: it stays down (%d steps off, against %d)"), Now.Lifted, Was.Lifted), Now.Lifted == 0 && Was.Lifted > 5 && FMath::Abs(Now.Speed + 0.6) < 0.03);
+	}
+	{
+		// Ahead its weight goes onto what is behind: nothing is held.
+		const FWent Now = Went(Rest, Ahead, 0.0, 1.0 / 60.0, AsItIs), Was = Went(Rest, Ahead, 0.0, 1.0 / 60.0, Off);
+		TestTrue(*FString::Printf(TEXT("ahead from rest: as without it (%.3f s to speed against %.3f)"), Now.Seconds, Was.Seconds), Now.Seconds == Was.Seconds && Now.Speed == Was.Speed);
+	}
+	{
+		// Turning on the spot there is nothing of it, and turning as it backs it turns as far.
+		const FWent Spot = Went(Rest, FVector2D(0.7, 0.0), 0.0, 1.0 / 60.0, AsItIs), SpotWas = Went(Rest, FVector2D(0.7, 0.0), 0.0, 1.0 / 60.0, Off);
+		TestTrue(*FString::Printf(TEXT("on the spot: as without it (%.2f deg against %.2f)"), Spot.Yaw, SpotWas.Yaw), FMath::Abs(Spot.Yaw - SpotWas.Yaw) < 0.5 && FMath::Abs(Spot.Yaw) > 30.0);
+		const FWent Turn = Went(Rest, FVector2D(0.4, -0.6), 0.0, 1.0 / 60.0, AsItIs), TurnWas = Went(Rest, FVector2D(0.4, -0.6), 0.0, 1.0 / 60.0, Off);
+		TestTrue(*FString::Printf(TEXT("backing and turning: it turns as far (%.1f deg against %.1f), and stays down (%d steps off)"), Turn.Yaw, TurnWas.Yaw, Turn.Lifted), FMath::Abs(Turn.Yaw - TurnWas.Yaw) < 3.0 && Turn.Lifted == 0);
+	}
+	{
+		const FWent Blinks = Went(Rest, Back, -4.0, 1.0 / 60.0, AsItIs, 4);
+		TestTrue(*FString::Printf(TEXT("a reading that drops out every fourth tick: it stays down (%d steps off)"), Blinks.Lifted), Blinks.Lifted == 0);
+		const FWent Blind = Went(Rest, Back, 0.0, 1.0 / 60.0, [](FSlopeDriveRig& Rig) { Rig.Robot->bReportsGround = false; });
+		const FWent BlindWas = Went(Rest, Back, 0.0, 1.0 / 60.0, [](FSlopeDriveRig& Rig) { Rig.Robot->bReportsGround = false; Rig.Drive->DrivePitchShare = 0.0; });
+		TestTrue(TEXT("where nobody says what it stands on: as without it"), Blind.Seconds == BlindWas.Seconds && Blind.Lifted == BlindWas.Lifted);
+	}
+	for (const double SlopeDeg : { 0.0, -4.0, 4.0 })
+	{
+		// As fast as these robots go, and a push ahead of any length before: then back, or aside.
+		for (const double Push : { 0.1, 0.2, 0.4, 1.5 })
+		{
+			double	   Bound = 0.0; // how far its stop's bound has it go from that speed (cm)
+			const auto Goes = [&](const FVector2D& To, double& OutFastest, int32& OutLifted) {
+				FSlopeDriveRig Rig;
+				if (!Rig.IsReady())
+				{
+					return 1.0e6;
+				}
+				Rig.Drive->MaxVelocity = 120.0f;
+				Rig.Robot->Slope = FMath::DegreesToRadians(SlopeDeg);
+				Rig.Run(1.5, 1.0 / 60.0, FVector2D::ZeroVector);
+				Rig.Run(Push, 1.0 / 60.0, FVector2D(0.0, 1.0));
+				Rig.ResetCounts();
+				const double From = Rig.Robot->Up, Speed = Rig.Robot->Speed;
+				Bound = FMath::Square(100.0 * Speed) / (2.0 * FMath::Max(Rig.Drive->GetStopDecelerationNowCmS2(1.0f), 1.0f));
+				double Most = 0.0;
+				OutFastest = 0.0;
+				for (int32 k = 0; k < 120; ++k)
+				{
+					Rig.Frame(1.0 / 60.0, To);
+					Most = FMath::Max(Most, Rig.Robot->Up - From);
+					OutFastest = FMath::Max(OutFastest, Rig.Robot->Speed - Speed);
+				}
+				OutLifted = Rig.Robot->RearLiftedSteps;
+				return 100.0 * Most;
+			};
+			double		 Faster = 0.0, AsideFaster = 0.0;
+			int32		 Lifted = 0, AsideLifted = 0;
+			const double Aside = Goes(FVector2D(1.0, 0.0), AsideFaster, AsideLifted), Cm = Goes(FVector2D(0.0, -1.0), Faster, Lifted);
+			AddInfo(FString::Printf(TEXT("%.1f s ahead on %.0f deg, then back: %.1f cm further (at its stop's bound %.1f); aside: %.1f cm"), Push, SlopeDeg, Cm, Bound, Aside));
+			TestTrue(*FString::Printf(TEXT("%.1f s ahead on %.0f deg, then back: it stops as its stop may (%.1f cm on, %.1f at that bound)"), Push, SlopeDeg, Cm, Bound), Cm < 1.15 * Bound + 2.0);
+			TestTrue(*FString::Printf(TEXT("...nor any faster the way it went (%.1f cm/s)"), 100.0 * FMath::Max(Faster, AsideFaster)), FMath::Max(Faster, AsideFaster) < 0.03);
+			TestTrue(*FString::Printf(TEXT("...and the rest of it stays down (%d steps off, aside %d)"), Lifted, AsideLifted), Lifted == 0 && AsideLifted == 0);
+		}
+		// From rest as fast as that.
+		FSlopeDriveRig Rig;
+		if (TestTrue(TEXT("a robot"), Rig.IsReady()))
+		{
+			Rig.Drive->MaxVelocity = 120.0f;
+			Rig.Robot->Slope = FMath::DegreesToRadians(SlopeDeg);
+			Rig.Run(1.5, 1.0 / 60.0, FVector2D::ZeroVector);
+			Rig.ResetCounts();
+			Rig.Run(0.5, 1.0 / 60.0, Back);
+			// Not told what it stands on for longer than that is taken to stand, it is driven as it was; told again, held to it again.
+			const int32 First = Rig.Robot->RearLiftedSteps;
+			Rig.Run(1.0, 1.0 / 60.0, FVector2D::ZeroVector);
+			Rig.Robot->bReportsGround = false;
+			Rig.Run(0.5, 1.0 / 60.0, FVector2D::ZeroVector);
+			Rig.Run(0.1, 1.0 / 60.0, Back);
+			Rig.Robot->bReportsGround = true;
+			Rig.Run(0.2, 1.0 / 60.0, Back);
+			Rig.ResetCounts();
+			Rig.Run(0.6, 1.0 / 60.0, Back);
+			TestTrue(*FString::Printf(TEXT("back at 120 cm/s on %.0f deg: it stays down (%d steps off), and after the reading was gone (%d)"), SlopeDeg, First, Rig.Robot->RearLiftedSteps), First == 0 && Rig.Robot->RearLiftedSteps == 0);
+		}
+	}
+	{
+		// Steeper than the share has it stand on (some 9 deg for this robot), it backs up all the same.
+		const FWent Steep = Went(Rest, Back, -9.5, 1.0 / 60.0, AsItIs);
+		TestTrue(*FString::Printf(TEXT("backing up 9.5 deg: it goes (%.2f m/s)"), Steep.Speed), Steep.Speed < -0.3);
+		// Held to very little, it turns as far as it did: what is taken is the same off both sides.
+		const auto	Little = [](FSlopeDriveRig& Rig) { Rig.Drive->DrivePitchShare = 0.2; };
+		const FWent Turn = Went(Rest, FVector2D(1.0, -1.0), 0.0, 1.0 / 60.0, Little), TurnWas = Went(Rest, FVector2D(1.0, -1.0), 0.0, 1.0 / 60.0, Off);
+		TestTrue(*FString::Printf(TEXT("a fifth of the share, full back and full turn: it turns as far (%.1f deg against %.1f)"), Turn.Yaw, TurnWas.Yaw), FMath::Abs(Turn.Yaw - TurnWas.Yaw) < 6.0 && FMath::Abs(Turn.Yaw) > 30.0);
+		// A reading that is gone for good is not held to for ever.
+		FSlopeDriveRig Rig;
+		if (TestTrue(TEXT("a robot"), Rig.IsReady()))
+		{
+			Rig.Robot->Slope = FMath::DegreesToRadians(-4.0);
+			Rig.Run(1.5, 1.0 / 60.0, FVector2D::ZeroVector);
+			Rig.ResetCounts();
+			Rig.Run(0.05, 1.0 / 60.0, Back);
+			Rig.Robot->bReportsGround = false;
+			Rig.Run(0.2, 1.0 / 60.0, Back);
+			const int32 Stands = Rig.Robot->RearLiftedSteps;
+			Rig.Run(1.0, 1.0 / 60.0, Back);
+			TestTrue(*FString::Printf(TEXT("no reading any more as it sets off: the last one stands for a quarter of a second (%d steps off), and then none does (%d)"), Stands, Rig.Robot->RearLiftedSteps), Stands == 0 && Rig.Robot->RearLiftedSteps > 5);
+		}
+	}
+	{
+		// The loops closed once a tick: held to it as well, and nothing wound up in them that drives it on when the stick is aside.
+		FScopedDriveFixes Scope(AllFixes & ~RammsDrive::FixPhysicsRate);
+		const FWent		  Now = Went(Rest, Back, -4.0, 1.0 / 60.0, AsItIs), Was = Went(Rest, Back, -4.0, 1.0 / 60.0, Off);
+		TestTrue(*FString::Printf(TEXT("loops once a tick: it stays down (%d steps off, against %d)"), Now.Lifted, Was.Lifted), Now.Lifted <= 3 && Was.Lifted > 5 && Now.Speed < -0.5);
+		FSlopeDriveRig Rig;
+		if (TestTrue(TEXT("a robot"), Rig.IsReady()))
+		{
+			Rig.Drive->MaxVelocity = 120.0f;
+			Rig.Run(1.5, 1.0 / 60.0, FVector2D::ZeroVector);
+			Rig.Run(1.5, 1.0 / 60.0, Ahead);
+			Rig.Run(0.8, 1.0 / 60.0, Back);
+			const double From = Rig.Robot->Speed;
+			double		 Fastest = From;
+			for (int32 k = 0; k < 60; ++k)
+			{
+				Rig.Frame(1.0 / 60.0, FVector2D(1.0, 0.0));
+				Fastest = FMath::Min(Fastest, Rig.Robot->Speed);
+			}
+			TestTrue(*FString::Printf(TEXT("...ahead, back, and aside: it does not speed up that way (from %.2f to %.2f m/s)"), From, Fastest), Fastest > From - 0.1);
+		}
+	}
+	{
+		FScopedDriveFixes Scope(AllFixes & ~RammsDrive::FixGrip);
+		const FWent		  Was = Went(Rest, Back, 0.0, 1.0 / 60.0, AsItIs);
+		TestTrue(*FString::Printf(TEXT("switched off with ramms.Drive.Fixes: as it was (%d steps off)"), Was.Lifted), Was.Lifted > 5);
 	}
 	return true;
 }
