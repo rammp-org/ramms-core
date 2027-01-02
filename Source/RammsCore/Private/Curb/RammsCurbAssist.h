@@ -290,6 +290,7 @@ namespace RammsCurb
 		/** What it is stopped for, and how far ahead of the centre of the wheel that comes to it first that is, and how much
 		 *  less of its tyre (cm). */
 		FString StoppedFor;
+		bool	bMayTip = false;
 		float	StoppedAheadCm = 0.0f;
 		float	StoppedTyreCm = 0.0f;
 		/** It was stopped as it drove (not where a crossing was refused it). */

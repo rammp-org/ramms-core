@@ -188,6 +188,8 @@ namespace RammsCurb
 		constexpr double AsideOnlyCmS = 30.0;
 		/** Driven on, the robot is over the curb with its rearmost wheels this far past it (cm). */
 		constexpr double OverCm = 20.0;
+		/** The rider is told that driving over a drop of more than this may tip the robot over (cm): nothing looks at whether it does. */
+		constexpr float TipsFromCm = 10.0f;
 		/** Turned this far from how it was stopped, what it was stopped for is no longer that way (the cosine of 60 deg). */
 		constexpr double TurnedAwayCos = 0.5;
 		/** Turned or moved this much since the reason was last given, it is given again (the cosine of 1 deg; cm). */
@@ -665,6 +667,7 @@ namespace RammsCurb
 			return;
 		}
 		StoppedFor = StepWords(Step, false);
+		bMayTip = Step.out_of_view || Step.height_cm < -TipsFromCm;
 		if (!Core.is_stopped())
 		{
 			Core.stop();
@@ -720,11 +723,12 @@ namespace RammsCurb
 
 	FString FAssistStop::Words(const FRammsCurbAssist& Assist, bool bHeldTheOtherWay) const
 	{
+		const TCHAR* const Risk = bMayTip ? TEXT(", though it may tip over") : TEXT("");
 		if (bBehind)
 		{
 			return Core.is_overridden() ? FString::Printf(TEXT("Backing on over %s, as asked: not crossing it, %s"), *StoppedFor, *Why)
-				: Core.is_stopped()		? FString::Printf(TEXT("Stopped short of %s behind: %s. %s; or, to back on all the same, let go of the stick and then hold it back for %.2g s."),
-						  *StoppedFor, *Why, bHeldTheOtherWay ? TEXT("Turn") : TEXT("Turn or drive forward"), Assist.OverrideHoldSeconds)
+				: Core.is_stopped()		? FString::Printf(TEXT("Stopped short of %s behind: %s. %s; or, to back on all the same%s, let go of the stick and then hold it back for %.2g s."),
+						  *StoppedFor, *Why, bHeldTheOtherWay ? TEXT("Turn") : TEXT("Turn or drive forward"), Risk, Assist.OverrideHoldSeconds)
 				: bCloser && bDrivenNow ? FString::Printf(TEXT("Backing up to %s slowly, to stop short of it: %s"), *StoppedFor, *Why)
 										: FString();
 		}
@@ -743,8 +747,8 @@ namespace RammsCurb
 			return FString::Printf(TEXT("Stopped short of %s: that way a wheel goes over %s. Move clear of it first, or turn the other way."), *StoppedFor,
 				BesideFor == StoppedFor ? TEXT("it") : *BesideFor);
 		}
-		return FString::Printf(TEXT("Stopped short of %s: %s. %s; or, to drive on all the same, let go of the stick and then hold it forward for %.2g s."),
-			*StoppedFor, *Why, bHeldTheOtherWay ? TEXT("Turn") : TEXT("Turn or back away"), Assist.OverrideHoldSeconds);
+		return FString::Printf(TEXT("Stopped short of %s: %s. %s; or, to drive on all the same%s, let go of the stick and then hold it forward for %.2g s."),
+			*StoppedFor, *Why, bHeldTheOtherWay ? TEXT("Turn") : TEXT("Turn or back away"), Risk, Assist.OverrideHoldSeconds);
 	}
 
 	bool FAssistStop::TakeNews(FString& OutNews)

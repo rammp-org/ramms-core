@@ -384,7 +384,7 @@ bool FRammsCurbAssistStopTest::RunTest(const FString& Parameters)
 		const double Short = R.Short() - 10.0;
 		TestTrue(FString::Printf(TEXT("stopped %.1f cm short of it (15 asked)"), Short), R.Stop.IsStopped() && R.Drive.Speed == 0.0 && Short >= 14.0 && Short <= 30.0);
 		TestTrue(TEXT("...says for what, why, and how to go on: ") + R.Words(),
-			R.Words().StartsWith(TEXT("Stopped short of a 25 cm step down: it is too high.")) && R.Words().Contains(TEXT("for 1 s")));
+			R.Words().StartsWith(TEXT("Stopped short of a 25 cm step down: it is too high.")) && R.Words().Contains(TEXT("though it may tip over, let go")) && R.Words().Contains(TEXT("for 1 s")));
 		FString News;
 		TestTrue(TEXT("...and the log: ") + News, R.Stop.TakeNews(News) && News.Contains(TEXT("too high")));
 		TestFalse(TEXT("...once"), R.Stop.TakeNews(News));
@@ -779,6 +779,7 @@ bool FRammsCurbAssistBehindTest::RunTest(const FString& Parameters)
 			TestTrue(FString::Printf(TEXT("backed at %.2f to one of %.0f cm: stopped %.1f cm short of it (15 asked)"), Back, Height, Short), R.Behind.IsStopped() && !R.Stop.IsStopped() && R.Drive.Speed == 0.0 && Short >= 14.0 && Short <= 30.0);
 			TestTrue(TEXT("...says for what, why, and how to go on: ") + R.Words(),
 				R.Words().StartsWith(FString::Printf(TEXT("Stopped short of a %.0f cm step %s behind: curbs are crossed going forward only."), FMath::Abs(Height), Height > 0.0 ? TEXT("up") : TEXT("down"))) && R.Words().Contains(TEXT("hold it back for 1 s")));
+			TestEqual(TEXT("...and, for a deep drop, that it may tip over: ") + R.Words(), R.Words().Contains(TEXT("though it may tip over")), Height < -10.0);
 		}
 	}
 	{
