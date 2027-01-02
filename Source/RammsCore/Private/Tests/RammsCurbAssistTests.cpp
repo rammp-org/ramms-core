@@ -940,6 +940,24 @@ bool FRammsCurbAssistBehindTest::RunTest(const FString& Parameters)
 		Still.BlockHeight = 170.0;
 		Still.For(0.5, -0.1);
 		TestTrue(TEXT("...between it and what it was stopped for: still: ") + Still.Words(), Still.Behind.IsStopped());
+		// Stopped a second time, facing another way, it is that way that it has turned away from or not.
+		FAssistRide Twice;
+		Turned(Twice);
+		Twice.For(8.0, -1.0);
+		Twice.For(1.0, 1.0);
+		Twice.For(0.5, 0.0);
+		TestFalse(TEXT("driven away from the first: ") + Twice.Words(), Twice.Behind.IsStopped());
+		Twice.Drive.Yaw = 0.5 * UE_DOUBLE_PI;
+		Twice.AcrossDeg = -90.0;
+		Twice.EdgeAt = FVector2D(Twice.Drive.At.X, Twice.Drive.At.Y - 200.0);
+		Twice.For(4.0, -1.0);
+		Twice.For(0.5, 0.0);
+		TestTrue(TEXT("...and stopped for another: ") + Twice.Words(), Twice.Behind.IsStopped());
+		Twice.BlockAt = FVector2D(Twice.Drive.At.X, Twice.EdgeAt.Y - 20.0);
+		Twice.BlockHalf = 30.0;
+		Twice.BlockHeight = 170.0;
+		Twice.For(0.5, -0.1);
+		TestTrue(TEXT("...somebody between it and that one: still: ") + Twice.Words(), Twice.Behind.IsStopped());
 	}
 	// Driven on over what is ahead at the rider's word, and back instead, to an edge at an angle behind it: it is not turned or slid
 	// over that one. And the word stands where the robot is stopped behind as well, and drives forward.
