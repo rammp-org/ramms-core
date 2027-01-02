@@ -878,6 +878,15 @@ void URammsDifferentialDriveController::UpdateVelocityControl(float DeltaTime)
 			RightTargetAngularVel, RightWheelState.AngularVelocity, RightError);
 	}
 
+	// How hard the two sides may push the robot, on average, its other wheels staying on the ground (DrivePitchShare).
+	const bool		bPitch = (RammsDrive::DriveFixes() & RammsDrive::FixGrip) != 0;
+	const FVector2D MostPush(bPitch && PitchTorque.X >= 0.0 ? 0.5 * PitchTorque.X : UE_BIG_NUMBER, bPitch && PitchTorque.Y >= 0.0 ? 0.5 * PitchTorque.Y : UE_BIG_NUMBER);
+	// What of the two sides' torques is over that: the same off both, so that it turns as it did.
+	const auto OverPush = [&MostPush](float LeftAsked, float RightAsked) {
+		const double Mean = 0.5 * (static_cast<double>(LeftAsked) + RightAsked);
+		return static_cast<float>(Mean - FMath::Clamp(Mean, -MostPush.Y, MostPush.X));
+	};
+
 	// What the loops are given beside the wheels' speed errors: gravity's loads
 	// where the robot stands (zero on the flat, and where the ground is not
 	// known), and a carried motion's pull.
@@ -967,10 +976,19 @@ void URammsDifferentialDriveController::UpdateVelocityControl(float DeltaTime)
 			S.Asked = S.Kp * Error + Integral + S.FeedForward;
 			return S;
 		};
-		const FSide Left = Side(LeftMotorId, LeftMotorParams, LeftWheelState, LeftTargetAngularVel, LeftError, LeftPreviousError, LeftExtra + LeftRelease,
+		FSide Left = Side(LeftMotorId, LeftMotorParams, LeftWheelState, LeftTargetAngularVel, LeftError, LeftPreviousError, LeftExtra + LeftRelease,
 			LeftSeed, static_cast<float>(CarryWheelRates.X), LeftFade);
-		const FSide Right = Side(RightMotorId, RightMotorParams, RightWheelState, RightTargetAngularVel, RightError, RightPreviousError,
+		FSide Right = Side(RightMotorId, RightMotorParams, RightWheelState, RightTargetAngularVel, RightError, RightPreviousError,
 			RightExtra + RightRelease, RightSeed, static_cast<float>(CarryWheelRates.Y), RightFade);
+		// Pushed harder than leaves its other wheels on the ground, both sides' speeds are asked that much less: as far from the
+		// speeds the wheels have as gives that push, whatever the stick asks. (Torque, not pace: a speed that is led up to the
+		// one asked for runs ahead of the robot, and with the stick pulled back it would be driven on the way it went until it
+		// met it.)
+		const float Turning = 0.5f * (Left.Asked - Right.Asked);
+		const float Push = Left.Kp > 0.0f && Right.Kp > 0.0f ? OverPush(Left.Asked, Right.Asked) : 0.0f;
+		const float LeftPush = Push != 0.0f ? Push / Left.Kp : 0.0f, RightPush = Push != 0.0f ? Push / Right.Kp : 0.0f;
+		Left.Asked -= Push;
+		Right.Asked -= Push;
 		// One side asked for more than its motor has: both sides' speeds are
 		// asked that much less, so that what the two sides hold against each
 		// other stands (a slope's turning moment, a turn being steered) and the
@@ -999,7 +1017,18 @@ void URammsDifferentialDriveController::UpdateVelocityControl(float DeltaTime)
 			LeftShift *= Share;
 			RightShift *= Share;
 		}
-		const auto Servo = [this, bSeed, bFade, bBegin](FName MotorId, const FSide& S, FRammsWheelState& Wheel, float Target, float Shift, float Seed) {
+		// Nor more than that push within the tick, at the physics rate (a wheel that lets go of the ground, or a long tick).
+		if (MostPush.Y < UE_BIG_NUMBER)
+		{
+			Left.Lo = FMath::Max(Left.Lo, FMath::Min(static_cast<float>(-MostPush.Y) + Turning, 0.0f));
+			Right.Lo = FMath::Max(Right.Lo, FMath::Min(static_cast<float>(-MostPush.Y) - Turning, 0.0f));
+		}
+		if (MostPush.X < UE_BIG_NUMBER)
+		{
+			Left.Hi = FMath::Min(Left.Hi, FMath::Max(static_cast<float>(MostPush.X) + Turning, 0.0f));
+			Right.Hi = FMath::Min(Right.Hi, FMath::Max(static_cast<float>(MostPush.X) - Turning, 0.0f));
+		}
+		const auto Servo = [this, bSeed, bFade, bBegin](FName MotorId, const FSide& S, FRammsWheelState& Wheel, float Target, float Shift, float PushShift, float Seed) {
 			FRammsVelocityGains Gains;
 			Gains.Kp = S.Kp;
 			Gains.Ki = PID_Ki;
@@ -1010,7 +1039,7 @@ void URammsDifferentialDriveController::UpdateVelocityControl(float DeltaTime)
 			Extras.Integral = bSeed ? Seed : S.Integral;
 			// (The loop's gain changes as a carried motion's pull fades: what its integral holds stands.)
 			Extras.bKeepIntegral = true;
-			if (!(S.Lo < S.Hi) || !BaseComponent->SetMotorVelocityServo(MotorId, Target - Shift, Gains, S.Lo, S.Hi, Extras))
+			if (!(S.Lo < S.Hi) || !BaseComponent->SetMotorVelocityServo(MotorId, Target - Shift - PushShift, Gains, S.Lo, S.Hi, Extras))
 			{
 				return false;
 			}
@@ -1018,8 +1047,8 @@ void URammsDifferentialDriveController::UpdateVelocityControl(float DeltaTime)
 			return true;
 		};
 		float	   LeftPrevious = LeftError, RightPrevious = RightError;
-		const bool bLeft = Servo(LeftMotorId, Left, LeftWheelState, LeftTargetAngularVel, LeftShift, LeftSeed);
-		const bool bRight = bLeft && Servo(RightMotorId, Right, RightWheelState, RightTargetAngularVel, RightShift, RightSeed);
+		const bool bLeft = Servo(LeftMotorId, Left, LeftWheelState, LeftTargetAngularVel, LeftShift, LeftPush, LeftSeed);
+		const bool bRight = bLeft && Servo(RightMotorId, Right, RightWheelState, RightTargetAngularVel, RightShift, RightPush, RightSeed);
 		if (bLeft && bRight)
 		{
 			LeftPreviousError = LeftPrevious;
@@ -1043,6 +1072,7 @@ void URammsDifferentialDriveController::UpdateVelocityControl(float DeltaTime)
 		RightIntegralError -= RightFade / PID_Ki;
 	}
 
+	const float LeftIntegralWas = LeftIntegralError, RightIntegralWas = RightIntegralError;
 	// Calculate PID control outputs (torque)
 	float LeftTorque = CalculatePID(LeftError, LeftIntegralError, LeftPreviousError, DeltaTime);
 	float RightTorque = CalculatePID(RightError, RightIntegralError, RightPreviousError, DeltaTime);
@@ -1058,6 +1088,14 @@ void URammsDifferentialDriveController::UpdateVelocityControl(float DeltaTime)
 	RightTorque += RightExtra;
 	AddCarryTorque(LeftTorque, RightTorque);
 	AddReleaseTorque(LeftTorque, RightTorque);
+	if (const float Push = OverPush(LeftTorque, RightTorque); Push != 0.0f)
+	{
+		LeftTorque -= Push;
+		RightTorque -= Push;
+		// (Nor do the loops' integrals grow on what is not given: they would drive the robot on with it once the stick is back.)
+		LeftIntegralError = LeftIntegralWas;
+		RightIntegralError = RightIntegralWas;
+	}
 	ApplyWheelTorque(LeftMotorId, LeftWheelBoneName, LeftTorque, LeftMotorParams, LeftWheelState);
 	ApplyWheelTorque(RightMotorId, RightWheelBoneName, RightTorque, RightMotorParams, RightWheelState);
 }
@@ -1097,6 +1135,12 @@ void URammsDifferentialDriveController::UpdateGround(double DeltaSeconds)
 		const double	MostRight = RightMotorParams.MaxTorque * TorqueMultiplier;
 		const FVector2D Torques = RammsDrive::GravityWheelTorques(*DriveGround, WheelRadius);
 		GravityModel = FVector2D(FMath::Clamp(Torques.X, -MostLeft, MostLeft), FMath::Clamp(Torques.Y, -MostRight, MostRight));
+		// And how hard the two may push the robot, its other wheels staying down.
+		const auto Push = [this](double Sign) {
+			const double Force = RammsDrive::PitchDrivingForce(*DriveGround, Sign, DrivePitchShare, HoldDecelerationCmS2);
+			return Force < 0.0 ? -1.0 : Force * FMath::Max(WheelRadius, 1.0f) / 100.0;
+		};
+		PitchTorque = FVector2D(Push(1.0), Push(-1.0));
 	}
 	// A reading drops out when a drive wheel bears nothing for a moment (a bump,
 	// a kerb's edge, the robot rocking as it brakes). The slope has not gone
@@ -1115,6 +1159,10 @@ void URammsDifferentialDriveController::UpdateGround(double DeltaSeconds)
 	const double	 Dt = FMath::Max(DeltaSeconds, 0.0);
 	const double	 BlendWas = GravityBlend;
 	GravityUnknownSeconds = bGravityKnown ? 0.0 : GravityUnknownSeconds + Dt;
+	if (GravityUnknownSeconds > GravityHoldOverSeconds)
+	{
+		PitchTorque = FVector2D(-1.0, -1.0);
+	}
 	GravityFadeDelta = FVector2D::ZeroVector;
 	if (bGravityKnown && !bGravityEverKnown)
 	{
@@ -1141,6 +1189,7 @@ void URammsDifferentialDriveController::ResetGravityFeed()
 	GravityBlend = 0.0;
 	GravityModel = FVector2D::ZeroVector;
 	GravityTorque = FVector2D::ZeroVector;
+	PitchTorque = FVector2D(-1.0, -1.0);
 }
 
 void URammsDifferentialDriveController::HandOnHeldLoads(const FVector2D& Held)

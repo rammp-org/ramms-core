@@ -421,6 +421,29 @@ namespace RammsDrive
 		return FMath::Max(0.0, (MostForce - Travel * Ground.AlongForceN) / Ground.MassKg * 100.0);
 	}
 
+	double PitchDrivingForce(const FDriveGround& Ground, double Sign, double PitchShare, double LeastCmS2)
+	{
+		if (!Ground.bValid || !(Ground.MassKg > 0.0) || !(Ground.NormalWeightN > 0.0) || !(Ground.CentreHeightM > 0.0) || Sign == 0.0 || !(PitchShare > 0.0))
+		{
+			return -1.0;
+		}
+		const double Way = Sign > 0.0 ? 1.0 : -1.0;
+		// (A support that carries less than this of the weight is as good as off the ground.)
+		if ((Way > 0.0 ? Ground.OtherBehindN : Ground.OtherAheadN) > 0.02 * Ground.NormalWeightN)
+		{
+			return -1.0;
+		}
+		// What should bear on the other side bears nothing: it is off the ground, or about to be, as a robot that rocks on its
+		// springs is when its stick goes from full ahead to full back. What is left of the load brings it down, and the rest of
+		// the share would leave it hardly any to do that with.
+		constexpr double Lifted = 0.5, DownShare = 0.05;
+		const double	 Bears = Way > 0.0 ? Ground.OtherAheadN : Ground.OtherBehindN;
+		const double	 Down = Lifted + (1.0 - Lifted) * FMath::Clamp(Bears / (DownShare * Ground.NormalWeightN), 0.0, 1.0);
+		// The centre of mass from the drive wheels' line, towards the side the robot is pushed to.
+		const double Most = Down * PitchShare * FMath::Max(Way * Ground.CentreAheadM, 0.0) * Ground.NormalWeightN / Ground.CentreHeightM;
+		return FMath::Max3(Most, Ground.MassKg * LeastCmS2 / 100.0 - Way * Ground.AlongForceN, 0.0);
+	}
+
 	FPlanarBrakingBound PlanarBrakingDecel(const FRammsGroundSupport& Support, const FVector& Direction, double GripShare, double PitchShare, const FVector& Up,
 		TConstArrayView<FVector> RollDirections)
 	{
