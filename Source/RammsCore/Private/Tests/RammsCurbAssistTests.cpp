@@ -877,6 +877,52 @@ bool FRammsCurbAssistBehindTest::RunTest(const FString& Parameters)
 		R.For(0.5, -0.5, 0.3);
 		TestTrue(TEXT("...and turns"), FMath::Abs(R.Drive.Yaw - Yaw) > 0.1);
 	}
+	// Driven on over what is ahead at the rider's word, and back instead, to an edge at an angle behind it: it is not turned or slid
+	// over that one. And the word stands where the robot is stopped behind as well, and drives forward.
+	for (const double Height : { -25.0, 12.0 })
+	{
+		for (const FVector& Aside : { FVector(0.0, 1.0, 0.0), FVector(0.0, -1.0, 0.0), FVector(0.0, 0.0, 1.0), FVector(0.0, 0.0, -1.0) })
+		{
+			for (const double AcrossDeg : { 120.0, -120.0 })
+			{
+				FAssistRide R;
+				R.Height = Height;
+				R.AcrossDeg = AcrossDeg;
+				R.EdgeAt = FVector2D(-150.0, 0.0);
+				R.BlockAt = FVector2D(110.0, 25.0);
+				R.BlockHeight = 15.0;
+				R.For(4.0, 0.5);
+				TestTrue(TEXT("stopped for the block ahead, and driven on: ") + R.Words(), R.Stop.IsStopped() && R.Stop.DriveOn());
+				R.For(0.3, 0.5);
+				TestTrue(TEXT("...on"), R.Stop.IsDrivingOn());
+				for (int32 i = 0; i < 600 && !R.Behind.IsStopped(); ++i)
+				{
+					R.Tick(FVector(-1.0, 0.0, 0.0));
+				}
+				TestTrue(TEXT("...and back, to what is behind: ") + R.Words(), R.Behind.IsStopped() && !R.Stop.IsDrivingOn());
+				R.For(1.0, -1.0);
+				R.For(6.0, 0.0, Aside.Y, Aside.Z);
+				TestTrue(FString::Printf(TEXT("...turned %.0f or slid %.0f there: %.1f cm short at the least: "), Aside.Y, Aside.Z, R.Least) + R.Words(), R.Least > 2.5);
+			}
+		}
+	}
+	{
+		FAssistRide R;
+		R.BlockAt = FVector2D(-110.0, 25.0);
+		R.BlockHalf = 20.0;
+		R.BlockHeight = 12.0;
+		R.EdgeAt.X = 51.0;
+		R.Drive.At.X = -2.0;
+		R.For(2.0, 0.3);
+		R.For(2.0, -0.3);
+		TestTrue(TEXT("between two: stopped for the one behind"), R.Behind.IsStopped());
+		R.For(0.1, 0.3);
+		R.For(0.5, 0.0);
+		R.For(1.5, 0.3);
+		R.For(0.5, 0.0);
+		R.For(1.5, 0.3);
+		TestTrue(TEXT("...and on over the one ahead at the rider's word: ") + R.Words(), R.Stop.IsDrivingOn() && R.Short() < 20.0);
+	}
 	{
 		FAssistRide Off;
 		Off.Assist.bStopBehind = false;

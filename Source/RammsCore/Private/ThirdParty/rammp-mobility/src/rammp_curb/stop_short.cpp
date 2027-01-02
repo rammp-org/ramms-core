@@ -638,6 +638,8 @@ StopShortState StopShort::step(const StopShortSpec &spec, const StickSpec &stick
   }
   const StickIntent intent = gate_.step(stick, forward, number(tick.turn), number(tick.strafe), dt);
   if (!pushing_ || !counts_ || !rested_ || intent != StickIntent::FORWARD) {
+    // (Nor is a push that the stick was pulled back in, for longer than a hand wavers, that word any more.)
+    counts_ = counts_ && !(forward <= -release && intent != StickIntent::FORWARD);
     held_seconds_ = 0.0;
     return state_;
   }

@@ -413,6 +413,10 @@ namespace RammsCurb
 		T.at = ToLib(Tick.At);
 		T.heading = ToLib(Tick.Heading);
 		Core.step(Spec, ToLib(Stick), T);
+		if (Core.is_overridden() && Tick.Behind != nullptr && Tick.Behind->IsStopped() && Tick.Forward < -DrivesForward)
+		{
+			Core.reset(); // the rider backs instead, as far as they may: that was no word to turn a wheel over what is there
+		}
 		if (Was != Core.get_state())
 		{
 			if (Core.is_overridden())
@@ -463,7 +467,7 @@ namespace RammsCurb
 			Mode->HoldBack(AssistRequester(bBehind), bBehind ? ERammsDriveWays::Back : ERammsDriveWays::Forward | (ERammsDriveWays::Sides & ~BesideFree), AskSeconds);
 			return;
 		}
-		if (Core.is_overridden() || bBackingOn)
+		if (Core.is_overridden() || IsBackingOn())
 		{
 			BesideAsked = BesideFree = ERammsDriveWays::None;
 			bBesideHeld = false;
@@ -557,7 +561,7 @@ namespace RammsCurb
 
 	bool FAssistStop::WantsLookBeside(const FTick& Tick) const
 	{
-		return !Core.is_overridden() && !bBackingOn
+		return !Core.is_overridden() && !IsBackingOn()
 			&& (Core.is_stopped() || BesideAsked != ERammsDriveWays::None || FMath::Abs(Tick.Turn) > DrivesForward || FMath::Abs(Tick.Slide) > DrivesForward);
 	}
 

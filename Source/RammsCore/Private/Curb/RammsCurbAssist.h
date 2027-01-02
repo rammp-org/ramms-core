@@ -357,8 +357,10 @@ namespace RammsCurb
 		/** The stick is forward on this tick; and how long ago it last was (s). */
 		bool   bDrivenNow = false;
 		double SinceDriven = 1.0e9;
-		/** The rider backs on over what is behind, at their word: no way to the side is held either. */
+		/** The rider backs on over what is behind, at their word: no way to the side is held either, unless it is stopped for what
+		 *  is ahead by now. */
 		bool bBackingOn = false;
+		bool IsBackingOn() const { return bBackingOn && !Core.is_stopped(); }
 		/** How far it has to go from where driving on began (cm; 0: not known), and that it is still to be looked for. */
 		double WayOverCm = 0.0;
 		bool   bWayOverDue = false;
