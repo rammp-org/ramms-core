@@ -132,13 +132,13 @@ namespace RammsCurb
 		ScanLeft = 0.0;
 	}
 
-	FString StepWords(const rammp::curb::StepInWay& Step, bool bHowFar)
+	FString StepWords(const rammp::curb::StepInWay& Step, bool bHowFar, bool bBehind)
 	{
 		if (!Step.found)
 		{
-			return TEXT("no step ahead");
+			return bBehind ? TEXT("no step behind") : TEXT("no step ahead");
 		}
-		const FString Ahead = bHowFar ? FString::Printf(TEXT(" %.0f cm ahead"), Step.ahead_cm) : FString();
+		const FString Ahead = bHowFar ? FString::Printf(TEXT(" %.0f cm %s"), Step.ahead_cm, bBehind ? TEXT("behind") : TEXT("ahead")) : FString();
 		if (Step.out_of_view)
 		{
 			return FString::Printf(TEXT("a drop%s with no ground in view below it"), *Ahead);
@@ -263,19 +263,19 @@ namespace RammsCurb
 		}
 	}
 
-	FName AssistRequester()
+	FName AssistRequester(bool bBehind)
 	{
-		return FName(TEXT("curb.assist"));
+		return bBehind ? FName(TEXT("curb.assist.back")) : FName(TEXT("curb.assist"));
 	}
 
-	FAssistBrakes BrakesOf(const IRammsDriveMode* Mode, double ElseDecelCmS2, double LagSeconds, double TickSeconds)
+	FAssistBrakes BrakesOf(const IRammsDriveMode* Mode, double ElseDecelCmS2, double LagSeconds, double TickSeconds, bool bBehind)
 	{
 		FAssistBrakes Out;
 		Out.DecelCmS2 = ElseDecelCmS2;
 		Out.LagSeconds = TickSeconds + LagSeconds;
 		if (const URammsDifferentialDriveController* Differential = Cast<URammsDifferentialDriveController>(Mode))
 		{
-			Out.DecelCmS2 = Differential->GetStopDecelerationNowCmS2(1.0f);
+			Out.DecelCmS2 = Differential->GetStopDecelerationNowCmS2(bBehind ? -1.0f : 1.0f);
 			Out.EaseInSeconds = Differential->BrakeDeceleration > 0.0f ? Differential->BrakeRampInSeconds : 0.0f;
 			Out.LagSeconds = TickSeconds + StopLagSeconds; // (its stop is a torque on its wheels: no speed for them to follow)
 		}
@@ -288,9 +288,9 @@ namespace RammsCurb
 		return Out;
 	}
 
-	FAssistBrakes BrakesNow(const AActor* Owner, const UObject* Self, const IRammsDriveMode* Mode, double ElseDecelCmS2, double LagSeconds, double TickSeconds)
+	FAssistBrakes BrakesNow(const AActor* Owner, const UObject* Self, const IRammsDriveMode* Mode, double ElseDecelCmS2, double LagSeconds, double TickSeconds, bool bBehind)
 	{
-		FAssistBrakes						 Out = BrakesOf(Mode, ElseDecelCmS2, LagSeconds, TickSeconds);
+		FAssistBrakes						 Out = BrakesOf(Mode, ElseDecelCmS2, LagSeconds, TickSeconds, bBehind);
 		const URammsDriveModeSelector* const Selector = Owner ? Owner->FindComponentByClass<URammsDriveModeSelector>() : nullptr;
 		if (!Selector || !Selector->IsSwitchingMode())
 		{
@@ -301,7 +301,7 @@ namespace RammsCurb
 			const IRammsDriveMode* const Other = Cast<IRammsDriveMode>(C);
 			if (Other && Other != Mode && C != Self && (C->IsA<URammsDifferentialDriveController>() || C->IsA<URammsHolonomicDriveController>()))
 			{
-				const FAssistBrakes Its = BrakesOf(Other, ElseDecelCmS2, LagSeconds, TickSeconds);
+				const FAssistBrakes Its = BrakesOf(Other, ElseDecelCmS2, LagSeconds, TickSeconds, bBehind);
 				Out.DecelCmS2 = FMath::Min(Out.DecelCmS2, Its.DecelCmS2);
 				Out.EaseInSeconds = FMath::Max(Out.EaseInSeconds, Its.EaseInSeconds);
 				Out.LagSeconds = FMath::Max(Out.LagSeconds, Its.LagSeconds);
@@ -315,17 +315,41 @@ namespace RammsCurb
 	{
 		if (bHolding && Mode)
 		{
-			Mode->HoldBack(AssistRequester(), ERammsDriveWays::None, 0.0f);
+			Mode->HoldBack(AssistRequester(bBehind), ERammsDriveWays::None, 0.0f);
 		}
 		if (bScaling && Mode)
 		{
-			Mode->SetDriveSpeedScale(AssistRequester(), 1.0f, 0.0f);
+			Mode->SetDriveSpeedScale(AssistRequester(bBehind), 1.0f, 0.0f);
 		}
-		*this = FAssistStop();
+		*this = FAssistStop(bBehind);
 	}
 
-	bool FAssistStop::Step(const FRammsCurbAssist& Assist, const FRammsCurbStick& Stick, const FTick& Tick, IRammsDriveMode* Mode)
+	void FAssistStop::StepBehind(const FRammsCurbAssist& Assist, const FRammsCurbStick& Stick, const FTick& Tick, IRammsDriveMode* Mode, TFunctionRef<FAssistBrakes()> Brakes,
+		TFunctionRef<rammp::curb::StepInWay(float)> InTheWay, TFunctionRef<double(float)> WayOver)
 	{
+		check(bBehind);
+		const bool bLook = Step(Assist, Stick, Tick, Assist.bStopBehind ? Mode : nullptr);
+		if (WantsWayOver())
+		{
+			SetWayOver(WayOver(WayOverRangeCm));
+		}
+		if (bLook && !IsDrivingOn())
+		{
+			const float Reach = BeginLook(Assist, Brakes());
+			Found(EAssistFound::Refused, TEXT("curbs are crossed going forward only"), false, Assist, [&]() { return InTheWay(Reach); });
+		}
+	}
+
+	bool FAssistStop::Step(const FRammsCurbAssist& Assist, const FRammsCurbStick& Stick, const FTick& AsItIs, IRammsDriveMode* Mode)
+	{
+		// (Backing is going forward the other way round.)
+		FTick Tick = AsItIs;
+		if (bBehind)
+		{
+			Tick.Forward = -AsItIs.Forward;
+			Tick.Heading = -AsItIs.Heading;
+			Tick.bWatchLooks = false;
+		}
 		if (!Assist.bEnabled || !Assist.bStopAtRefused || !Mode || !Mode->CanHoldBack())
 		{
 			Reset(Mode);
@@ -340,6 +364,8 @@ namespace RammsCurb
 		LastClock = Tick.Clock;
 		ShortCm = Assist.StopShortCm;
 		bDrivenNow = Tick.Forward > DrivesForward;
+		SinceDriven = bDrivenNow ? 0.0 : SinceDriven + Tick.Dt;
+		bBackingOn = Tick.Behind != nullptr && Tick.Behind->IsDrivingOn();
 		AskSeconds = static_cast<float>(FMath::Max(AskedForSeconds, AskedForTicks * FMath::Max(Tick.Dt, Tick.Frame)));
 		const bool bDriven = bDrivenNow;
 		if (Tick.Dt > 0.0)
@@ -391,7 +417,7 @@ namespace RammsCurb
 		{
 			if (Core.is_overridden())
 			{
-				News = TEXT("the stick held forward: driving on over it");
+				News = bBehind ? TEXT("the stick held back: backing on over it") : TEXT("the stick held forward: driving on over it");
 				bWayOverDue = true;
 			}
 			// What was seen is behind the robot, to one side of it, or what the rider drives on over: looked at afresh.
@@ -433,10 +459,11 @@ namespace RammsCurb
 		if (Core.is_stopped())
 		{
 			bHolding = true;
-			Mode->HoldBack(AssistRequester(), ERammsDriveWays::Forward | (ERammsDriveWays::Sides & ~BesideFree), AskSeconds);
+			// (To the sides it is held for what is ahead and behind alike, by the one that looks ahead.)
+			Mode->HoldBack(AssistRequester(bBehind), bBehind ? ERammsDriveWays::Back : ERammsDriveWays::Forward | (ERammsDriveWays::Sides & ~BesideFree), AskSeconds);
 			return;
 		}
-		if (Core.is_overridden())
+		if (Core.is_overridden() || bBackingOn)
 		{
 			BesideAsked = BesideFree = ERammsDriveWays::None;
 			bBesideHeld = false;
@@ -445,7 +472,7 @@ namespace RammsCurb
 		const ERammsDriveWays Held = BesideAsked & ~BesideFree;
 		if (bHolding || Held != ERammsDriveWays::None)
 		{
-			Mode->HoldBack(AssistRequester(), Held, AskSeconds);
+			Mode->HoldBack(AssistRequester(bBehind), Held, AskSeconds);
 			bHolding = Held != ERammsDriveWays::None;
 		}
 		// (Going back, as fast as it is asked.)
@@ -456,7 +483,7 @@ namespace RammsCurb
 		if (bScaling || Most > 0.0f)
 		{
 			const float Asked = Mode->GetAskedSpeedCmS();
-			Mode->SetDriveSpeedScale(AssistRequester(), Most > 0.0f && Asked > Most ? Most / Asked : 1.0f, AskSeconds);
+			Mode->SetDriveSpeedScale(AssistRequester(bBehind), Most > 0.0f && Asked > Most ? Most / Asked : 1.0f, AskSeconds);
 			bScaling = Most > 0.0f;
 		}
 	}
@@ -515,6 +542,10 @@ namespace RammsCurb
 
 	bool FAssistStop::WantsTicks(const FTick& Tick) const
 	{
+		if (bBehind)
+		{
+			return Tick.Forward < 0.0 || Core.get_state() != rammp::curb::StopShortState::CLEAR || bCloser || bFollowing || IsNearStop();
+		}
 		return Tick.Forward > 0.0 || Core.get_state() != rammp::curb::StopShortState::CLEAR || bCloser || bFollowing || BesideAsked != ERammsDriveWays::None
 			|| IsNearStop() || FMath::Abs(Tick.Turn) > DrivesForward || FMath::Abs(Tick.Slide) > DrivesForward;
 	}
@@ -526,7 +557,7 @@ namespace RammsCurb
 
 	bool FAssistStop::WantsLookBeside(const FTick& Tick) const
 	{
-		return !Core.is_overridden()
+		return !Core.is_overridden() && !bBackingOn
 			&& (Core.is_stopped() || BesideAsked != ERammsDriveWays::None || FMath::Abs(Tick.Turn) > DrivesForward || FMath::Abs(Tick.Slide) > DrivesForward);
 	}
 
@@ -540,8 +571,8 @@ namespace RammsCurb
 		// Near what it was stopped for, whatever that is; elsewhere for a drop alone, and only as it turns or slides where it
 		// is, or goes aside more than ahead, or is asked to: under way, its wheels go ahead more than aside. (Held, it does not turn: that is
 		// looked at on.)
-		const bool			  bAt = Core.is_stopped() || bCloser;
-		const bool			  bNear = bAt || IsNearStop();
+		const bool			  bBehindToo = Tick.Behind != nullptr && (Tick.Behind->IsAtStop() || Tick.Behind->IsNearStop());
+		const bool			  bNear = IsAtStop() || IsNearStop() || bBehindToo;
 		const bool			  bLooks = bNear || (BesideAsked & ~BesideFree) != ERammsDriveWays::None || SpeedCmS < FMath::Max(AsideOnlyCmS, RimCmS)
 			|| FMath::Max(FMath::Abs(Tick.Turn), FMath::Abs(Tick.Slide)) >= Tick.Forward;
 		const double		  Turn = bLooks && FMath::Abs(Tick.Turn) > DrivesForward ? FMath::Sign(Tick.Turn) : 0.0;
@@ -579,14 +610,15 @@ namespace RammsCurb
 			BesideFree |= TurnWay;
 		}
 		// (A robot that slides drifts on a little too: not with what it stopped for as near as that.)
-		const bool bDrifts = bAt && StoppedAheadCm <= StoppedTyreCm + 0.5f * Assist.StopShortCm;
+		const bool bDriftsBack = Tick.Behind != nullptr && Tick.Behind->IsTooNearToSlide(Assist);
+		const bool bDrifts = bDriftsBack || IsTooNearToSlide(Assist);
 		if (Slide != 0.0 && Free(SlideCmS, SlideWay, SlideHeldCm, 0.0, Slide) && !bDrifts)
 		{
 			BesideFree |= SlideWay;
 		}
 		else if (Slide != 0.0 && bDrifts)
 		{
-			BesideFor = StoppedFor;
+			BesideFor = bDriftsBack ? Tick.Behind->StoppedFor : StoppedFor;
 		}
 		bBesideHeld = BesideFree != BesideAsked;
 		Ask(Assist, Mode);
@@ -633,7 +665,7 @@ namespace RammsCurb
 			bCloser = bStoppedDriving = false;
 			StoppedAheadCm = Step.ahead_cm;
 			StoppedTyreCm = Step.tyre_cm;
-			News = FString::Printf(TEXT("stopping the robot short of %s: %s"), *StepWords(Step), *InWhy);
+			News = FString::Printf(TEXT("stopping the robot short of %s: %s"), *StepWords(Step, true, bBehind), *InWhy);
 		}
 		Why = InWhy;
 		Said = EAssistFound::Refused;
@@ -648,7 +680,7 @@ namespace RammsCurb
 		{
 			return false;
 		}
-		News = TEXT("driving on over it, as asked");
+		News = bBehind ? TEXT("backing on over it, as asked") : TEXT("driving on over it, as asked");
 		bWayOverDue = true;
 		return true;
 	}
@@ -659,8 +691,35 @@ namespace RammsCurb
 		WayOverCm = Cm;
 	}
 
+	FAssistStop* FAssistStop::Stopped(FAssistStop* Ahead, FAssistStop* Behind)
+	{
+		const bool bAhead = Ahead && Ahead->IsStopped(), bBack = Behind && Behind->IsStopped();
+		if (bAhead && bBack)
+		{
+			return Behind->SinceDriven < Ahead->SinceDriven ? Behind : Ahead;
+		}
+		return bAhead ? Ahead : bBack ? Behind
+									  : nullptr;
+	}
+
+	FString FAssistStop::Words(const FRammsCurbAssist& Assist, const FAssistStop* Ahead, const FAssistStop* Behind)
+	{
+		const FString Front = Ahead ? Ahead->Words(Assist) : FString(), Back = Behind ? Behind->Words(Assist) : FString();
+		// (Kept from turning, that is what the rider asks for now.)
+		const bool bFront = !Front.IsEmpty() && (Back.IsEmpty() || Ahead->bBesideHeld || Ahead->SinceDriven <= Behind->SinceDriven);
+		return bFront ? Front : Back;
+	}
+
 	FString FAssistStop::Words(const FRammsCurbAssist& Assist) const
 	{
+		if (bBehind)
+		{
+			return Core.is_overridden() ? FString::Printf(TEXT("Backing on over %s, as asked: not crossing it, %s"), *StoppedFor, *Why)
+				: Core.is_stopped()		? FString::Printf(TEXT("Stopped short of %s behind: %s. Turn or drive forward; or, to back on all the same, let go of the stick and then hold it back for %.2g s."),
+						  *StoppedFor, *Why, Assist.OverrideHoldSeconds)
+				: bCloser && bDrivenNow ? FString::Printf(TEXT("Backing up to %s slowly, to stop short of it: %s"), *StoppedFor, *Why)
+										: FString();
+		}
 		if (Core.is_overridden())
 		{
 			return FString::Printf(TEXT("Driving on over %s, as asked: not crossing it, %s"), *StoppedFor, *Why);

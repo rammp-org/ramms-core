@@ -301,7 +301,7 @@ namespace RammsDrive
 	 * clock. Once a tick, Step gives what it is to drive of what its operator
 	 * asks (X forward, Y to the right, Z turning right): all of it while
 	 * nobody holds it; held, anything but the ways it is held from -- and
-	 * held from going forward, nothing until the robot no longer does.
+	 * held from going forward, or back, nothing until the robot no longer does.
 	 */
 	struct FDriveHold
 	{
@@ -320,9 +320,11 @@ namespace RammsDrive
 		};
 		TArray<FRequest, TInlineAllocator<2>> Requests;
 		ERammsDriveWays						  Held = ERammsDriveWays::None;
-		bool								  bStood = false;
+		/** Held from going forward, and from going back: it has stood since. */
+		bool bStoodAhead = false;
+		bool bStoodBehind = false;
 	};
-	/** Held back, the robot no longer goes forward under this (cm/s). */
+	/** Held back, the robot no longer goes forward, or back, under this (cm/s). */
 	constexpr double DriveHoldRestCmS = 3.0;
 
 	/** A motion at Scale of its pace: forward, sideways and turning alike, so

@@ -18,6 +18,7 @@ enum class ERammsDriveWays : uint8
 	TurnRight = 1 << 2,
 	SlideLeft = 1 << 3,
 	SlideRight = 1 << 4,
+	Back = 1 << 5,
 	Sides = TurnLeft | TurnRight | SlideLeft | SlideRight,
 };
 ENUM_CLASS_FLAGS(ERammsDriveWays)
@@ -264,9 +265,9 @@ public:
 	/**
 	 * A layer that is not driving keeps this mode from going some ways for a
 	 * while: curb assist, short of a curb it does not cross. What the operator
-	 * asks is driven but for those Ways; and where forward is one of them, the
-	 * robot is first braked to rest as where its operator lets go, whatever the
-	 * operator asks. The request stands for HoldSeconds of simulated time and then lapses,
+	 * asks is driven but for those Ways; and going forward, or back, where that
+	 * is one of them, the robot is first braked to rest as where its operator
+	 * lets go, whatever the operator asks. The request stands for HoldSeconds of simulated time and then lapses,
 	 * so whoever holds the robot renews it every tick; a new one from the same
 	 * Requester replaces its last, and no Ways or no HoldSeconds withdraws it.
 	 * A mode drops every one when it stands down or takes over, and one that

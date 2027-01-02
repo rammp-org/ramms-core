@@ -139,7 +139,10 @@ enum class StopShortState : std::uint8_t {
  * override_hold_seconds, and it drives on. The push that brought the robot there does not count,
  * however long it is held and however the hand on it wavers, nor one begun while it still brakes; nor
  * does the first push after the robot has been turned or moved, which asks for the curb to be crossed
- * from there.
+ * from there; nor one straight from a stick pulled back, which has not been let go.
+ *
+ * It is the same for a robot that backs: told the stick, the speed and the heading the other way round,
+ * forward is where it backs to. (So is step_in_way(), given the heading the other way round.)
  */
 class StopShort {
 public:
@@ -193,6 +196,8 @@ private:
   /** The stick is pushed forward, or has not been let go for long enough yet (out_seconds_). */
   bool pushing_ = true;
   double out_seconds_ = 0.0;
+  /** Not pushed, how long it has been near the middle, and not pulled back (s). */
+  double middle_seconds_ = 0.0;
   /** That push is the rider's word to drive on, once it has lasted. */
   bool counts_ = false;
   /** Where the robot stood and looked as the last push ended. */

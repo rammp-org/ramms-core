@@ -614,18 +614,19 @@ private:
 	/** The watch looks: a crossing of the curb ahead begun, if it is one to cross; why not, if it is not. */
 	RammsCurb::EAssistFound LookToCross(float TickSeconds, float StopReachCm, FString& Why, RammsCurb::FCurbEdge& Edge);
 	/** The nearest step in the way of the wheels, within RangeCm of their hubs (rammp::curb::step_in_way); up to the edge
-	 *  Before, where that is to be crossed. */
-	rammp::curb::StepInWay StepInTheWay(float RangeCm, const RammsCurb::FCurbEdge* Before) const;
+	 *  Before, where that is to be crossed. bBehind: going back. */
+	rammp::curb::StepInWay StepInTheWay(float RangeCm, const RammsCurb::FCurbEdge* Before, bool bBehind = false) const;
 	/** The same for the robot turned on the spot, or slid (rammp::curb::step_beside; 1: to the right); neither: ahead. */
-	rammp::curb::StepInWay StepBeside(float ReachCm, double Turn, double Slide, const RammsCurb::FCurbEdge* Before, bool bDropsOnly = false) const;
+	rammp::curb::StepInWay StepBeside(float ReachCm, double Turn, double Slide, const RammsCurb::FCurbEdge* Before, bool bDropsOnly = false, bool bBehind = false) const;
 	/** How far it has to go until all of it is over the step ahead (rammp::curb::way_over; cm, 0: none within RangeCm). */
-	double WayOver(float RangeCm) const;
+	double WayOver(float RangeCm, bool bBehind = false) const;
 	/** Look(In, SurfaceAt) for any of them, as far as ReachCm. */
 	template <typename FLook>
-	void LookFor(float ReachCm, const RammsCurb::FCurbEdge* Before, const FLook& Look) const;
+	void LookFor(float ReachCm, const RammsCurb::FCurbEdge* Before, bool bBehind, const FLook& Look) const;
 	/** Where the robot is and its wheels are, for any. */
 	bool				   WayInput(rammp::curb::StepInWayInput& Out) const;
 	void				   LogAssistStop();
+	void				   ResetAssistStops();
 	float RiderForward() const; // the drive.forward the rider holds, as the drive mode that has the robot reads it
 	float ForwardSpeedCmS() const; // the drive wheels' speed along the heading (cm/s)
 	float StopDecelNow() const;	   // what the drive mode that has the robot would stop it at now (cm/s^2; 0: not known)
@@ -841,6 +842,7 @@ private:
 	TPimplPtr<rammp::curb::StickGate>  StickGate;
 	TPimplPtr<RammsCurb::FAssistWatch> AssistWatch;
 	TPimplPtr<RammsCurb::FAssistStop>  AssistStop; // ...and its stop short of a curb that is not crossed (Assist.bStopAtRefused)
+	TPimplPtr<RammsCurb::FAssistStop>  AssistStopBehind; // ...and the same for where the robot backs (Assist.bStopBehind)
 	bool							   bStickPaused = false;
 	bool							   bLegsMoved = false;	   // the stick has let the crossing go on at least once
 	bool							   bCancelling = false;	   // the rider cancelled: the lifts going back, then the hand-back

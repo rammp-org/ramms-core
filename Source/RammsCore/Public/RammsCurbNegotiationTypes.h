@@ -401,7 +401,8 @@ struct RAMMSCORE_API FRammsCurbStick
  * (bStopAtRefused): the status (curb.status) says why, and the rider turns or backs away -- or lets go of the stick and
  * then, the robot standing where it did, holds it forward for OverrideHoldSeconds (or presses curb.override), and drives
  * on over it, no faster than OverrideSpeedCmS. A stick that drops out for a moment is not let go; and the first push
- * after the robot has been turned or moved asks for the curb to be crossed from there, no more. After a crossing it started that
+ * after the robot has been turned or moved asks for the curb to be crossed from there, no more. Backing, it is stopped short of
+ * any step behind it in the same way, as none is crossed going back (bStopBehind). After a crossing it started that
  * did not finish (stopped, cancelled), it waits for the stick to be let go before it starts another.
  */
 USTRUCT(BlueprintType)
@@ -451,7 +452,13 @@ struct RAMMSCORE_API FRammsCurbAssist
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Assist|Stop")
 	bool bStopAtRefused = true;
 
-	/** How far short of it (cm) the front tyres' foremost point comes to rest. */
+	/** The same for where the robot backs, as no curb is crossed going back: it stops short of every step of StopLeastStepCm
+	 *  or more behind it, up or down, until the rider drives forward or turns away -- or lets go of the stick and then holds
+	 *  it back for OverrideHoldSeconds (or presses curb.override), and backs on over it. Only with bStopAtRefused. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Assist|Stop", meta = (EditCondition = "bStopAtRefused"))
+	bool bStopBehind = true;
+
+	/** How far short of it (cm) the tyres' foremost point, the way the robot goes, comes to rest. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Assist|Stop", meta = (ClampMin = "0.0"))
 	float StopShortCm = 15.0f;
 
